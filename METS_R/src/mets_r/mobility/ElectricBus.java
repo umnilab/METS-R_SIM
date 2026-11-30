@@ -108,6 +108,42 @@ public class ElectricBus extends ElectricVehicle {
 		}
 	}
 
+	/**
+	 * Scheduled paths must survive the off-road queue between bus stops.
+	 * Vehicle invokes this hook after road admission, when updateRoute can
+	 * safely use the current road and lane again.
+	 */
+	@Override
+	public void rerouteAndSetNextRoad() {
+		if (!this.applyScheduledRoute()) {
+			super.rerouteAndSetNextRoad();
+		}
+	}
+
+	private boolean applyScheduledRoute() {
+		int segmentIndex = this.nextStop - 1;
+		if (this.onChargingRoute_ || this.getState() != Vehicle.BUS_TRIP
+				|| this.roadsBwStops == null || segmentIndex < 0
+				|| segmentIndex >= this.roadsBwStops.size() || this.getRoad() == null) {
+			return false;
+		}
+		List<Road> scheduled = this.roadsBwStops.get(segmentIndex);
+		if (scheduled == null || scheduled.isEmpty()
+				|| scheduled.get(scheduled.size() - 1) == null
+				|| scheduled.get(scheduled.size() - 1).getID() != this.getDestRoad()) {
+			return false;
+		}
+		int start = scheduled.indexOf(this.getRoad());
+		if (start < 0) {
+			// For example, a bus returning from a charger may need dynamic
+			// routing before it rejoins its scheduled corridor.
+			return false;
+		}
+		// Traversal consumes roadPath. Never give it the schedule's list or
+		// its subList view: later departures must retain the complete segment.
+		return this.updateRoute(new ArrayList<Road>(scheduled.subList(start, scheduled.size())));
+	}
+
 	// UpdateBatteryLevel
 	@Override
 	public void updateBatteryLevel() {
@@ -256,7 +292,7 @@ public class ElectricBus extends ElectricVehicle {
 							departTick);
 					this.setNextPlan();
 					this.setState(Vehicle.BUS_TRIP);
-					this.departure();
+					this.departure(stopRoads.get(nextStop));
 				}
 			}
 			} else {
@@ -290,20 +326,9 @@ public class ElectricBus extends ElectricVehicle {
 						departTick);
 				this.setNextPlan();
 				this.setState(Vehicle.BUS_TRIP);
-				this.departure();
-				if(roadsBwStops != null) {
-					int segmentIndex = nextStop - 1;
-					if (segmentIndex >= 0 && segmentIndex < roadsBwStops.size()) {
-						List<Road> path = roadsBwStops.get(segmentIndex);
-						if(path != null && !this.updateRoute(path)) {
-							ContextCreator.logger.warn("Bus " + this.ID
-									+ " ignored an invalid precomputed route segment and will use dynamic routing.");
-						}
-					} else {
-						ContextCreator.logger.warn("Bus " + this.ID + " has no precomputed route segment "
-								+ segmentIndex + "; using dynamic routing.");
-					}
-				}
+				// Depart on the scheduled origin road, including when currently queued.
+				// The routing hook applies the path after native road admission.
+				this.departure(stopRoads.get(nextStop - 1));
 				
 			}
 			ContextCreator.logger.debug("Bus " + this.ID + " has arrive the next station: " + nextStop);
