@@ -4,3 +4,10 @@
 /logs/
 /build/
 /test/
+/data/NYC2/
+/data/Birmingham/
+/data/UA/
+/data/CARLA/
+/data/Data.properties.*
+/util/map_preparation/*.net.xml
+/regression/
