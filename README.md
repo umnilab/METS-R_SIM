@@ -35,6 +35,62 @@ For an entering-queue item, the remaining timing delay is `max(0, departureTick 
 
 Clients can cache topology from `road` and path metadata from `connectorPath` (pass the vehicle's `segmentId` as `connectorId`). Refresh assigned routes through `vehicleRoute` after dispatch/rerouting or whenever a current route is required. Route IDs can be filtered using cached segment types when a client needs only physical roads. Route distance and travel-time breakdowns retain their existing calculations. `remainingConnectorDistance` covers all remaining connectors on the route, whereas `distanceToSegmentEnd` covers only the current segment.
 
+# Vehicle creation parameters
+
+`addTaxi`, `addBus`, `generateTrip`, `generateTripsByRoad`, and `initializeCoSimVeh` accept the following optional fields in each `data` record. These operations create electric vehicles. Omitted fields retain the existing vehicle-type defaults; trip generation for an already registered vehicle retains that vehicle's parameters and battery state.
+
+| Field | Meaning / units | Valid values |
+| --- | --- | --- |
+| `vehicleLength` | Vehicle length, meters (existing option) | Finite, greater than zero |
+| `vehicleMass` | Unladen vehicle mass, kg | Finite, greater than zero |
+| `batteryCapacity` | Battery capacity, kWh | Finite, greater than zero |
+| `initialSoc` | Initial battery charge as a fraction, e.g. `0.8` = 80% | Finite, from 0 to 1 |
+| `metersPerKwh` | Range estimate used for charging planning, m/kWh | Finite, greater than zero |
+| `energyParameters` | Optional overrides for the existing electric energy model | Object with the fields below |
+
+`energyParameters` accepts `frontalArea` (m², positive), `dragCoefficient`, `rollingCoefficient`, `rollingC1`, `rollingC2`, `auxiliaryPower` (watts), and `regenCoefficient` (all finite and nonnegative), plus `motorEfficiency` and `gearEfficiency` (finite fractions greater than zero and at most 1). The rolling parameters retain the existing model's formula: rolling force = loaded mass × gravity × `rollingCoefficient / 1000 × (rollingC1 × speed + rollingC2)`, with speed in m/s. `regenCoefficient` is the existing coefficient in `exp(-regenCoefficient / abs(acceleration))`; it is not a regeneration-efficiency percentage. Unspecified coefficients retain the EV/taxi or bus defaults. Gravity and air density remain global settings.
+
+For example, send this control message to create two taxis in an existing zone:
+
+```json
+{
+  "messageType": "addTaxi",
+  "data": [{
+    "zoneId": 20,
+    "vehicleCount": 2,
+    "vehicleLength": 4.8,
+    "vehicleMass": 1900,
+    "batteryCapacity": 75,
+    "initialSoc": 0.8,
+    "metersPerKwh": 6000,
+    "energyParameters": {
+      "frontalArea": 2.3,
+      "dragCoefficient": 0.28,
+      "motorEfficiency": 0.94,
+      "auxiliaryPower": 1200
+    }
+  }]
+}
+```
+
+For buses, use `messageType: "addBus"` and an existing `routeName` instead of `zoneId`; the same options apply to every vehicle in that record. For private EVs, supply the options alongside the normal trip or CoSim initialization fields.
+
+Mass changes feed the existing energy calculation: private EVs retain their 5% load allowance, while taxis and buses add passenger mass. Vehicle length affects physical geometry and admission. These options do not change the car-following model or acceleration limits. `metersPerKwh` affects charging planning, not the per-tick energy formula. Changing capacity preserves the default random SOC and recharge-threshold fractions unless `initialSoc` is supplied. Parameters are validated before creating vehicles in each record, stored per vehicle, and preserved in snapshots; they do not change global defaults or other vehicles. Invalid numeric values return a record error with `errorCode: "INVALID_VEHICLE_PARAMETERS"`.
+
+# Roundabouts and timed lane access
+
+Roundabout entry now follows imported SUMO yielding relationships. Validated circular road groups also receive a geometry-based speed cap controlled by `ROUNDABOUT_LATERAL_ACCELERATION` (default `2.5` m/s²).
+
+Use `setAccessControlledLane` to convert an existing physical lane and replace its access rules, and `getLaneAccess` to inspect them. Permissions support private GV, private EV, taxi, bus, and microtransit. Changes apply between simulation steps, preserve existing occupants and committed movements, and survive snapshots. `addBus` accepts `serviceType: "MICROTRANSIT"`; the default remains `"FIXED_ROUTE"`.
+
+See [configuration, API examples, scope, and regression instructions](docs/access-roundabout.md).
+
+# Binary trajectory compatibility
+
+New binary trajectory output uses format version **9**. Every vehicle record now includes the `roadId:int32` advertised by its manifest schema. This is the simulation segment ID captured with the position (physical road or connector), with `-1` when unavailable. The manifest declares `vehicleRoadIdEncoding: "simulationSegmentId"`. Link records still use `roadIndex`, an index into `roadIdDictionary`; vehicle `roadId` is not a dictionary index.
+
+Version **8** files omitted these four bytes from every GV, private EV, taxi, and bus record despite listing the field in the manifest. Readers supporting existing v8 files must remove `roadId` from those record schemas when decoding v8; v9 readers must retain it. Existing files are unchanged, and their missing road identities cannot be recovered from the bytes. The chunk-header version and manifest version both identify the layout.
+
 # Related resources
 
 | Resource name      | Link      |

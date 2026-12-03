@@ -241,6 +241,7 @@ public class SnapshotUtil {
 		m.put("lastDeparturableRoadID", v.getLastDeparturableRoad());
 		m.put("recoveryRoadID", v.hasPendingRecovery() ? v.getRecoveryRoad().getID() : -1);
 		m.put("recoveryReadyTick", v.getRecoveryReadyTick());
+		if (v.isWaitingForLaneAccess()) m.put("waitingForLaneAccess", true);
 		m.put("lastDeparturableRoadExitTick", v.getLastDeparturableRoadExitTick());
 		m.put("departurableExcursionTicks", v.getAccumulatedDeparturableExcursionTicks());
 		m.put("departurableExcursionStartTick", v.getDeparturableExcursionStartTick());
@@ -298,6 +299,20 @@ public class SnapshotUtil {
 			m.put("lowerRechargeLevel", ev.getLowerRechargeLevel());
 			m.put("higherRechargeLevel", ev.getHigherRechargeLevel());
 			m.put("metersPerKwh", ev.getMetersPerKwh());
+			ElectricVehicle.EnergyParameters energy = ev.getEnergyParameters();
+			if (energy != null) {
+				HashMap<String, Object> parameters = new HashMap<>();
+				if (energy.frontalArea != null) parameters.put("frontalArea", energy.frontalArea);
+				if (energy.dragCoefficient != null) parameters.put("dragCoefficient", energy.dragCoefficient);
+				if (energy.rollingCoefficient != null) parameters.put("rollingCoefficient", energy.rollingCoefficient);
+				if (energy.rollingC1 != null) parameters.put("rollingC1", energy.rollingC1);
+				if (energy.rollingC2 != null) parameters.put("rollingC2", energy.rollingC2);
+				if (energy.motorEfficiency != null) parameters.put("motorEfficiency", energy.motorEfficiency);
+				if (energy.gearEfficiency != null) parameters.put("gearEfficiency", energy.gearEfficiency);
+				if (energy.auxiliaryPower != null) parameters.put("auxiliaryPower", energy.auxiliaryPower);
+				if (energy.regenCoefficient != null) parameters.put("regenCoefficient", energy.regenCoefficient);
+				m.put("energyParameters", parameters);
+			}
 			m.put("chargingTime", ev.getChargingTime());
 			m.put("chargingWaitingTime", ev.getChargingWaitingTime());
 			m.put("initialChargingState", ev.getInitialChargingState());
@@ -322,6 +337,7 @@ public class SnapshotUtil {
 		// Bus-specific
 		if (v instanceof ElectricBus) {
 			ElectricBus bus = (ElectricBus) v;
+			m.put("serviceType", bus.getServiceType().name());
 			m.put("routeID", bus.getRouteID());
 			m.put("passNum", bus.getPassNum());
 			m.put("nextStop", bus.getNextStop());
@@ -627,6 +643,9 @@ public class SnapshotUtil {
 		m.put("id", l.getID());
 		m.put("speed", l.getSpeed());
 		m.put("rand", serializeRandom(l.getRandom()));
+		if (l instanceof AccessControlledLane) {
+			m.put("accessPolicy", LaneAccessControl.snapshotPolicy((AccessControlledLane) l));
+		}
 		return m;
 	}
 
@@ -942,6 +961,8 @@ public class SnapshotUtil {
 		String bsmRandomStr = (String) snapshot.globalState.get("bsmRandom");
 		int savedAgentID = toInt(snapshot.globalState.get("agentID"));
 
+		LaneAccessControl.restorePolicies(snapshot.laneSnapshots,
+				toInt(snapshot.globalState.get("currentTick")));
 		HashMap<Integer, HashMap<String, Object>> laneStateMap = mapByID(snapshot.laneSnapshots);
 		for (Lane l : ContextCreator.getLaneContext().getAll()) {
 			HashMap<String, Object> ls = laneStateMap.get(l.getID());
@@ -1312,6 +1333,7 @@ public class SnapshotUtil {
 		}
 
 		// 6. Restore lane dynamic state
+		LaneAccessControl.restorePolicies(laneSnapshots, savedTick);
 		HashMap<Integer, HashMap<String, Object>> laneStateMap = new HashMap<>();
 		for (HashMap<String, Object> ls : laneSnapshots) {
 			laneStateMap.put(toInt(ls.get("id")), ls);
@@ -1821,6 +1843,8 @@ public class SnapshotUtil {
 
 		ElectricBus bus = new ElectricBus(
 				routeID, stopZones, departureTimes, restoredVehicleLength(vs));
+		bus.setServiceType(vs.containsKey("serviceType")
+				? ElectricBus.ServiceType.valueOf((String) vs.get("serviceType")) : ElectricBus.ServiceType.FIXED_ROUTE);
 		restoreEVFields(bus, vs);
 		bus.setPassNum(toInt(vs.get("passNum")));
 		bus.setNextStop(toInt(vs.get("nextStop")));
@@ -1864,6 +1888,7 @@ public class SnapshotUtil {
 	}
 
 	private static void restoreVehicleRecoveryState(Vehicle vehicle, Map<String, Object> snapshot) {
+		vehicle.restoreWaitingForLaneAccess(Boolean.TRUE.equals(snapshot.get("waitingForLaneAccess")));
 		int recoveryRoadID = snapshot.containsKey("recoveryRoadID")
 				? toInt(snapshot.get("recoveryRoadID")) : -1;
 		Road recoveryRoad = recoveryRoadID < 0 ? null : ContextCreator.getRoadContext().get(recoveryRoadID);
@@ -1883,6 +1908,9 @@ public class SnapshotUtil {
 	}
 
 	private static void restoreEVFields(ElectricVehicle ev, HashMap<String, Object> vs) {
+		ev.setEnergyParameters(vs.get("energyParameters") == null ? null
+				: gson.fromJson(gson.toJsonTree(vs.get("energyParameters")),
+						ElectricVehicle.EnergyParameters.class));
 		if (vs.containsKey("batteryLevel")) ev.setBatteryLevelDirectly(toDouble(vs.get("batteryLevel")));
 		if (vs.containsKey("batteryCapacity")) ev.setBatteryCapacity(toDouble(vs.get("batteryCapacity")));
 		if (vs.containsKey("onChargingRoute")) ev.setOnChargingRoute(toBool(vs.get("onChargingRoute")));

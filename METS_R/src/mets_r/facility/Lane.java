@@ -32,6 +32,7 @@ public class Lane {
 	private int ID; // From shape file
 	private String origID;
 	private int index;
+	private LaneRef reference;
 	private ArrayList<Coordinate> coords;
 	private volatile ArcGeometry arcGeometry;
 	private double length; // Logical longitudinal length used by traffic dynamics.
@@ -75,6 +76,37 @@ public class Lane {
 		this.declaredLength = Double.NaN;
 		this.geometricLength = Double.NaN;
 	}
+
+	/** Transfer a lane's identity and state at a scheduler barrier, without drawing a new random seed. */
+	protected Lane(Lane source) {
+		this.ID = source.ID;
+		this.origID = source.origID;
+		this.index = source.index;
+		this.reference = source.reference;
+		this.coords = source.coords;
+		this.length = source.length;
+		this.declaredLength = source.declaredLength;
+		this.geometricLength = source.geometricLength;
+		this.departureGeometryUsable = source.departureGeometryUsable;
+		this.segmentSlopes = source.segmentSlopes;
+		this.upStreamLanes = source.upStreamLanes;
+		this.downStreamLanes = source.downStreamLanes;
+		this.turningCoords = source.turningCoords;
+		this.turningDists = source.turningDists;
+		this.explicitTurningTargets = source.explicitTurningTargets;
+		this.road = source.road;
+		this.nVehicles_ = source.nVehicles_;
+		this.firstVehicle_ = source.firstVehicle_;
+		this.lastVehicle_ = source.lastVehicle_;
+		this.rand = source.rand;
+		this.freeSpeed_ = source.freeSpeed_;
+		this.arcGeometry = source.arcGeometry;
+	}
+
+	/** Ordinary lanes retain unrestricted admission. Geometry and space are checked separately. */
+	public boolean isAccessAllowed(int category) { return true; }
+	public int getAllowedAccessMask() { return LaneAccessControl.ALL; }
+	public int nextAllowedTick(int category, int notBefore) { return notBefore; }
 
 	public int getID() {
 		return ID;
@@ -188,21 +220,21 @@ public class Lane {
 	}
 
 	public static final class ArcGeometry {
-		private final Lane lane;
+		private final LaneRef lane;
 		private final List<Coordinate> coordinates;
 		private final double[] cumulative;
 		private final double geometricLength;
 
 		private ArcGeometry(Lane lane, ArrayList<Coordinate> coordinates,
 				double[] cumulative, double geometricLength) {
-			this.lane = lane;
+			this.lane = LaneRef.of(lane);
 			this.coordinates = Collections.unmodifiableList(coordinates);
 			this.cumulative = cumulative;
 			this.geometricLength = geometricLength;
 		}
 
 		public Lane getLane() {
-			return this.lane;
+			return this.lane.get();
 		}
 
 		public int size() {
@@ -349,8 +381,9 @@ public class Lane {
 	// Wagner, P. (2012). Analyzing fluctuations in car-following. Transportation research part B: methodological, 46(10), 1384-1392.
 	// From Figure 2 and 4, it can be seen that when speed is less than 30 m/s the speed distribution follows a normal pdf with std around 0.5
 	public double getRandomFreeSpeed(double coef) {
-		return  Math.max(
-				this.freeSpeed_ + coef * 0.5, 0);
+		double speed = Math.max(this.freeSpeed_ + coef * 0.5, 0);
+		Road owner = this.getRoad();
+		return owner == null ? speed : Math.min(speed, owner.getRoundaboutSpeedCap());
 	}
 
 
@@ -388,8 +421,27 @@ public class Lane {
 	}
 
 	public void setIndex() {
-		this.index = ContextCreator.getRoadContext().get(road).getLaneIndex(this);
+		Road owner = getRoad();
+		bindReference(owner, owner.getLaneIndex(this));
 	}
+
+	/** Road owns lane slots; consumers share this address, never the Lane object. */
+	void bindReference(Road owner, int laneIndex) {
+		if (owner == null || laneIndex < 0) throw new IllegalArgumentException("Lane must belong to a road");
+		this.index = laneIndex;
+		if (reference == null || reference.getRoad() != owner) reference = new LaneRef(owner, laneIndex);
+		else reference.setIndex(laneIndex);
+	}
+
+	LaneRef getReference() {
+		if (reference == null) {
+			Road owner = getRoad();
+			bindReference(owner, owner == null ? -1 : owner.getLaneIndex(this));
+		}
+		return reference;
+	}
+
+	void inheritReference(Lane previous) { this.reference = previous.getReference(); }
 
 	/*
 	 * -------------------------------------------------------------------- Returns

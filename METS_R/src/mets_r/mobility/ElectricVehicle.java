@@ -17,6 +17,63 @@ import mets_r.facility.Road;
  */
 
 public class ElectricVehicle extends Vehicle {
+	/** Optional per-vehicle coefficients; null values retain the vehicle type's defaults. */
+	public static class EnergyParameters {
+		public Double frontalArea, dragCoefficient, rollingCoefficient, rollingC1, rollingC2;
+		public Double motorEfficiency, gearEfficiency, auxiliaryPower, regenCoefficient;
+
+		public EnergyParameters() {}
+
+		private EnergyParameters(EnergyParameters source) {
+			this.frontalArea = source.frontalArea;
+			this.dragCoefficient = source.dragCoefficient;
+			this.rollingCoefficient = source.rollingCoefficient;
+			this.rollingC1 = source.rollingC1;
+			this.rollingC2 = source.rollingC2;
+			this.motorEfficiency = source.motorEfficiency;
+			this.gearEfficiency = source.gearEfficiency;
+			this.auxiliaryPower = source.auxiliaryPower;
+			this.regenCoefficient = source.regenCoefficient;
+		}
+
+		public String validationError() {
+			if (frontalArea != null && (!Double.isFinite(frontalArea) || frontalArea <= 0.0)) {
+				return "energyParameters.frontalArea must be finite and positive";
+			}
+			String[] names = {"dragCoefficient", "rollingCoefficient", "rollingC1", "rollingC2",
+					"auxiliaryPower", "regenCoefficient"};
+			Double[] values = {dragCoefficient, rollingCoefficient, rollingC1, rollingC2,
+					auxiliaryPower, regenCoefficient};
+			for (int i = 0; i < values.length; i++) {
+				if (values[i] != null && (!Double.isFinite(values[i]) || values[i] < 0.0)) {
+					return "energyParameters." + names[i] + " must be finite and non-negative";
+				}
+			}
+			if (motorEfficiency != null && (!Double.isFinite(motorEfficiency)
+					|| motorEfficiency <= 0.0 || motorEfficiency > 1.0)) {
+				return "energyParameters.motorEfficiency must be in (0, 1]";
+			}
+			if (gearEfficiency != null && (!Double.isFinite(gearEfficiency)
+					|| gearEfficiency <= 0.0 || gearEfficiency > 1.0)) {
+				return "energyParameters.gearEfficiency must be in (0, 1]";
+			}
+			return null;
+		}
+	}
+
+	private EnergyParameters energyParameters;
+
+	public void setEnergyParameters(EnergyParameters parameters) {
+		EnergyParameters copy = parameters == null ? null : new EnergyParameters(parameters);
+		String error = copy == null ? null : copy.validationError();
+		if (error != null) throw new IllegalArgumentException(error);
+		this.energyParameters = copy;
+	}
+
+	public EnergyParameters getEnergyParameters() {
+		return this.energyParameters == null ? null : new EnergyParameters(this.energyParameters);
+	}
+
 	// Local variables
 	protected double batteryCapacity; // the battery capacity
 	protected double batteryLevel; // current battery level, unit KWh
@@ -67,6 +124,26 @@ public class ElectricVehicle extends Vehicle {
 		this.lowerBatteryRechargeLevel_ = recharge_low * this.batteryCapacity;
 		this.higherBatteryRechargeLevel_ = reacharge_high * this.batteryCapacity;
 		this.metersPerKwh = meters_per_kwh;
+	}
+
+	/** Apply creation overrides without drawing a new random SOC or changing recharge ratios. */
+	public void configureInitialBattery(Double capacity, Double soc) {
+		if (capacity == null && soc == null) return;
+		if (capacity != null && (!Double.isFinite(capacity) || capacity <= 0.0)) {
+			throw new IllegalArgumentException("batteryCapacity must be finite and positive");
+		}
+		if (soc != null && (!Double.isFinite(soc) || soc < 0.0 || soc > 1.0)) {
+			throw new IllegalArgumentException("initialSoc must be in [0, 1]");
+		}
+		double initialSoc = soc == null ? this.getSoC() : soc;
+		if (capacity != null) {
+			double lowerRatio = this.lowerBatteryRechargeLevel_ / this.batteryCapacity;
+			double higherRatio = this.higherBatteryRechargeLevel_ / this.batteryCapacity;
+			this.batteryCapacity = capacity;
+			this.lowerBatteryRechargeLevel_ = lowerRatio * capacity;
+			this.higherBatteryRechargeLevel_ = higherRatio * capacity;
+		}
+		this.batteryLevel = clampBatteryLevel(initialSoc * this.batteryCapacity);
 	}
 	
 	@Override
@@ -310,15 +387,45 @@ public class ElectricVehicle extends Vehicle {
 
 	protected double energyGravity() { return GlobalVariables.EV_ENERGY_GRAVITY; }
 	protected double energyAirDensity() { return GlobalVariables.EV_ENERGY_AIR_DENSITY; }
-	protected double energyFrontalArea() { return GlobalVariables.EV_ENERGY_FRONTAL_AREA; }
-	protected double energyDragCoefficient() { return GlobalVariables.EV_ENERGY_DRAG_COEFFICIENT; }
-	protected double energyRollingCoefficient() { return GlobalVariables.EV_ENERGY_ROLLING_COEFFICIENT; }
-	protected double energyRollingC1() { return GlobalVariables.EV_ENERGY_ROLLING_C1; }
-	protected double energyRollingC2() { return GlobalVariables.EV_ENERGY_ROLLING_C2; }
-	protected double energyMotorEfficiency() { return GlobalVariables.EV_ENERGY_MOTOR_EFFICIENCY; }
-	protected double energyGearEfficiency() { return GlobalVariables.EV_ENERGY_GEAR_EFFICIENCY; }
-	protected double energyAuxiliaryPower() { return GlobalVariables.EV_ENERGY_AUXILIARY_POWER; }
-	protected double energyRegenCoefficient() { return GlobalVariables.EV_ENERGY_REGEN_COEFFICIENT; }
+	protected double defaultEnergyFrontalArea() { return GlobalVariables.EV_ENERGY_FRONTAL_AREA; }
+	protected double defaultEnergyDragCoefficient() { return GlobalVariables.EV_ENERGY_DRAG_COEFFICIENT; }
+	protected double defaultEnergyAuxiliaryPower() { return GlobalVariables.EV_ENERGY_AUXILIARY_POWER; }
+	protected double energyFrontalArea() {
+		return energyParameters != null && energyParameters.frontalArea != null
+				? energyParameters.frontalArea : defaultEnergyFrontalArea();
+	}
+	protected double energyDragCoefficient() {
+		return energyParameters != null && energyParameters.dragCoefficient != null
+				? energyParameters.dragCoefficient : defaultEnergyDragCoefficient();
+	}
+	protected double energyRollingCoefficient() {
+		return energyParameters != null && energyParameters.rollingCoefficient != null
+				? energyParameters.rollingCoefficient : GlobalVariables.EV_ENERGY_ROLLING_COEFFICIENT;
+	}
+	protected double energyRollingC1() {
+		return energyParameters != null && energyParameters.rollingC1 != null
+				? energyParameters.rollingC1 : GlobalVariables.EV_ENERGY_ROLLING_C1;
+	}
+	protected double energyRollingC2() {
+		return energyParameters != null && energyParameters.rollingC2 != null
+				? energyParameters.rollingC2 : GlobalVariables.EV_ENERGY_ROLLING_C2;
+	}
+	protected double energyMotorEfficiency() {
+		return energyParameters != null && energyParameters.motorEfficiency != null
+				? energyParameters.motorEfficiency : GlobalVariables.EV_ENERGY_MOTOR_EFFICIENCY;
+	}
+	protected double energyGearEfficiency() {
+		return energyParameters != null && energyParameters.gearEfficiency != null
+				? energyParameters.gearEfficiency : GlobalVariables.EV_ENERGY_GEAR_EFFICIENCY;
+	}
+	protected double energyAuxiliaryPower() {
+		return energyParameters != null && energyParameters.auxiliaryPower != null
+				? energyParameters.auxiliaryPower : defaultEnergyAuxiliaryPower();
+	}
+	protected double energyRegenCoefficient() {
+		return energyParameters != null && energyParameters.regenCoefficient != null
+				? energyParameters.regenCoefficient : GlobalVariables.EV_ENERGY_REGEN_COEFFICIENT;
+	}
 
 
 	// spline interpolation

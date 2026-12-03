@@ -24,6 +24,8 @@ public class VehicleContext extends DefaultContext<Vehicle> {
 			Comparator.comparingInt(ElectricTaxi::getID);
 	private static final Comparator<Vehicle> VEHICLE_ID_ORDER =
 			Comparator.comparingInt(Vehicle::getID);
+	private static final Comparator<Vehicle> TRANSFER_PRIORITY_ORDER =
+			Comparator.comparingInt(VehicleContext::transferPriority).thenComparingInt(Vehicle::getID);
 	private static final int RECOVERY_PATH_CACHE_MAX_ENTRIES = 16384;
 
 	// For taxi/ride-hailing operation
@@ -53,6 +55,8 @@ public class VehicleContext extends DefaultContext<Vehicle> {
 	private ArrayList<Vehicle> deferredRoadRecoveryBuffer;
 	private Map<Long, List<Road>> recoveryPathCache;
 	private int recoveryPathCacheEpoch;
+	private int recoveryPathCacheCategory = Integer.MIN_VALUE;
+	private long recoveryAccessEpoch = Long.MIN_VALUE;
 
 	public VehicleContext() {
 		super("VehicleContext");
@@ -694,11 +698,15 @@ public class VehicleContext extends DefaultContext<Vehicle> {
 			sortedRecoveries.sort(VEHICLE_ID_ORDER);
 			this.refreshRecoveryPathCacheForTick(ContextCreator.getCurrentTick());
 			for (Vehicle vehicle : sortedRecoveries) {
+				if (this.recoveryPathCacheCategory != vehicle.getAccessCategory()) {
+					this.recoveryPathCache.clear();
+					this.recoveryPathCacheCategory = vehicle.getAccessCategory();
+				}
 				vehicle.performDeferredRoadRecovery(this.recoveryPathCache);
 			}
 
 			drainVehicleQueue(this.allTransferringVehicles, sortedTransfers);
-			sortedTransfers.sort(VEHICLE_ID_ORDER);
+			sortedTransfers.sort(TRANSFER_PRIORITY_ORDER);
 	    
 	    for (Vehicle currentVehicle: sortedTransfers) {
 	        if (currentVehicle.isDormantOnRoad()) {
@@ -740,7 +748,24 @@ public class VehicleContext extends DefaultContext<Vehicle> {
 		}
 	}
 
+	private static int transferPriority(Vehicle vehicle) {
+		Road current = vehicle.getRoad();
+		if (current instanceof ConnectorRoad) return 0; // Release occupied intersections first.
+		RoadContext roads = ContextCreator.getRoadContext();
+		ConnectorRoad connector = roads == null ? null : roads.getConnector(current, vehicle.getNextRoad());
+		if (connector == null) return 1;
+		ConnectorRoad.MovementPriority priority = connector.getMovementPriority(vehicle.getLane(), vehicle.getNextLane());
+		if (priority == ConnectorRoad.MovementPriority.MINOR) return 2;
+		if (priority == ConnectorRoad.MovementPriority.BLOCKED) return 3;
+		return 1;
+	}
+
 	private void refreshRecoveryPathCacheForTick(int tick) {
+		long accessEpoch = LaneAccessControl.getEpoch();
+		if (this.recoveryAccessEpoch != accessEpoch) {
+			this.recoveryPathCache.clear();
+			this.recoveryAccessEpoch = accessEpoch;
+		}
 		if (GlobalVariables.K_SHORTEST_PATH) {
 			if (!this.recoveryPathCache.isEmpty()) {
 				this.recoveryPathCache.clear();

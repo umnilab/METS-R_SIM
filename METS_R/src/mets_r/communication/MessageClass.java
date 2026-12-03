@@ -8,7 +8,48 @@ import java.util.List;
 import com.google.gson.Gson;
 import com.google.gson.reflect.TypeToken;
 
+import mets_r.GlobalVariables;
+import mets_r.mobility.ElectricVehicle;
+
 public class MessageClass{
+	/** Optional creation-only parameters, shared by private EV and fleet requests. */
+	static class VehicleCreationParameters {
+		Double vehicleLength; // m
+		Double vehicleMass; // unladen kg
+		Double batteryCapacity; // kWh
+		Double initialSoc; // fraction [0, 1]
+		Double metersPerKwh; // charging-planning range, m/kWh
+		ElectricVehicle.EnergyParameters energyParameters;
+
+		String validationError() {
+			if (!positive(vehicleLength)) return "vehicleLength must be finite and positive (meters)";
+			if (!positive(vehicleMass)) return "vehicleMass must be finite and positive (unladen kg)";
+			if (!positive(batteryCapacity)) return "batteryCapacity must be finite and positive (kWh)";
+			if (!positive(metersPerKwh)) return "metersPerKwh must be finite and positive (m/kWh)";
+			if (initialSoc != null && (!Double.isFinite(initialSoc) || initialSoc < 0 || initialSoc > 1)) {
+				return "initialSoc must be a finite fraction between 0 and 1";
+			}
+			return energyParameters == null ? null : energyParameters.validationError();
+		}
+
+		private static boolean positive(Double value) {
+			return value == null || Double.isFinite(value) && value > 0;
+		}
+
+		double resolvedLength() {
+			return vehicleLength == null ? GlobalVariables.DEFAULT_VEHICLE_LENGTH : vehicleLength;
+		}
+
+		void applyTo(ElectricVehicle vehicle) {
+			String error = validationError();
+			if (error != null) throw new IllegalArgumentException(error);
+			if (vehicleMass != null) vehicle.setMass_(vehicleMass);
+			vehicle.configureInitialBattery(batteryCapacity, initialSoc);
+			if (metersPerKwh != null) vehicle.setMetersPerKwh(metersPerKwh);
+			vehicle.setEnergyParameters(energyParameters);
+		}
+	}
+
 	class VehIDVehType {
 	int vehicleId;
 	boolean isPrivate;
@@ -105,7 +146,7 @@ public class MessageClass{
 	Integer laneIndex;
 	}
 
-	class InitializeCoSimVehRequest {
+	class InitializeCoSimVehRequest extends VehicleCreationParameters {
 		int vehicleId;
 		Boolean isPrivate;
 		boolean transformCoordinates;
@@ -114,7 +155,6 @@ public class MessageClass{
 		Double z;
 		Double bearing;
 		Double speed;
-		Double vehicleLength;
 		String segmentId;
 		Integer connectorPathId;
 		String destinationRoadId;
@@ -147,12 +187,11 @@ public class MessageClass{
 	Boolean transformCoordinates;
 	}
 
-    class VehIDOrigDestNum{
+    class VehIDOrigDestNum extends VehicleCreationParameters {
 	int vehicleId;
 	int originZoneId;
 	int destinationZoneId;
 	int passengerCount;
-		Double vehicleLength;
 
 	// Constructor
 	public VehIDOrigDestNum(int vehicleId, int originZoneId, int destinationZoneId,
@@ -170,12 +209,11 @@ public class MessageClass{
 	}
     }
 
-    class VehIDOrigRoadDestRoadNum{
+    class VehIDOrigRoadDestRoadNum extends VehicleCreationParameters {
 	int vehicleId;
 	String originRoadId;
 	String destinationRoadId;
 	int passengerCount;
-		Double vehicleLength;
 
 	// Constructor
 	public VehIDOrigRoadDestRoadNum(int vehicleId, String originRoadId,
@@ -280,7 +318,17 @@ public class MessageClass{
 	}
     }
 
-    class OrigRoadDestRoad {
+	static class RouteAccessParameters {
+		String accessCategory;
+		int resolvedAccessCategory() {
+			if (accessCategory == null) return mets_r.facility.LaneAccessControl.PRIVATE_GV;
+			int category = mets_r.facility.LaneAccessControl.maskForNames(java.util.Collections.singletonList(accessCategory));
+			if (Integer.bitCount(category) != 1) throw new IllegalArgumentException("Specify one accessCategory");
+			return category;
+		}
+	}
+
+    class OrigRoadDestRoad extends RouteAccessParameters {
         String originRoadId;
         String destinationRoadId;
 		// Optional vehicle context adds entry wait and a partial origin segment.
@@ -294,7 +342,7 @@ public class MessageClass{
         }
     }
 
-    class OrigRoadDestRoadK {
+    class OrigRoadDestRoadK extends RouteAccessParameters {
         String originRoadId;
         String destinationRoadId;
         int routeCount;
@@ -307,7 +355,7 @@ public class MessageClass{
         }
     }
 
-    class OriginCoordDestCoordTransform {
+    class OriginCoordDestCoordTransform extends RouteAccessParameters {
         double originX;
         double originY;
         double originZ = 0.0;
@@ -330,7 +378,7 @@ public class MessageClass{
         }
     }
 
-    class OriginCoordDestCoordTransformK {
+    class OriginCoordDestCoordTransformK extends RouteAccessParameters {
         double originX;
         double originY;
         double originZ = 0.0;
@@ -670,10 +718,9 @@ public class MessageClass{
         }
     }
 
-    class AddTaxiToZone {
+    class AddTaxiToZone extends VehicleCreationParameters {
 	int zoneId;
 	int vehicleCount;
-		Double vehicleLength;
 
 	public AddTaxiToZone(int zoneId, int vehicleCount) {
 			this(zoneId, vehicleCount, null);
@@ -686,10 +733,18 @@ public class MessageClass{
 	}
     }
 
-    class RouteNameNum {
+    class RouteNameNum extends VehicleCreationParameters {
 	String routeName;
 	int vehicleCount;
-		Double vehicleLength;
+	String serviceType;
+	@Override
+	String validationError() {
+		String error = super.validationError();
+		if (error != null) return error;
+		if (serviceType != null && !serviceType.equals("FIXED_ROUTE") && !serviceType.equals("MICROTRANSIT"))
+			return "serviceType must be FIXED_ROUTE or MICROTRANSIT";
+		return null;
+	}
 
 	public RouteNameNum(String routeName, int vehicleCount) {
 			this(routeName, vehicleCount, null);

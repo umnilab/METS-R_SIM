@@ -111,6 +111,7 @@ public final class ConnectorRoad extends Road {
 		this.setDownStreamJunction(intersectionID);
 		this.addDownStreamRoad(targetRoad.getID());
 		this.setSpeedLimit(Math.min(sourceRoad.getSpeedLimit(), targetRoad.getSpeedLimit()));
+		this.setRoundaboutSpeedCap(Math.min(sourceRoad.getRoundaboutSpeedCap(), targetRoad.getRoundaboutSpeedCap()));
 		double maxLength = 0.0;
 		double explicitSpeed = Double.POSITIVE_INFINITY;
 		for (ConnectorPath path : this.paths) {
@@ -135,8 +136,9 @@ public final class ConnectorRoad extends Road {
 			connectorLane.setDeclaredLength(path.getDeclaredLength());
 			connectorLane.setGeometricLength(geometricPathLength);
 			connectorLane.setLength(pathLength);
-			connectorLane.setSpeed(Double.isFinite(path.getSpeed()) && path.getSpeed() >= 0.0
-					? path.getSpeed() : this.getSpeedLimit());
+			connectorLane.setSpeed(Math.min(this.getRoundaboutSpeedCap(),
+					Double.isFinite(path.getSpeed()) && path.getSpeed() >= 0.0
+							? path.getSpeed() : this.getSpeedLimit()));
 			if (path.getSourceLane() != null) connectorLane.addUpStreamLane(path.getSourceLane().getID());
 			if (path.getTargetLane() != null) connectorLane.addDownStreamLane(path.getTargetLane().getID());
 			this.addLane(connectorLane);
@@ -688,6 +690,11 @@ public final class ConnectorRoad extends Road {
 		return connectorLane == null ? null : this.pathsByLaneID.get(connectorLane.getID());
 	}
 
+	/** Native entry only; authoritative external pose attachment bypasses this gate. */
+	public boolean canEnterByPriority(Vehicle vehicle, ConnectorPath path) {
+		return path != null && path.priorityRule.canEnter(vehicle, this, path);
+	}
+
 	public static MovementPriority movementPriorityForState(String state) {
 		if (state == null || state.trim().isEmpty()) return MovementPriority.UNKNOWN;
 		switch (state.trim().charAt(0)) {
@@ -760,8 +767,8 @@ public final class ConnectorRoad extends Road {
 
 	public static final class ConnectorPath {
 		private final int connectorPathID;
-		private final Lane sourceLane;
-		private final Lane targetLane;
+		private final LaneRef sourceLane;
+		private final LaneRef targetLane;
 		private final List<Coordinate> centerLine;
 		private final List<String> viaLaneIDs;
 		private final List<String> internalEdgeIDs;
@@ -773,6 +780,10 @@ public final class ConnectorRoad extends Road {
 		private final double declaredLength;
 		private final double speed;
 		private final boolean explicitGeometry;
+		private int requestIndex = -1;
+		private String response = "";
+		private String foes = "";
+		JunctionPriority.Rule priorityRule = JunctionPriority.Rule.EMPTY;
 
 		public ConnectorPath(Lane sourceLane, Lane targetLane, List<Coordinate> centerLine) {
 			this(sourceLane, targetLane, centerLine, Collections.<String>emptyList(),
@@ -797,8 +808,8 @@ public final class ConnectorRoad extends Road {
 				String direction, String state, String trafficLightID, Integer linkIndex,
 				double declaredLength, double speed, boolean explicitGeometry) {
 			this.connectorPathID = connectorPathID;
-			this.sourceLane = sourceLane;
-			this.targetLane = targetLane;
+			this.sourceLane = LaneRef.of(sourceLane);
+			this.targetLane = LaneRef.of(targetLane);
 			this.centerLine = Collections.unmodifiableList(deepCopy(centerLine));
 			this.viaLaneIDs = Collections.unmodifiableList(new ArrayList<String>(
 					viaLaneIDs == null ? Collections.<String>emptyList() : viaLaneIDs));
@@ -830,6 +841,9 @@ public final class ConnectorRoad extends Road {
 			this.declaredLength = template.declaredLength;
 			this.speed = template.speed;
 			this.explicitGeometry = template.explicitGeometry;
+			this.requestIndex = template.requestIndex;
+			this.response = template.response;
+			this.foes = template.foes;
 		}
 
 		private ConnectorPath withConnectorPathID(int connectorPathID) {
@@ -837,21 +851,33 @@ public final class ConnectorRoad extends Road {
 		}
 
 		private ConnectorPath withCenterLine(List<Coordinate> newCenterLine) {
-			return new ConnectorPath(this.connectorPathID, this.sourceLane,
-					this.targetLane, newCenterLine, this.viaLaneIDs,
+			ConnectorPath copy = new ConnectorPath(this.connectorPathID, this.getSourceLane(),
+					this.getTargetLane(), newCenterLine, this.viaLaneIDs,
 					this.internalEdgeIDs, this.parameters, this.direction, this.state,
 					this.trafficLightID, this.linkIndex, this.declaredLength,
 					this.speed, this.explicitGeometry);
+			return copy.withJunctionRequest(this.requestIndex, this.response, this.foes);
 		}
+
+		public ConnectorPath withJunctionRequest(int index, String response, String foes) {
+			this.requestIndex = index;
+			this.response = response == null ? "" : response;
+			this.foes = foes == null ? "" : foes;
+			return this;
+		}
+
+		int getRequestIndex() { return this.requestIndex; }
+		String getResponse() { return this.response; }
+		String getFoes() { return this.foes; }
 
 		public int getConnectorPathID() { return this.connectorPathID; }
 
 		public Lane getSourceLane() {
-			return this.sourceLane;
+			return this.sourceLane == null ? null : this.sourceLane.get();
 		}
 
 		public Lane getTargetLane() {
-			return this.targetLane;
+			return this.targetLane == null ? null : this.targetLane.get();
 		}
 
 		public List<Coordinate> getCenterLine() {

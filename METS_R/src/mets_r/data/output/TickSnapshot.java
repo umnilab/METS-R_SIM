@@ -307,7 +307,7 @@ public class TickSnapshot {
 		double bearing = vehicle.getSnapshotBearing(prev_x, prev_y, coordinate);
 
 		VehicleSnapshot snapshot = new VehicleSnapshot(id, prev_x, prev_y, x, y, bearing, speed, originalX, originalY, destX,
-				destY, vehicleClass);
+				destY, vehicleClass, vehicle.getRoad() == null ? -1 : vehicle.getRoad().getID());
 		synchronized(this.vehicles) {
 			this.vehicles.put(id, snapshot);
 		}

@@ -3,6 +3,7 @@ package mets_r.data.input;
 import org.xml.sax.helpers.DefaultHandler;
 
 import mets_r.ContextCreator;
+import mets_r.GlobalVariables;
 import mets_r.facility.Junction;
 import mets_r.facility.Lane;
 import mets_r.facility.Road;
@@ -135,6 +136,9 @@ public class SumoXML {
 		private final double declaredLength;
 		private final double speed;
 		private final boolean explicitGeometry;
+		private int requestIndex = -1;
+		private String response = "";
+		private String foes = "";
 
 		ConnectorPathData(int sourceRoadID, int targetRoadID, int sourceLaneID,
 				int targetLaneID, int junctionID, String sourceRoadOrigID,
@@ -193,6 +197,9 @@ public class SumoXML {
 		public double getDeclaredLength() { return this.declaredLength; }
 		public double getSpeed() { return this.speed; }
 		public boolean hasExplicitGeometry() { return this.explicitGeometry; }
+		public int getRequestIndex() { return this.requestIndex; }
+		public String getResponse() { return this.response; }
+		public String getFoes() { return this.foes; }
 	}
 	
 	public SumoXML(String xml_file) {
@@ -301,6 +308,10 @@ public class SumoXML {
 		ArrayList<ConnectorPathData> connectorPaths;
 		Map<Long, List<ConnectorPathData>> connectorPathsByMovement;
 		RawConnection currentConnection;
+		Map<String, List<String>> junctionInternalLanes;
+		Map<String, Map<Integer, String[]>> junctionRequests;
+		String currentRequestJunction;
+		List<List<String>> roundabouts;
 		
 		Road currentRoad;
 		Junction currentJunction;
@@ -841,6 +852,17 @@ public class SumoXML {
 						root.direction, root.state, root.trafficLightID,
 						root.linkIndex, hasDeclaredLength ? declaredLength : Double.NaN,
 						Double.isFinite(speed) ? speed : Double.NaN, explicitGeometry);
+				// Junction request indices follow intLanes order, not TLS linkIndex.
+				List<String> orderedInternalLanes = junctionInternalLanes.get(junctionOrigID);
+				if (orderedInternalLanes != null && root.viaLaneID != null) {
+					path.requestIndex = orderedInternalLanes.indexOf(root.viaLaneID);
+					Map<Integer, String[]> requests = junctionRequests.get(junctionOrigID);
+					String[] request = requests == null ? null : requests.get(path.requestIndex);
+					if (request != null) {
+						path.response = request[0];
+						path.foes = request[1];
+					}
+				}
 				connectorPaths.add(path);
 				if (explicitGeometry) {
 					sourceLane.setExplicitTurningCoords(targetLaneID,
@@ -854,6 +876,66 @@ public class SumoXML {
 			ContextCreator.logger.info("Loaded " + connectorPaths.size()
 					+ " SUMO connector paths; " + explicitGeometryCount
 					+ " use explicit internal-lane geometry.");
+		}
+
+		/** Approximate a validated SUMO circle by its perimeter, once at loading. */
+		private void applyRoundaboutSpeedCaps() {
+			if (!Double.isFinite(GlobalVariables.ROUNDABOUT_LATERAL_ACCELERATION)
+					|| GlobalVariables.ROUNDABOUT_LATERAL_ACCELERATION <= 0.0) {
+				throw new IllegalArgumentException("ROUNDABOUT_LATERAL_ACCELERATION must be finite and positive");
+			}
+			int capped = 0;
+			for (List<String> memberNames : roundabouts) {
+				LinkedHashSet<Integer> members = new LinkedHashSet<Integer>();
+				for (String name : memberNames) {
+					Integer id = roadIDMap.get(name);
+					if (id != null) members.add(id);
+				}
+				if (members.size() < 2 || members.size() != memberNames.size()) continue;
+				Map<Integer, Integer> successor = new LinkedHashMap<Integer, Integer>();
+				boolean valid = true;
+				for (Integer id : members) {
+					for (Integer downstream : roads.get(id).getDownStreamRoads()) {
+						if (!members.contains(downstream)) continue;
+						if (successor.put(id, downstream) != null) { valid = false; break; }
+					}
+					if (!successor.containsKey(id)) valid = false;
+					if (!valid) break;
+				}
+				if (!valid) continue;
+				LinkedHashSet<Integer> visited = new LinkedHashSet<Integer>();
+				Integer current = members.iterator().next();
+				double perimeter = 0.0;
+				while (visited.add(current)) {
+					Road road = roads.get(current);
+					// Road/lane logical lengths are initialized later by CityContext.
+					// The imported declared lengths are already available here.
+					double physicalLength = Double.POSITIVE_INFINITY;
+					for (Lane lane : road.getLanes()) {
+						double length = lane.getDeclaredLength();
+						if (!Double.isFinite(length)) length = connectorLineDistance(lane.getCoords());
+						if (Double.isFinite(length)) physicalLength = Math.min(physicalLength, Math.max(0.0, length));
+					}
+					perimeter += physicalLength;
+					Integer next = successor.get(current);
+					double connectorLength = Double.POSITIVE_INFINITY;
+					for (ConnectorPathData path : getConnectorPaths(current, next)) {
+						double length = path.getDeclaredLength();
+						if (!Double.isFinite(length)) length = connectorLineDistance(path.getCenterLine());
+						if (Double.isFinite(length)) connectorLength = Math.min(connectorLength, Math.max(0.0, length));
+					}
+					if (Double.isFinite(connectorLength)) perimeter += connectorLength;
+					current = next;
+				}
+				// Disjoint loops or malformed giant roundabout metadata are not circles.
+				if (visited.size() != members.size() || !current.equals(members.iterator().next())
+						|| !Double.isFinite(perimeter) || perimeter <= 0.0) continue;
+				double cap = Math.sqrt(GlobalVariables.ROUNDABOUT_LATERAL_ACCELERATION * perimeter / (2.0 * Math.PI));
+				for (Integer id : members) roads.get(id).setRoundaboutSpeedCap(cap);
+				capped++;
+			}
+			if (capped > 0) ContextCreator.logger.info("Applied lateral-acceleration speed limits to "
+					+ capped + " validated SUMO roundabouts.");
 		}
 		
 		@Override
@@ -873,6 +955,10 @@ public class SumoXML {
 			connectorPaths = new ArrayList<ConnectorPathData>();
 			connectorPathsByMovement = Collections.emptyMap();
 			currentConnection = null;
+			junctionInternalLanes = new LinkedHashMap<String, List<String>>();
+			junctionRequests = new LinkedHashMap<String, Map<Integer, String[]>>();
+			currentRequestJunction = null;
+			roundabouts = new ArrayList<List<String>>();
 			
 			roadLane = new LinkedHashMap<Integer, List<Integer>>();
 			signals = new LinkedHashMap<Integer, LinkedHashMap<Integer, Signal>>();
@@ -1039,6 +1125,12 @@ public class SumoXML {
 			
 			//Handle the junction
 			if (qName.equalsIgnoreCase("junction")) {
+				currentRequestJunction = attributes.getValue("id");
+				String internalLaneOrder = attributes.getValue("intLanes");
+				junctionInternalLanes.put(currentRequestJunction,
+						internalLaneOrder == null || internalLaneOrder.trim().isEmpty()
+								? Collections.<String>emptyList()
+								: Arrays.asList(internalLaneOrder.trim().split("\\s+")));
 				if((attributes.getValue("type") == null) || !attributes.getValue("type").equalsIgnoreCase("internal")) {
 					int junction_id = generateJunctionID(attributes.getValue("id"));
 					// Generate specific type of junction
@@ -1069,7 +1161,16 @@ public class SumoXML {
 			
 			// Handle the request
 			if (qName.equalsIgnoreCase("request")) {
-				// do nothing
+				if (currentRequestJunction != null) {
+					junctionRequests.computeIfAbsent(currentRequestJunction,
+							key -> new LinkedHashMap<Integer, String[]>()).put(
+							Integer.parseInt(attributes.getValue("index")),
+							new String[] {attributes.getValue("response"), attributes.getValue("foes")});
+				}
+			}
+			if (qName.equalsIgnoreCase("roundabout")) {
+				String edges = attributes.getValue("edges");
+				if (edges != null && !edges.trim().isEmpty()) roundabouts.add(Arrays.asList(edges.trim().split("\\s+")));
 			}
 			
 			// Handle the signal
@@ -1201,6 +1302,7 @@ public class SumoXML {
 				rawConnections.add(currentConnection);
 				currentConnection = null;
 			}
+			if (qName.equalsIgnoreCase("junction")) currentRequestJunction = null;
 			
 			if (qName.equalsIgnoreCase("tlLogic") && inSignal) {
 			    // create signals
@@ -1367,6 +1469,10 @@ public class SumoXML {
 				}
 
 				buildExplicitConnectorPaths();
+				applyRoundaboutSpeedCaps();
+				junctionInternalLanes.clear();
+				junctionRequests.clear();
+				roundabouts.clear();
 				// Keep physical lane geometry immutable after parsing. Transition-specific
 				// cleanup belongs to connector/turning paths; changing a shared target
 				// lane here can collapse its length for every incoming movement.

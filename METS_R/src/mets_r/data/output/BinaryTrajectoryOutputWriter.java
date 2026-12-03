@@ -44,7 +44,8 @@ import mets_r.mobility.Vehicle;
  */
 public class BinaryTrajectoryOutputWriter implements DataConsumer {
 	private static final String FORMAT_NAME = "metsr-trajectory-binary";
-	private static final int FORMAT_VERSION = 8;
+	// Version 8 advertised vehicle roadId fields but did not write their bytes.
+	private static final int FORMAT_VERSION = 9;
 	private static final String CHUNK_MAGIC = "MRTB";
 
 	private boolean append;
@@ -412,6 +413,7 @@ public class BinaryTrajectoryOutputWriter implements DataConsumer {
 		manifest.put("chunks", this.chunks);
 		manifest.put("activeChunk", this.createActiveChunkManifest());
 		manifest.put("roadIdDictionary", this.roadIdDictionary);
+		manifest.put("vehicleRoadIdEncoding", "simulationSegmentId");
 		manifest.put("zoneDictionary", this.zoneDictionary);
 		manifest.put("chargingStationDictionary", this.chargingStationDictionary);
 		manifest.put("busRouteDictionary", this.busRouteDictionary);
@@ -723,6 +725,7 @@ public class BinaryTrajectoryOutputWriter implements DataConsumer {
 			this.writer.writeInt(scaledX(vehicle.getDestX()));
 			this.writer.writeInt(scaledY(vehicle.getDestY()));
 			this.writer.writeInt(vehicle.getvehicleClass());
+			this.writer.writeInt(vehicle.getRoadID());
 		}
 	}
 
@@ -731,7 +734,7 @@ public class BinaryTrajectoryOutputWriter implements DataConsumer {
 		for (EVSnapshot ev : records) {
 			this.writeEVFields(outputVehicleID(ev.getId(), Vehicle.EV), ev.getPrevX(), ev.getPrevY(), ev.getX(), ev.getY(),
 					ev.getBearing(), ev.getSpeed(), ev.getOriginID(), ev.getDestID(),
-					ev.getBatteryLevel(), ev.getTotalEnergyConsumption());
+					ev.getBatteryLevel(), ev.getTotalEnergyConsumption(), ev.getRoadID());
 			this.writer.writeInt(ev.getTripNumber());
 		}
 	}
@@ -741,7 +744,7 @@ public class BinaryTrajectoryOutputWriter implements DataConsumer {
 		for (ETaxiSnapshot ev : records) {
 			this.writeEVFields(ev.getId(), ev.getPrevX(), ev.getPrevY(), ev.getX(), ev.getY(),
 					ev.getBearing(), ev.getSpeed(), ev.getOriginID(), ev.getDestID(),
-					ev.getBatteryLevel(), ev.getTotalEnergyConsumption());
+					ev.getBatteryLevel(), ev.getTotalEnergyConsumption(), ev.getRoadID());
 			this.writer.writeInt(ev.getMatchedRequests());
 			this.writer.writeInt(ev.getMatchedPassengers());
 			this.writer.writeInt(ev.getPickupRequests());
@@ -764,6 +767,7 @@ public class BinaryTrajectoryOutputWriter implements DataConsumer {
 			this.writer.writeFloat((float) bus.getSpeed());
 			this.writer.writeFloat((float) bus.getBatteryLevel());
 			this.writer.writeFloat((float) bus.getTotalEnergyConsumption());
+			this.writer.writeInt(bus.getRoadID());
 			this.writer.writeInt(bus.getMatchedRequests());
 			this.writer.writeInt(bus.getMatchedPassengers());
 			this.writer.writeInt(bus.getPickupRequests());
@@ -868,7 +872,7 @@ public class BinaryTrajectoryOutputWriter implements DataConsumer {
 
 	private void writeEVFields(int id, double prevX, double prevY, double x, double y,
 			double bearing, double speed, int originID, int destID, double batteryLevel,
-			double energyConsumption) throws IOException {
+			double energyConsumption, int roadID) throws IOException {
 		this.writer.writeInt(id);
 		this.writer.writeInt(scaledX(prevX));
 		this.writer.writeInt(scaledY(prevY));
@@ -880,6 +884,7 @@ public class BinaryTrajectoryOutputWriter implements DataConsumer {
 		this.writer.writeInt(destID);
 		this.writer.writeFloat((float) batteryLevel);
 		this.writer.writeFloat((float) energyConsumption);
+		this.writer.writeInt(roadID);
 	}
 
 	private int outputVehicleID(int agentID, int vehicleClass) {

@@ -65,6 +65,7 @@ import mets_r.data.input.SumoXML;
 import mets_r.facility.ChargingStation;
 import mets_r.facility.ConnectorRoad;
 import mets_r.facility.Lane;
+import mets_r.facility.LaneAccessControl;
 import mets_r.facility.Node;
 import mets_r.facility.Road;
 import mets_r.facility.Signal;
@@ -120,6 +121,7 @@ public class ControlMessageHandler extends MessageHandler {
 		messageHandlers.put("updateEdgeWeight", this::updateEdgeWeight);
 		messageHandlers.put("updateTargetSpeed", this::updateTargetSpeed);
 		messageHandlers.put("updateRoadParkingCapacity", this::updateRoadParkingCapacity);
+		messageHandlers.put("setAccessControlledLane", this::setAccessControlledLane);
 
 		// =============================================================
 		// Traffic signals
@@ -214,6 +216,47 @@ public class ControlMessageHandler extends MessageHandler {
 			}
 		}
 		return false;
+	}
+
+	/** Convert existing physical lanes and replace their complete admission policies at a safe boundary. */
+	private HashMap<String, Object> setAccessControlledLane(JSONObject message) {
+		HashMap<String, Object> response = new HashMap<String, Object>();
+		try {
+			if (!message.containsKey("data")) throw new IllegalArgumentException("data must be a lane policy array");
+			LaneAccessControl.PolicyConfig[] configs = new Gson().fromJson(
+					message.get("data").toString(), LaneAccessControl.PolicyConfig[].class);
+			if (configs == null) throw new IllegalArgumentException("data must be a lane policy array");
+			return ContextCreator.runAtStepBoundary(() -> {
+				HashMap<String, Object> result = new HashMap<String, Object>();
+				ArrayList<Object> records = new ArrayList<Object>();
+				int tick = ContextCreator.getCurrentTick();
+				for (LaneAccessControl.PolicyConfig config : configs) {
+					Map<String, Object> record;
+					try {
+						record = LaneAccessControl.describe(LaneAccessControl.configure(config, tick));
+						record.put("status", "ok");
+					} catch (IllegalArgumentException invalid) {
+						record = new LinkedHashMap<String, Object>();
+						if (config != null && config.laneId != null) record.put("laneId", config.laneId);
+						if (config != null && config.laneOrigId != null) record.put("laneOrigId", config.laneOrigId);
+						record.put("status", "error");
+						record.put("errorCode", "INVALID_LANE_ACCESS");
+						record.put("message", invalid.getMessage());
+					}
+					records.add(record);
+				}
+				result.put("data", records);
+				result.put("tick", tick);
+				result.put("status", "ok");
+				return result;
+			});
+		} catch (Exception failure) {
+			response.put("status", "error");
+			response.put("errorCode", failure instanceof IllegalStateException
+					? "SIMULATION_BOUNDARY_UNAVAILABLE" : "INVALID_LANE_ACCESS");
+			response.put("message", failure.getMessage());
+			return response;
+		}
 	}
 
 	// =============================================================
@@ -783,25 +826,15 @@ public class ControlMessageHandler extends MessageHandler {
 	// PRIVATE-VEHICLE TRIP GENERATION
 	// =============================================================
 
-	private static boolean isValidOptionalVehicleLength(Double length) {
-		return length == null || (Double.isFinite(length.doubleValue())
-				&& length.doubleValue() > 0.0);
-	}
-
-	private static String invalidVehicleLengthWarning() {
-		return "length must be a finite positive value in meters";
-	}
-
 	/**
 	* Generate a one-shot private-EV trip between two zones. If a vehicle
 	* with the given {@code vehicleId} is not yet registered, a new
 	* {@link ElectricVehicle} is created on the fly.
 	*
-	* <p>Input DATA: list of {@code {vehicleId, orig, dest, num, length}} where
-	* {@code orig}/{@code dest} are zone IDs (use {@code <= 0} for random) and
-	* optional {@code length} is the vehicle length in meters. It is used only
-	* when {@code vehicleId} is first created; later trips retain that vehicle's
-	* original length.
+	* <p>Input DATA: list of {@code {vehicleId, originZoneId, destinationZoneId,
+	* passengerCount}} (zone IDs {@code <= 0} select a random zone), plus optional
+	* {@link MessageClass.VehicleCreationParameters}. Creation parameters apply
+	* only to a new vehicle; later trips retain its existing parameters and battery.
 	*/
     private HashMap<String, Object> generateTrip(JSONObject jsonMsg) {
 	HashMap<String, Object> jsonAns = new HashMap<String, Object>();
@@ -818,11 +851,13 @@ public class ControlMessageHandler extends MessageHandler {
 			for(VehIDOrigDestNum vehIDVehTypeOrigDest:  vehIDVehTypeOrigDests) {
 				// Get data
 				int vehicleId = vehIDVehTypeOrigDest.vehicleId;
-					if (!isValidOptionalVehicleLength(vehIDVehTypeOrigDest.vehicleLength)) {
+					String parameterError = vehIDVehTypeOrigDest.validationError();
+					if (parameterError != null) {
 						HashMap<String, Object> record2 = new HashMap<String, Object>();
 						record2.put("vehicleId", vehicleId);
 						record2.put("status", "error");
-						record2.put("message", invalidVehicleLengthWarning());
+						record2.put("errorCode", "INVALID_VEHICLE_PARAMETERS");
+						record2.put("message", parameterError);
 						jsonData.add(record2);
 						continue;
 					}
@@ -909,11 +944,9 @@ public class ControlMessageHandler extends MessageHandler {
 
 					// Assign trips
 					if (v == null) {
-						double initialLength = vehIDVehTypeOrigDest.vehicleLength == null
-								? GlobalVariables.DEFAULT_VEHICLE_LENGTH
-								: vehIDVehTypeOrigDest.vehicleLength.doubleValue();
 						v = new ElectricVehicle(Vehicle.EV,
-								Vehicle.NONE_OF_THE_ABOVE, initialLength);
+								Vehicle.NONE_OF_THE_ABOVE, vehIDVehTypeOrigDest.resolvedLength());
+						vehIDVehTypeOrigDest.applyTo(v);
 						ContextCreator.getVehicleContext().registerPrivateEV(vehicleId, v);
 					}
 					int origRoad = originZone.sampleRoad(false);
@@ -946,10 +979,9 @@ public class ControlMessageHandler extends MessageHandler {
      * Like {@link #generateTrip} but with origin/destination specified as
      * road IDs instead of zone IDs.
      *
-	* <p>Input DATA: list of {@code {vehicleId, orig, dest, num, length}} where
-	* {@code orig} and {@code dest} are original road IDs and optional
-	* {@code length} is the vehicle length in meters. It is used only when
-	* {@code vehicleId} is first created.
+	* <p>Input DATA: list of {@code {vehicleId, originRoadId, destinationRoadId,
+	* passengerCount}}, plus optional {@link MessageClass.VehicleCreationParameters}.
+	* Road IDs are original IDs. Creation parameters apply only to new vehicles.
      */
 	private HashMap<String, Object> generateTripsByRoad(JSONObject jsonMsg) {
 	HashMap<String, Object> jsonAns = new HashMap<String, Object>();
@@ -966,11 +998,13 @@ public class ControlMessageHandler extends MessageHandler {
 			for(VehIDOrigRoadDestRoadNum vehIDVehTypeOrigDest:  vehIDVehTypeOrigDests) {
 				// Get data
 				int vehicleId = vehIDVehTypeOrigDest.vehicleId;
-					if (!isValidOptionalVehicleLength(vehIDVehTypeOrigDest.vehicleLength)) {
+					String parameterError = vehIDVehTypeOrigDest.validationError();
+					if (parameterError != null) {
 						HashMap<String, Object> record2 = new HashMap<String, Object>();
 						record2.put("vehicleId", vehicleId);
 						record2.put("status", "error");
-						record2.put("message", invalidVehicleLengthWarning());
+						record2.put("errorCode", "INVALID_VEHICLE_PARAMETERS");
+						record2.put("message", parameterError);
 						jsonData.add(record2);
 						continue;
 					}
@@ -1033,11 +1067,9 @@ public class ControlMessageHandler extends MessageHandler {
 
 					// Assign trips
 					if (v == null) {
-						double initialLength = vehIDVehTypeOrigDest.vehicleLength == null
-								? GlobalVariables.DEFAULT_VEHICLE_LENGTH
-								: vehIDVehTypeOrigDest.vehicleLength.doubleValue();
 						v = new ElectricVehicle(Vehicle.EV,
-								Vehicle.NONE_OF_THE_ABOVE, initialLength);
+								Vehicle.NONE_OF_THE_ABOVE, vehIDVehTypeOrigDest.resolvedLength());
+						vehIDVehTypeOrigDest.applyTo(v);
 						ContextCreator.getVehicleContext().registerPrivateEV(vehicleId, v);
 					}
 					v.initializePlan(originZoneID, originRoad.getID(), (int) ContextCreator.getCurrentTick());
@@ -1303,9 +1335,9 @@ public class ControlMessageHandler extends MessageHandler {
 	* and, when applicable, connector lane pair are inferred from geometry.
 	*
 	* <p>Input DATA: list of {@code {vehicleId, x, y, z?, bearing, speed,
-	* transformCoordinates?, length?, segmentId?/roadId?,
+	* transformCoordinates?, segmentId?,
 	* connectorPathId? (zero-based and connector-local),
-	* destinationRoadId}}.
+	* destinationRoadId}}, plus optional {@link MessageClass.VehicleCreationParameters}.
 	* {@code isPrivate} may be omitted or {@code true}; public fleet vehicles require
 	* their normal fleet initialization. The pose is the vehicle's front position
 	* and is rejected, rather than shifted, when its footprint overlaps a vehicle.
@@ -1354,9 +1386,10 @@ public class ControlMessageHandler extends MessageHandler {
 							"x, y, bearing, and non-negative speed must be finite"));
 					continue;
 				}
-				if (!isValidOptionalVehicleLength(request.vehicleLength)) {
-					jsonData.add(coSimTeleportFailure(request.vehicleId, "INVALID_LENGTH",
-							invalidVehicleLengthWarning()));
+				String parameterError = request.validationError();
+				if (parameterError != null) {
+					jsonData.add(coSimTeleportFailure(request.vehicleId, "INVALID_VEHICLE_PARAMETERS",
+							parameterError));
 					continue;
 				}
 				String destinationID = firstNonBlank(
@@ -1397,10 +1430,10 @@ public class ControlMessageHandler extends MessageHandler {
 							"No controlled road, lane, or connector matches the authoritative pose"));
 					continue;
 				}
-				double vehicleLength = request.vehicleLength == null
-						? GlobalVariables.DEFAULT_VEHICLE_LENGTH : request.vehicleLength.doubleValue();
+				double vehicleLength = request.resolvedLength();
 				ElectricVehicle candidateVehicle = new ElectricVehicle(
 						Vehicle.EV, Vehicle.NONE_OF_THE_ABOVE, vehicleLength);
+				request.applyTo(candidateVehicle);
 				if (CoSimMapMatcher.overlapsAnyVehicle(candidateVehicle, pose,
 						request.bearing.doubleValue(), null)) {
 					jsonData.add(coSimTeleportFailure(request.vehicleId, "POSE_OVERLAP",
@@ -1424,6 +1457,7 @@ public class ControlMessageHandler extends MessageHandler {
 						if (candidateVehicle.isOnRoad()) candidateVehicle.leaveNetwork();
 						candidateVehicle = new ElectricVehicle(
 								Vehicle.EV, Vehicle.NONE_OF_THE_ABOVE, vehicleLength);
+						request.applyTo(candidateVehicle);
 					}
 				}
 				if (vehicle == null || applied == null) {
@@ -6223,8 +6257,8 @@ public class ControlMessageHandler extends MessageHandler {
 
 	/**
 	* Dynamically spawns e-taxis parked at a specified zone.
-	* <p>Input DATA: list of {@code {zoneId, num, length}}. Optional
-	* {@code length} is applied to every spawned taxi in the record, in meters.
+	* <p>Input DATA: list of {@code {zoneId, vehicleCount}}, plus optional
+	* {@link MessageClass.VehicleCreationParameters} applied to every spawned taxi.
 	* <p>Output DATA: list of {@code {zoneId, IDs, STATUS}} with the
 	* assigned vehicle IDs.
 	*/
@@ -6242,11 +6276,13 @@ public class ControlMessageHandler extends MessageHandler {
 			ArrayList<Object> jsonData = new ArrayList<Object>();
 
 			for (AddTaxiToZone req : requests) {
-				if (!isValidOptionalVehicleLength(req.vehicleLength)) {
+				String parameterError = req.validationError();
+				if (parameterError != null) {
 					HashMap<String, Object> record = new HashMap<String, Object>();
 					record.put("zoneId", req.zoneId);
 					record.put("status", "error");
-					record.put("message", invalidVehicleLengthWarning());
+					record.put("errorCode", "INVALID_VEHICLE_PARAMETERS");
+					record.put("message", parameterError);
 					jsonData.add(record);
 					continue;
 				}
@@ -6280,9 +6316,8 @@ public class ControlMessageHandler extends MessageHandler {
 
 				ArrayList<Integer> spawnedIDs = new ArrayList<Integer>();
 				for (int i = 0; i < req.vehicleCount; i++) {
-					double length = req.vehicleLength == null
-							? GlobalVariables.DEFAULT_VEHICLE_LENGTH : req.vehicleLength.doubleValue();
-					ElectricTaxi v = new ElectricTaxi(length);
+					ElectricTaxi v = new ElectricTaxi(req.resolvedLength());
+					req.applyTo(v);
 					ContextCreator.getVehicleContext().add(v);
 					v.initializePlan(req.zoneId, departureRoadID, (int) ContextCreator.getCurrentTick());
 					v.getParked(zone);
@@ -6317,8 +6352,8 @@ public class ControlMessageHandler extends MessageHandler {
 
 	/**
 	* Dynamically spawns e-buses on an existing named route.
-	* <p>Input DATA: list of {@code {routeName, num, length}}. Optional
-	* {@code length} is applied to every spawned bus in the record, in meters.
+	* <p>Input DATA: list of {@code {routeName, vehicleCount}}, plus optional
+	* {@link MessageClass.VehicleCreationParameters} applied to every spawned bus.
 	* <p>Output DATA: list of {@code {routeName, IDs, STATUS}} with the
 	* assigned vehicle IDs.
 	*/
@@ -6336,11 +6371,13 @@ public class ControlMessageHandler extends MessageHandler {
 			ArrayList<Object> jsonData = new ArrayList<Object>();
 
 			for (RouteNameNum req : requests) {
-				if (!isValidOptionalVehicleLength(req.vehicleLength)) {
+				String parameterError = req.validationError();
+				if (parameterError != null) {
 					HashMap<String, Object> record = new HashMap<String, Object>();
 					record.put("routeName", req.routeName);
 					record.put("status", "error");
-					record.put("message", invalidVehicleLengthWarning());
+					record.put("errorCode", "INVALID_VEHICLE_PARAMETERS");
+					record.put("message", parameterError);
 					jsonData.add(record);
 					continue;
 				}
@@ -6376,10 +6413,10 @@ public class ControlMessageHandler extends MessageHandler {
 
 				ArrayList<Integer> spawnedIDs = new ArrayList<Integer>();
 				for (int i = 0; i < req.vehicleCount; i++) {
-					double length = req.vehicleLength == null
-							? GlobalVariables.DEFAULT_VEHICLE_LENGTH : req.vehicleLength.doubleValue();
 					ElectricBus b = new ElectricBus(
-							routeID, stopZones, departureTime, length);
+							routeID, stopZones, departureTime, req.resolvedLength());
+					req.applyTo(b);
+					if (req.serviceType != null) b.setServiceType(ElectricBus.ServiceType.valueOf(req.serviceType));
 					b.addPlan(startZone.getID(), startZone.getClosestRoad(false), ContextCreator.getCurrentTick());
 					ContextCreator.getVehicleContext().add(b);
 					b.setCurrentCoord(startZone.getCoord());

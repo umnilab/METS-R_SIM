@@ -222,8 +222,18 @@ public class Road {
 	}
 
 	// Get the speed limit
+	private double roundaboutSpeedCap = Double.POSITIVE_INFINITY;
+	public double getRoundaboutSpeedCap() { return roundaboutSpeedCap; }
+	public synchronized void setRoundaboutSpeedCap(double cap) {
+		if (Double.isNaN(cap) || cap <= 0.0) throw new IllegalArgumentException("Roundabout cap must be positive");
+		roundaboutSpeedCap = cap;
+		this.speedLimit_ = Math.min(this.speedLimit_, cap);
+		for (Lane lane : this.lanes) lane.setSpeed(Math.min(lane.getSpeed(), cap));
+		resetTravelTimeEstimator();
+	}
+
 	public double getSpeedLimit() {
-		return this.speedLimit_;
+		return Math.min(this.speedLimit_, roundaboutSpeedCap);
 	}
 
 	/* New step function using node based routing */
@@ -288,8 +298,7 @@ public class Road {
 							continue;
 						}
 						if (tickcount >= departTime) {
-							boolean busTrip = (v.getVehicleClass() == Vehicle.EBUS);
-							if (busTrip && !v.hasPendingRecovery() && v.getOriginID() == v.getDestID()) {
+							if (v.isNonDrivingBusActivity()) {
 								roadContext.removeVehicleFromEnteringQueues(v);
 								v.reachDest();
 							} else if (v.enterNetwork(this)) {
@@ -511,6 +520,7 @@ public class Road {
 
 	public void sortLanes() {
 		Collections.sort(this.lanes, new LaneComparator());
+		for (int i = 0; i < this.lanes.size(); i++) this.lanes.get(i).bindReference(this, i);
 	}
 
 	public Node getUpStreamNode() {
@@ -922,6 +932,7 @@ public class Road {
 				&& this.speedLimit_ >= 0.0 ? this.speedLimit_ : 0.0;
 		this.speedLimit_ = Double.isFinite(restoredSpeedLimit)
 				&& restoredSpeedLimit >= 0.0 ? restoredSpeedLimit : currentSpeedLimit;
+		this.speedLimit_ = Math.min(this.speedLimit_, this.roundaboutSpeedCap);
 		double restoredFreeFlow = freeFlowTravelTime();
 		double safeRestoredTravelTime = Double.isFinite(restoredTravelTime)
 				&& restoredTravelTime >= 0.0 ? restoredTravelTime : restoredFreeFlow;
@@ -1068,7 +1079,25 @@ public class Road {
 	}
 
 	// This add queue using TreeMap structure
+	private long enteringAccessEpoch = Long.MIN_VALUE;
+
+	/** Refresh only at a policy boundary, so denied vehicles cannot hide eligible departures. */
+	public synchronized void refreshAccessDepartureTimes() {
+		long epoch = LaneAccessControl.getEpoch();
+		if (enteringAccessEpoch == epoch) return;
+		enteringAccessEpoch = epoch;
+		if (this.departureVehMap.isEmpty()) return;
+		ArrayList<Vehicle> queued = new ArrayList<Vehicle>();
+		for (ArrayList<Vehicle> group : this.departureVehMap.values()) queued.addAll(group);
+		this.departureVehMap.clear();
+		for (Vehicle vehicle : queued) {
+			int ready = vehicle.getEarliestEntryTick();
+			this.departureVehMap.computeIfAbsent(ready, ignored -> new ArrayList<Vehicle>()).add(vehicle);
+		}
+	}
+
 	public synchronized void addVehicleToDepartureMap() {
+		refreshAccessDepartureTimes();
 		if (this.toAddDepartureVeh.isEmpty()) {
 			return;
 		}
@@ -1223,6 +1252,7 @@ public class Road {
 	}
 
 	public synchronized Vehicle departureVehicleQueueHead() {
+		refreshAccessDepartureTimes();
 		while (!this.departureVehMap.isEmpty()) {
 			int firstDeparture_ = this.departureVehMap.firstKey();
 			ArrayList<Vehicle> queue = this.departureVehMap.get(firstDeparture_);
@@ -1235,6 +1265,7 @@ public class Road {
 	}
 
 	public synchronized List<Vehicle> getEnteringVehicleQueueSnapshot() {
+		refreshAccessDepartureTimes();
 		LinkedHashMap<Integer, Vehicle> uniqueVehicles = new LinkedHashMap<Integer, Vehicle>();
 		for (ArrayList<Vehicle> queue : this.departureVehMap.values()) {
 			for (Vehicle vehicle : queue) {
@@ -1895,13 +1926,25 @@ public class Road {
 		return this.lanes.indexOf(l);
 	}
 
+	/** Lane identity changes only at a simulation boundary; all occupancy stays in place. */
+	public void replaceLaneReference(Lane previous, Lane replacement) {
+		int index = this.lanes.indexOf(previous);
+		if (index >= 0) {
+			replacement.inheritReference(previous);
+			this.lanes.set(index, replacement);
+			replacement.bindReference(this, index);
+		}
+	}
+
 	public void addLane(Lane l) {
 		this.lanes.add(l);
+		l.bindReference(this, this.lanes.size() - 1);
 		this.refreshDefaultParkingCapacity();
 	}
 	
 	public void addLane(Lane l, int index) {
 		this.lanes.add(index, l);
+		for (int i = index; i < this.lanes.size(); i++) this.lanes.get(i).bindReference(this, i);
 		this.refreshDefaultParkingCapacity();
 	}
 
@@ -1952,6 +1995,7 @@ public class Road {
 		if (!Double.isFinite(targetSpeed) || targetSpeed <= 0.0) {
 			throw new IllegalArgumentException("Target speed must be a finite positive value: " + targetSpeed);
 		}
+		targetSpeed = Math.min(targetSpeed, roundaboutSpeedCap);
 		for (Lane lane : this.getLanes()) {
 			lane.setSpeed(targetSpeed);
 		}
@@ -2082,6 +2126,7 @@ public class Road {
 				break;
 		}
 		this.roadType = roadType;
+		this.speedLimit_ = Math.min(this.speedLimit_, this.roundaboutSpeedCap);
 		this.resetTravelTimeEstimator();
 		this.refreshDefaultParkingCapacity();
 	}
@@ -2409,7 +2454,7 @@ public class Road {
 
 	public synchronized void setSpeedLimit(double speedLimit) {
 		this.speedLimit_ = Double.isFinite(speedLimit) && speedLimit >= 0.0
-				? speedLimit : 0.0;
+				? Math.min(speedLimit, roundaboutSpeedCap) : 0.0;
 		this.resetTravelTimeEstimator();
 		this.refreshDefaultParkingCapacity();
 		RoadContext roadContext = ContextCreator.getRoadContext();

@@ -102,6 +102,8 @@ public class GlobalVariables {
 	public static Random RandomGenerator = new Random(RANDOM_SEED);
 	
 	public static float SIMULATION_STEP_SIZE = Float.valueOf(loadConfig("SIMULATION_STEP_SIZE"));
+	/** Comfortable lateral acceleration used for geometry-derived roundabout speed caps (m/s^2). */
+	public static double ROUNDABOUT_LATERAL_ACCELERATION = loadDoubleConfig("ROUNDABOUT_LATERAL_ACCELERATION", 2.5);
 	
 	public static int SIMULATION_ZONE_REFRESH_INTERVAL = (int) (Integer
 			.valueOf(loadConfig("SIMULATION_ZONE_REFRESH_INTERVAL"))/SIMULATION_STEP_SIZE);

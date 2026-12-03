@@ -65,14 +65,24 @@ public class RouteContext {
 
 	/** Monotonically increasing version of routing topology / edge weights. */
 	public static long getRoutingGraphVersion() {
-		return VehicleRouting.getSharedGraphVersion();
+		return VehicleRouting.getSharedGraphVersion() + LaneAccessControl.getEpoch();
 	}
 
 	public static VehicleRouting.SingleSourcePathCache shortestPathsFrom(
 			Road originRoad) {
+		return shortestPathsFrom(originRoad, LaneAccessControl.PRIVATE_GV);
+	}
+
+	public static VehicleRouting.SingleSourcePathCache shortestPathsFrom(
+			Road originRoad, int category) {
+		return shortestPathsFrom(originRoad, category, false);
+	}
+
+	public static VehicleRouting.SingleSourcePathCache shortestPathsFrom(
+			Road originRoad, int category, boolean allowRestrictedOriginExit) {
 		VehicleRouting routing = vbr;
 		return routing == null ? null
-				: routing.buildSingleSourcePathCache(originRoad);
+				: routing.buildSingleSourcePathCache(originRoad, category, allowRestrictedOriginExit);
 	}
 
 	public static void setConnectorWeight(ConnectorRoad connector) {
@@ -81,6 +91,20 @@ public class RouteContext {
 	}
 	
 	public static List<Road> shortestPathRoute(Road originRoad, Road destRoad, Random rand){
+		return shortestPathRoute(originRoad, destRoad, rand, LaneAccessControl.PRIVATE_GV);
+	}
+
+	/** Attach an authoritative external observation; future native admissions still enforce access. */
+	public static List<Road> shortestPathRouteIgnoringAccess(Road originRoad, Road destRoad, Random rand) {
+		return shortestPathRoute(originRoad, destRoad, rand, 0);
+	}
+
+	public static List<Road> shortestPathRoute(Road originRoad, Road destRoad, Random rand, int category){
+		return shortestPathRoute(originRoad, destRoad, rand, category, false);
+	}
+
+	public static List<Road> shortestPathRoute(Road originRoad, Road destRoad, Random rand,
+			int category, boolean allowRestrictedOriginExit){
 		if (originRoad == null || destRoad == null) {
 			ContextCreator.logger.warn("shortestPathRoute skipped because origin or destination road is null: origin="
 					+ roadLabel(originRoad) + ", destination=" + roadLabel(destRoad));
@@ -99,7 +123,7 @@ public class RouteContext {
 				suffix = new ArrayList<Road>();
 				suffix.add(targetRoad);
 			} else {
-				suffix = shortestPathRoute(targetRoad, destRoad, rand);
+				suffix = shortestPathRoute(targetRoad, destRoad, rand, category, allowRestrictedOriginExit);
 			}
 			if (suffix == null || suffix.isEmpty()) return null;
 			ArrayList<Road> connectorPath = new ArrayList<Road>(suffix.size() + 1);
@@ -130,24 +154,24 @@ public class RouteContext {
 			return null;
 		}
 		if (roadAdjacencyFallbackOrigins.contains(originRoad.getID())) {
-			List<Road> fallback = roadAdjacencyShortestPath(originRoad, destRoad);
+			List<Road> fallback = roadAdjacencyShortestPath(originRoad, destRoad, category, allowRestrictedOriginExit);
 			if (fallback != null) return fallback;
 			roadAdjacencyFallbackOrigins.remove(originRoad.getID());
 		}
 
 		VehicleRouting routing = vbr;
 		List<Road> graphRoute = computeGraphRouteQuietly(routing, originRoad, destRoad,
-				originDownStreamNode, destUpStreamNode, rand);
+				originDownStreamNode, destUpStreamNode, rand, category, allowRestrictedOriginExit);
 		if (graphRoute != null) return graphRoute;
 
 		// Road.downStreamRoads is the movement authority used by vehicle physics.
 		// If it can reach the destination while the node graph cannot, rebuild the
 		// derived graph once and retain the authoritative route as a safe fallback.
-		List<Road> fallback = roadAdjacencyShortestPath(originRoad, destRoad);
+		List<Road> fallback = roadAdjacencyShortestPath(originRoad, destRoad, category, allowRestrictedOriginExit);
 		if (fallback != null) {
 			VehicleRouting repaired = rebuildRoutingGraphAfterFailure(routing);
 			List<Road> repairedRoute = computeGraphRouteQuietly(repaired, originRoad, destRoad,
-					originDownStreamNode, destUpStreamNode, rand);
+					originDownStreamNode, destUpStreamNode, rand, category, allowRestrictedOriginExit);
 			if (repairedRoute != null) {
 				ContextCreator.logger.warn("Rebuilt an inconsistent routing graph after a missing path from "
 						+ roadLabel(originRoad) + " to " + roadLabel(destRoad) + ".");
@@ -167,10 +191,11 @@ public class RouteContext {
 	}
 
 	private static List<Road> computeGraphRouteQuietly(VehicleRouting routing,
-			Road originRoad, Road destRoad, Node originNode, Node destNode, Random rand) {
+			Road originRoad, Road destRoad, Node originNode, Node destNode, Random rand, int category,
+			boolean allowRestrictedOriginExit) {
 		if (routing == null) return null;
 		try {
-			return routing.computeRoute(originRoad, destRoad, originNode, destNode, rand, false);
+			return routing.computeRoute(originRoad, destRoad, originNode, destNode, rand, false, category, allowRestrictedOriginExit);
 		} catch (Exception ex) {
 			return null;
 		}
@@ -186,12 +211,14 @@ public class RouteContext {
 		}
 	}
 
-	private static List<Road> roadAdjacencyShortestPath(Road originRoad, Road destRoad) {
+	private static List<Road> roadAdjacencyShortestPath(Road originRoad, Road destRoad, int category,
+			boolean allowRestrictedOriginExit) {
 		return VehicleRouting.withSharedGraphReadLock(
-				() -> roadAdjacencyShortestPathLocked(originRoad, destRoad));
+				() -> roadAdjacencyShortestPathLocked(originRoad, destRoad, category, allowRestrictedOriginExit));
 	}
 
-	private static List<Road> roadAdjacencyShortestPathLocked(Road originRoad, Road destRoad) {
+	private static List<Road> roadAdjacencyShortestPathLocked(Road originRoad, Road destRoad, int category,
+			boolean allowRestrictedOriginExit) {
 		RoadContext roadContext = ContextCreator.getRoadContext();
 		if (roadContext == null) return null;
 		PriorityQueue<RoadCost> frontier = new PriorityQueue<RoadCost>(
@@ -212,6 +239,8 @@ public class RouteContext {
 				if (downstreamID == null) continue;
 				Road downstream = roadContext.get(downstreamID);
 				if (downstream == null || downstream instanceof ConnectorRoad) continue;
+				if (!isTransitionAccessible(current, downstream, category, current == originRoad
+						&& permitsRestrictedOriginExit(originRoad, category, allowRestrictedOriginExit))) continue;
 				double candidate = state.cost + transitionCost(current, downstream,
 						downstream.getID() == destRoad.getID());
 				Double previous = bestCost.get(downstream.getID());
@@ -268,16 +297,34 @@ public class RouteContext {
 	}
 
 	public static List<Road> shortestPathRoute(Coordinate origin, Coordinate destination, Random rand) {
+		return shortestPathRoute(origin, destination, rand, LaneAccessControl.PRIVATE_GV);
+	}
+
+	public static List<Road> shortestPathRoute(Coordinate origin, Coordinate destination, Random rand, int category) {
+		return shortestPathRoute(origin, destination, rand, category, false);
+	}
+
+	public static List<Road> shortestPathRoute(Coordinate origin, Coordinate destination, Random rand,
+			int category, boolean allowRestrictedOriginExit) {
 		if (origin == null || destination == null) {
 			ContextCreator.logger.warn("shortestPathRoute skipped because origin or destination coordinate is null.");
 			return null;
 		}
 		Road originRoad = ContextCreator.getCityContext().findRoadAtCoordinates(origin, false);
 		Road destRoad = ContextCreator.getCityContext().findRoadAtCoordinates(destination, true);
-		return shortestPathRoute(originRoad, destRoad, rand);
+		return shortestPathRoute(originRoad, destRoad, rand, category, allowRestrictedOriginExit);
 	}
 
 	public static List<List<Road>> kShortestPathRoute(int K, Road originRoad, Road destRoad) {
+		return kShortestPathRoute(K, originRoad, destRoad, LaneAccessControl.PRIVATE_GV);
+	}
+
+	public static List<List<Road>> kShortestPathRoute(int K, Road originRoad, Road destRoad, int category) {
+		return kShortestPathRoute(K, originRoad, destRoad, category, false);
+	}
+
+	public static List<List<Road>> kShortestPathRoute(int K, Road originRoad, Road destRoad,
+			int category, boolean allowRestrictedOriginExit) {
 		if (originRoad == null || destRoad == null || vbr == null) return null;
 		if (destRoad instanceof ConnectorRoad) return null;
 		if (!originRoad.canBeOrigin() || !destRoad.canBeDest()) return null;
@@ -291,7 +338,7 @@ public class RouteContext {
 				suffixes = new ArrayList<List<Road>>();
 				suffixes.add(suffix);
 			} else {
-				suffixes = kShortestPathRoute(K, targetRoad, destRoad);
+				suffixes = kShortestPathRoute(K, targetRoad, destRoad, category, allowRestrictedOriginExit);
 			}
 			if (suffixes == null || suffixes.isEmpty()) return suffixes;
 			ArrayList<List<Road>> connectorPaths = new ArrayList<List<Road>>(suffixes.size());
@@ -306,14 +353,63 @@ public class RouteContext {
 		Node originDownStreamNode = originRoad.getDownStreamNode();
 		Node destUpStreamNode = destRoad.getUpStreamNode();
 		if (originDownStreamNode == null || destUpStreamNode == null) return null;
-		return vbr.computeKRoute(K, originRoad, destRoad, originDownStreamNode, destUpStreamNode);
+		return vbr.computeKRoute(K, originRoad, destRoad, originDownStreamNode, destUpStreamNode, category, allowRestrictedOriginExit);
 	}
 
 	public static List<List<Road>> kShortestPathRoute(int K, Coordinate origin, Coordinate destination) {
+		return kShortestPathRoute(K, origin, destination, LaneAccessControl.PRIVATE_GV);
+	}
+
+	public static List<List<Road>> kShortestPathRoute(int K, Coordinate origin, Coordinate destination, int category) {
+		return kShortestPathRoute(K, origin, destination, category, false);
+	}
+
+	public static List<List<Road>> kShortestPathRoute(int K, Coordinate origin, Coordinate destination,
+			int category, boolean allowRestrictedOriginExit) {
 		Road originRoad = ContextCreator.getCityContext().findRoadAtCoordinates(origin, false);
 		Road destRoad = ContextCreator.getCityContext().findRoadAtCoordinates(destination, true);
 		if (originRoad == null || destRoad == null) return null;
-		return kShortestPathRoute(K, originRoad, destRoad);
+		return kShortestPathRoute(K, originRoad, destRoad, category, allowRestrictedOriginExit);
+	}
+
+	public static boolean isTransitionAccessible(Road source, Road target, int category, boolean leavingOrigin) {
+		return category == 0 || !LaneAccessControl.hasRestrictions()
+				|| (VehicleRouting.movementAccessMask(source, target, leavingOrigin) & category) != 0;
+	}
+
+	/** Current-state access validation; the first segment is already occupied or separately queued for entry. */
+	public static boolean isRouteAccessible(List<Road> route, int category) {
+		return isRouteAccessible(route, category, false);
+	}
+
+	/** Full closure waits at departure; partial closure must use an allowed source lane. */
+	static boolean permitsRestrictedOriginExit(Road origin, int category, boolean requested) {
+		return requested || (VehicleRouting.roadAccessMask(origin) & category) == 0;
+	}
+
+	public static boolean isRouteAccessible(List<Road> route, int category, boolean allowRestrictedOriginExit) {
+		if (route == null || route.isEmpty()) return false;
+		if (category == 0 || !LaneAccessControl.hasRestrictions()) return true;
+		Road previous = null;
+		boolean leavingOrigin = false;
+		for (Road road : route) {
+			if (road == null) return false;
+			if (road instanceof ConnectorRoad) {
+				// The first connector is a committed movement and may finish after closure.
+				if (previous != null) {
+					Road target = ((ConnectorRoad) road).getTargetRoad();
+					if (!isTransitionAccessible(previous, target, category, leavingOrigin)) return false;
+				}
+				continue;
+			}
+			if (previous != null) {
+				if (!isTransitionAccessible(previous, road, category, leavingOrigin)) return false;
+				leavingOrigin = false;
+			}
+			else leavingOrigin = permitsRestrictedOriginExit(road, category, allowRestrictedOriginExit);
+			previous = road;
+		}
+		return true;
 	}
 
 	public static void printRoute(List<Road> path) {

@@ -51,6 +51,7 @@ public class Zone {
 	private int publicTripTimeIndex = -1;
 	private int privateTripTimeIndex = 0;
 	private int modeSplitCacheHour = -1;
+	private long modeSplitAccessEpoch = Long.MIN_VALUE;
 	private Map<Integer, ModeSplitChoice> modeSplitCache;
 	private int pendingModeSplitCacheHour = -1;
 	private Map<Integer, ModeSplitChoice> pendingModeSplitCache;
@@ -457,7 +458,7 @@ public class Zone {
 		if (originRoad == null || destinationRoad == null) {
 			return Double.POSITIVE_INFINITY;
 		}
-		List<Road> path = RouteContext.shortestPathRoute(originRoad, destinationRoad, this.rand);
+		List<Road> path = RouteContext.shortestPathRoute(originRoad, destinationRoad, this.rand, LaneAccessControl.PRIVATE_EV);
 		if (path == null || path.isEmpty()) {
 			return Double.POSITIVE_INFINITY;
 		}
@@ -469,9 +470,11 @@ public class Zone {
 	}
 
 	private void refreshModeSplitCacheIfNeeded() {
-		if (this.modeSplitCacheHour == this.publicTripTimeIndex) return;
+		long epoch = LaneAccessControl.getEpoch();
+		if (this.modeSplitCacheHour == this.publicTripTimeIndex && this.modeSplitAccessEpoch == epoch) return;
 		this.modeSplitCache.clear();
 		this.modeSplitCacheHour = this.publicTripTimeIndex;
+		this.modeSplitAccessEpoch = epoch;
 	}
 
 	/**
@@ -482,7 +485,8 @@ public class Zone {
 	public void prepareModeSplitCache(int hour, List<Zone> destinations,
 			ModeSplitRouteCostCache routeCostCache) {
 		this.discardPreparedModeSplitCache();
-		if (this.modeSplitCacheHour == hour || destinations == null || routeCostCache == null) return;
+		if ((this.modeSplitCacheHour == hour && this.modeSplitAccessEpoch == LaneAccessControl.getEpoch())
+				|| destinations == null || routeCostCache == null) return;
 
 		HashMap<Integer, ModeSplitChoice> prepared = new HashMap<Integer, ModeSplitChoice>();
 		this.activeModeSplitRouteCostCache = routeCostCache;
@@ -507,6 +511,7 @@ public class Zone {
 		if (this.pendingModeSplitCacheHour != hour || this.pendingModeSplitCache == null) return;
 		this.modeSplitCache = this.pendingModeSplitCache;
 		this.modeSplitCacheHour = hour;
+		this.modeSplitAccessEpoch = LaneAccessControl.getEpoch();
 		this.pendingModeSplitCache = null;
 		this.pendingModeSplitCacheHour = -1;
 	}
@@ -524,6 +529,7 @@ public class Zone {
 	}
 
 	private ModeSplitChoice getModeSplitChoice(Zone destZone, int destination) {
+		refreshModeSplitCacheIfNeeded();
 		ModeSplitChoice cachedChoice = this.modeSplitCache.get(destination);
 		if (cachedChoice != null) {
 			return cachedChoice;
@@ -608,7 +614,7 @@ public class Zone {
 		for (int stopIndex = originStopIndex; stopIndex < destStopIndex; stopIndex++) {
 			Road fromRoad = ContextCreator.bus_schedule.getStopRoad(routeID, stopIndex);
 			Road toRoad = ContextCreator.bus_schedule.getStopRoad(routeID, stopIndex + 1);
-			TravelCost segmentCost = this.getRouteTravelCost(fromRoad, toRoad);
+			TravelCost segmentCost = this.getRouteTravelCost(fromRoad, toRoad, LaneAccessControl.BUS);
 			if (segmentCost == null) return null;
 			busTime += segmentCost.time;
 			busDistance += segmentCost.distance;
@@ -623,23 +629,23 @@ public class Zone {
 
 		Road originRoad = ContextCreator.getRoadContext().get(originRoadID);
 		Road destRoad = ContextCreator.getRoadContext().get(destRoadID);
-		return this.getRouteTravelCost(originRoad, destRoad);
+		return this.getRouteTravelCost(originRoad, destRoad, LaneAccessControl.TAXI);
 	}
 
-	private TravelCost getRouteTravelCost(Road originRoad, Road destRoad) {
+	private TravelCost getRouteTravelCost(Road originRoad, Road destRoad, int category) {
 		if (originRoad == null || destRoad == null) return null;
 		ModeSplitRouteCostCache routeCostCache = this.activeModeSplitRouteCostCache;
 		if (routeCostCache != null) {
-			return routeCostCache.get(originRoad, destRoad);
+			return routeCostCache.get(originRoad, destRoad, category);
 		}
-		return computeRouteTravelCost(originRoad, destRoad, this.rand);
+		return computeRouteTravelCost(originRoad, destRoad, this.rand, category);
 	}
 
 	private static TravelCost computeRouteTravelCost(Road originRoad, Road destRoad,
-			Random routeRandom) {
+			Random routeRandom, int category) {
 		List<Road> path;
 		try {
-			path = RouteContext.shortestPathRoute(originRoad, destRoad, routeRandom);
+			path = RouteContext.shortestPathRoute(originRoad, destRoad, routeRandom, category);
 		} catch (RuntimeException ex) {
 			return null;
 		}
@@ -666,15 +672,16 @@ public class Zone {
 
 	/** Deduplicates identical road-pair searches within one hourly precompute. */
 	public static final class ModeSplitRouteCostCache {
-		private final ConcurrentHashMap<Long, FutureTask<TravelCost>> costs =
-				new ConcurrentHashMap<Long, FutureTask<TravelCost>>();
+		private final ConcurrentHashMap<Integer, ConcurrentHashMap<Long, FutureTask<TravelCost>>> categoryCosts =
+				new ConcurrentHashMap<>();
 
-		private TravelCost get(final Road originRoad, final Road destRoad) {
+		private TravelCost get(final Road originRoad, final Road destRoad, final int category) {
+			ConcurrentHashMap<Long, FutureTask<TravelCost>> costs = categoryCosts.computeIfAbsent(category, ignored -> new ConcurrentHashMap<>());
 			long key = (((long) originRoad.getID()) << 32)
 					+ Integer.toUnsignedLong(destRoad.getID());
 			FutureTask<TravelCost> newTask = new FutureTask<TravelCost>(
-					() -> computeRouteTravelCost(originRoad, destRoad, null));
-			FutureTask<TravelCost> task = this.costs.putIfAbsent(key, newTask);
+					() -> computeRouteTravelCost(originRoad, destRoad, null, category));
+			FutureTask<TravelCost> task = costs.putIfAbsent(key, newTask);
 			if (task == null) {
 				task = newTask;
 				task.run();
@@ -693,7 +700,7 @@ public class Zone {
 		}
 
 		public void clear() {
-			this.costs.clear();
+			this.categoryCosts.clear();
 		}
 	}
 

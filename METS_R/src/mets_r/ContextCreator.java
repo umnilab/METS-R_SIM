@@ -4,6 +4,13 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Random;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import javax.measure.unit.NonSI;
 import javax.measure.unit.SI;
@@ -112,6 +119,65 @@ public class ContextCreator implements ContextBuilder<Object> {
 	 */
 	public static volatile long completedTickCount = 0;
 	private static volatile long runEpoch = 0L;
+	private static final ConcurrentLinkedQueue<BoundaryTask<?>> boundaryTasks = new ConcurrentLinkedQueue<BoundaryTask<?>>();
+
+	/** Execute a control change with road workers stopped; a successful reply means it is applied. */
+	public static <T> T runAtStepBoundary(Callable<T> action) throws Exception {
+		return runAtStepBoundary(action, 10000L);
+	}
+
+	private static <T> T runAtStepBoundary(Callable<T> action, long timeoutMillis) throws Exception {
+		BoundaryTask<T> task;
+		synchronized (stepCommandLock) {
+			if (schedulerAtStepGate && waitNextStepCommand == 0) return action.call();
+			long requestedEpoch = runEpoch;
+			task = new BoundaryTask<T>(() -> {
+				if (requestedEpoch != runEpoch) throw new IllegalStateException("Simulation changed before command execution");
+				return action.call();
+			});
+			boundaryTasks.add(task);
+		}
+		try {
+			return task.get(timeoutMillis, TimeUnit.MILLISECONDS);
+		} catch (TimeoutException | InterruptedException unavailable) {
+			if (task.cancelBeforeStart()) {
+				boundaryTasks.remove(task);
+				if (unavailable instanceof InterruptedException) Thread.currentThread().interrupt();
+				throw new IllegalStateException("No safe simulation boundary reached; command cancelled before execution", unavailable);
+			}
+			// Once a bounded mutation has started, await its actual result instead
+			// of reporting cancellation while it continues changing the network.
+			boolean interrupted = unavailable instanceof InterruptedException;
+			try {
+				while (true) {
+					try { return task.get(); }
+					catch (InterruptedException again) { interrupted = true; }
+					catch (ExecutionException failure) { throw boundaryFailure(failure); }
+				}
+			} finally { if (interrupted) Thread.currentThread().interrupt(); }
+		} catch (ExecutionException failure) { throw boundaryFailure(failure); }
+	}
+
+	private static Exception boundaryFailure(ExecutionException failure) {
+		Throwable cause = failure.getCause();
+		return cause instanceof Exception ? (Exception) cause : new IllegalStateException(cause);
+	}
+
+	/** Called only from quiescent scheduler positions, under the step-command lock. */
+	private static void executeBoundaryTasks() {
+		BoundaryTask<?> task;
+		while ((task = boundaryTasks.poll()) != null) task.run();
+	}
+
+	private static final class BoundaryTask<T> extends FutureTask<T> {
+		private final AtomicBoolean claimed = new AtomicBoolean();
+		BoundaryTask(Callable<T> action) { super(action); }
+		@Override public void run() { if (claimed.compareAndSet(false, true)) super.run(); }
+		boolean cancelBeforeStart() {
+			if (!claimed.compareAndSet(false, true)) return false;
+			return super.cancel(false);
+		}
+	}
 
 	public static class StepCommandResult {
 		public final boolean accepted;
@@ -254,6 +320,7 @@ public class ContextCreator implements ContextBuilder<Object> {
 	/* For enable the reset function*/
 	public static int initTick = 0;
 	private static List<ISchedulableAction> scheduledActions = new ArrayList<ISchedulableAction>();
+	private static ISchedulableAction endAction;
 	private static ContextCreator scheduleOwner = null;
 	private static ISchedulableAction stepGateAction = null;
 	private static SnapshotUtil.SimulationSnapshot initialSnapshot = null;
@@ -265,12 +332,14 @@ public class ContextCreator implements ContextBuilder<Object> {
 	/* Functions */
 	// Initializing simulation agents
 	public static void buildSubContexts() {
+		mets_r.facility.LaneAccessControl.reset();
 		// Initialize facilities
 		cityContext = new CityContext();
 		mainContext.addSubContext(cityContext);
 		
 		cityContext.createSubContexts();
 		cityContext.buildRoadNetwork();
+		mets_r.facility.LaneAccessControl.loadConfiguredFile(getCurrentTick());
 		cityContext.setNeighboringGraph();
 		
 		bus_schedule.postProcessing();
@@ -304,6 +373,10 @@ public class ContextCreator implements ContextBuilder<Object> {
 	}
 
 	private static void scheduleEvents(int backgroundSpeedRefreshDelay) {
+		ISchedule accessSchedule = RunEnvironment.getInstance().getCurrentSchedule();
+		scheduledActions.add(accessSchedule.schedule(
+				ScheduleParameters.createRepeating(initTick + 1, 1, 4),
+				scheduleOwner, "updateLaneAccess"));
 		if (GlobalVariables.SYNCHRONIZED) {
 			scheduleNextStepUpdating();
 		}
@@ -335,13 +408,32 @@ public class ContextCreator implements ContextBuilder<Object> {
 		logger.info("Events scheduled!");
 	}
 
+	/** One boundary update precedes routing, dispatch, and all parallel road work. */
+	public void updateLaneAccess() {
+		synchronized (stepCommandLock) { executeBoundaryTasks(); }
+		mets_r.facility.LaneAccessControl.updateAtTick(getCurrentTick());
+	}
+
 	// Schedule the start and the end of the simulation
 	public void scheduleEnd() {
 		ISchedule schedule = RunEnvironment.getInstance().getCurrentSchedule();
-//		RunEnvironment.getInstance().endAt(GlobalVariables.SIMULATION_STOP_TIME);
-		logger.info("stop time =  " + GlobalVariables.SIMULATION_STOP_TIME);
-		ScheduleParameters endParams = ScheduleParameters.createOneTime(GlobalVariables.SIMULATION_STOP_TIME, ScheduleParameters.LAST_PRIORITY);
-		schedule.schedule(endParams, this, "end");
+		if (endAction != null) {
+			schedule.removeAction(endAction);
+			scheduledActions.remove(endAction);
+		}
+		// The configured stop is a logical tick. Reset/load can change the
+		// logical-clock offset while Repast's scheduler keeps advancing.
+		double stopTick = Math.max(schedule.getTickCount(),
+				(double) initTick + GlobalVariables.SIMULATION_STOP_TIME);
+		logger.info("stop logical tick = " + GlobalVariables.SIMULATION_STOP_TIME
+				+ " (scheduler tick=" + stopTick + ")");
+		ScheduleParameters endParams = ScheduleParameters.createOneTime(stopTick, ScheduleParameters.LAST_PRIORITY);
+		endAction = schedule.schedule(endParams, this, "end");
+		scheduledActions.add(endAction);
+	}
+
+	private static void rescheduleEndForCurrentClock() {
+		if (!GlobalVariables.SYNCHRONIZED && scheduleOwner != null) scheduleOwner.scheduleEnd();
 	}
 	
 	// Schedule the event of loading the demand chunk
@@ -831,6 +923,7 @@ public class ContextCreator implements ContextBuilder<Object> {
 		if (stepGateAction != null && !scheduledActions.contains(stepGateAction)) {
 			stepGateAction = null;
 		}
+		if (endAction != null && !scheduledActions.contains(endAction)) endAction = null;
 		return actuallyRemoved;
 	}
 
@@ -900,6 +993,7 @@ public class ContextCreator implements ContextBuilder<Object> {
 
 		scheduleEvents();
 
+		rescheduleEndForCurrentClock();
 		logger.info("FAST RESET OK: restored tick-0 state without rebuilding facilities"
 				+ " (initTick=" + initTick + ")");
 	}
@@ -993,6 +1087,7 @@ public class ContextCreator implements ContextBuilder<Object> {
 		
 		// Clear and reinitialize the scheduled actions
 		scheduleEvents();
+		rescheduleEndForCurrentClock();
 	}
 	
 	// The save function: captures all dynamic state into a zip archive
@@ -1063,6 +1158,9 @@ public class ContextCreator implements ContextBuilder<Object> {
 		mainContext.addSubContext(vehicleContext);
 		createAndStartDataContext();
 
+		// Entry deadlines, route permission checks, and restored queues must see
+		// the saved logical time, not the temporary zero used during construction.
+		initTick = currentRepastTick - savedTick;
 		SnapshotUtil.restoreToCurrentContexts(snapshot);
 
 		if (GlobalVariables.MULTI_THREADING) {
@@ -1076,8 +1174,15 @@ public class ContextCreator implements ContextBuilder<Object> {
 			}
 		}
 
-		scheduleEvents(backgroundSpeedRefreshDelayForSavedTick(savedTick));
-		initTick = currentRepastTick - savedTick;
+		// Recurring actions start at the current physical scheduler tick. Keep
+		// that scheduling coordinate separate from the restored logical clock.
+		initTick = currentRepastTick;
+		try {
+			scheduleEvents(backgroundSpeedRefreshDelayForSavedTick(savedTick));
+		} finally {
+			initTick = currentRepastTick - savedTick;
+		}
+		rescheduleEndForCurrentClock();
 
 		logger.info("FAST LOAD OK: restored saved tick " + savedTick
 				+ " without rebuilding facilities (initTick=" + initTick + ")");
@@ -1169,6 +1274,7 @@ public class ContextCreator implements ContextBuilder<Object> {
 		
 		// Now set the correct offset so getCurrentTick() returns the saved logical tick
 		initTick = currentRepastTick - savedTick;
+		rescheduleEndForCurrentClock();
 		
 		logger.info("Infrastructure rebuilt. Tick offset set to match saved tick: " + savedTick);
 	}
@@ -1211,6 +1317,7 @@ public class ContextCreator implements ContextBuilder<Object> {
 			schedulerAtStepGate = true;
 			lastStepGateTick = ContextCreator.getCurrentTick();
 			lastStepGateEnterMs = System.currentTimeMillis();
+			executeBoundaryTasks();
 			stepCommandLock.notifyAll();
 		}
 		long prevTime = -10001; // for the first tick
@@ -1218,6 +1325,7 @@ public class ContextCreator implements ContextBuilder<Object> {
 			int currentTick;
 			synchronized (stepCommandLock) {
 				currentTick = ContextCreator.getCurrentTick();
+				executeBoundaryTasks();
 				if (waitNextStepCommand != 0 && currentTick < nextStepTargetTick) {
 					waitNextStepCommand = nextStepTargetTick - currentTick;
 					schedulerAtStepGate = false;
@@ -1235,6 +1343,10 @@ public class ContextCreator implements ContextBuilder<Object> {
 			} catch (InterruptedException e) {
 				Thread.currentThread().interrupt();
 				ContextCreator.logger.warn("waitForNextStepCommand interrupted at tick " + currentTick, e);
+				synchronized (stepCommandLock) {
+					schedulerAtStepGate = false;
+					stepCommandLock.notifyAll();
+				}
 				return;
 			}
 			if ((System.currentTimeMillis()-prevTime)>10000 && connection != null) {

@@ -26,6 +26,7 @@ import mets_r.facility.ChargingStation;
 import mets_r.facility.ConnectorRoad;
 import mets_r.facility.Junction;
 import mets_r.facility.Lane;
+import mets_r.facility.LaneAccessControl;
 import mets_r.facility.Node;
 import mets_r.facility.Road;
 import mets_r.facility.RoadContext;
@@ -80,6 +81,7 @@ public class QueryMessageHandler extends MessageHandler {
         // Roads & geometry
         // =============================================================
         messageHandlers.put("road", this::getRoad);
+		messageHandlers.put("getLaneAccess", this::getLaneAccess);
 		messageHandlers.put("connectorPath", this::getConnectorPath);
 		messageHandlers.put("connector_path", this::getConnectorPath);
         messageHandlers.put("coSimRoad", this::getCoSimRoad);
@@ -172,6 +174,46 @@ public class QueryMessageHandler extends MessageHandler {
 	jsonObj.put("status", "ok");
 	jsonObj.put("tick", ContextCreator.getCurrentTick());
 	return jsonObj;
+	}
+
+	/** Query named lanes, or all configured access-controlled lanes when data is omitted. */
+	private HashMap<String, Object> getLaneAccess(JSONObject message) {
+		HashMap<String, Object> response = new HashMap<String, Object>();
+		try {
+			LaneAccessControl.PolicyConfig[] selected = message.containsKey("data")
+					? new Gson().fromJson(message.get("data").toString(), LaneAccessControl.PolicyConfig[].class) : null;
+			if (message.containsKey("data") && selected == null) {
+				throw new IllegalArgumentException("data must be a lane identifier array");
+			}
+			return ContextCreator.runAtStepBoundary(() -> {
+				HashMap<String, Object> result = new HashMap<String, Object>();
+				ArrayList<Object> records = new ArrayList<Object>();
+				if (selected == null) {
+					for (Lane lane : LaneAccessControl.getControlledLanes()) records.add(LaneAccessControl.describe(lane));
+				} else for (LaneAccessControl.PolicyConfig config : selected) {
+					try { records.add(LaneAccessControl.describe(LaneAccessControl.resolveLane(config))); }
+					catch (IllegalArgumentException invalid) {
+						Map<String, Object> record = new LinkedHashMap<String, Object>();
+						if (config != null && config.laneId != null) record.put("laneId", config.laneId);
+						if (config != null && config.laneOrigId != null) record.put("laneOrigId", config.laneOrigId);
+						record.put("status", "error");
+						record.put("errorCode", "INVALID_LANE_ACCESS");
+						record.put("message", invalid.getMessage());
+						records.add(record);
+					}
+				}
+				result.put("status", "ok");
+				result.put("tick", ContextCreator.getCurrentTick());
+				result.put("data", records);
+				return result;
+			});
+		} catch (Exception failure) {
+			response.put("status", "error");
+			response.put("errorCode", failure instanceof IllegalStateException
+					? "SIMULATION_BOUNDARY_UNAVAILABLE" : "INVALID_LANE_ACCESS");
+			response.put("message", failure.getMessage());
+			return response;
+		}
 	}
 
 	public HashMap<String, Object> getStepStatus(JSONObject jsonMsg) {
@@ -577,6 +619,7 @@ public class QueryMessageHandler extends MessageHandler {
 				if(bus != null) {
 					HashMap<String, Object> record2 = new HashMap<String, Object>();
 					record2.put("busId", bus.getID());
+					record2.put("serviceType", bus.getServiceType().name());
 					int routeID = bus.getRouteID();
 					String routeName = ContextCreator.bus_schedule.getRouteName(routeID);
 					record2.put("routeName", routeName);
@@ -795,7 +838,9 @@ public class QueryMessageHandler extends MessageHandler {
 
 	/** Remaining planned/recovery delay in seconds; entrance congestion is not predicted. */
 	private void addEntryFields(HashMap<String, Object> record, Vehicle vehicle) {
-		record.put("entryWaitSeconds", vehicle.getEntryWaitSeconds());
+		double wait = vehicle.getEntryWaitSeconds();
+		record.put("entryWaitSeconds", Double.isFinite(wait) ? wait : null);
+		if (!Double.isFinite(wait)) record.put("entryUnavailable", true);
 		if (vehicle.hasPendingRecovery()) {
 			record.put("recoveryRoadId", vehicle.getRecoveryRoad().getOrigID());
 		}
@@ -1069,9 +1114,15 @@ public class QueryMessageHandler extends MessageHandler {
 				}
 
 				record.put("routeScope", "remainingAssignedRoute");
-				addRouteMetrics(record, route);
+				addRouteMetrics(record, route, vehicle);
 				addRemainingDistanceFields(record, vehicle);
 				record.put("status", "ok");
+				if (!RouteContext.isRouteAccessible(route, vehicle.getAccessCategory(), vehicle.canLeaveRestrictedOrigin())) {
+					record.put("status", "error");
+					record.put("errorCode", "ROUTE_ACCESS_RESTRICTED");
+					record.put("travelTime", null);
+					record.put("travelTimeP90", null);
+				}
 				jsonData.add(record);
 			}
 			jsonObj.put("data", jsonData);
@@ -1299,7 +1350,6 @@ public class QueryMessageHandler extends MessageHandler {
 		record.put("speed", road.calcSpeed());
 		addRoutingMetricFields(record, road);
 		record.put("flow", road.getTotalFlow());
-		record.put("energyConsumed", road.getTotalEnergy());
 		record.put("parkingCapacity", road.getParkingCapacity());
 		record.put("parkedVehicleCount", road.getParkedNum());
 		record.put("downstreamIds", road.getDownStreamRoadOrigIDs());
@@ -1903,7 +1953,8 @@ public class QueryMessageHandler extends MessageHandler {
 			vehicleRecord.put("internalVehicleId", vehicle.getID());
 			vehicleRecord.put("isPrivate", bridgeVehicleType(vehicle));
 			vehicleRecord.put("vehicleClass", vehicle.getVehicleClass());
-			vehicleRecord.put("departureTick", vehicle.getEarliestEntryTick());
+			int ready = vehicle.getEarliestEntryTick();
+			vehicleRecord.put("departureTick", ready == Integer.MAX_VALUE ? null : ready);
 			queue.add(vehicleRecord);
 		}
 		record.put("segmentId", road.getOrigID());
@@ -2565,7 +2616,8 @@ public class QueryMessageHandler extends MessageHandler {
 
 				if(orig!=null && dest!=null) {
 				// Get the list of road ID (route)
-					List<Road> roadList = RouteContext.shortestPathRoute(orig, dest, this.rand_route);
+					List<Road> roadList = RouteContext.shortestPathRoute(orig, dest, this.rand_route,
+							originCoordDestCoordTransform.resolvedAccessCategory());
 					if(roadList != null) {
 						HashMap<String, Object> record2 = new HashMap<String, Object>();
 						addRouteMetrics(record2, roadList);
@@ -2628,7 +2680,9 @@ public class QueryMessageHandler extends MessageHandler {
 				Road destRoad = ContextCreator.getCityContext().findRoadWithOrigID(origRoadDestRoad.destinationRoadId);
 				if(origRoad!=null && destRoad!=null) {
 				// Get the list of road ID (route)
-					List<Road> roadList = RouteContext.shortestPathRoute(origRoad, destRoad, this.rand_route);
+					List<Road> roadList = RouteContext.shortestPathRoute(origRoad, destRoad, this.rand_route,
+							queryVehicle == null ? origRoadDestRoad.resolvedAccessCategory() : queryVehicle.getAccessCategory(),
+							queryVehicle != null && queryVehicle.canLeaveRestrictedOrigin());
 					if(roadList != null) {
 						HashMap<String, Object> record2 = new HashMap<String, Object>();
 						addRouteMetrics(record2, roadList, queryVehicle);
@@ -2686,7 +2740,7 @@ public class QueryMessageHandler extends MessageHandler {
 					}
 				}
 
-				List<List<Road>> kRoadLists = RouteContext.kShortestPathRoute(req.routeCount, orig, dest);
+				List<List<Road>> kRoadLists = RouteContext.kShortestPathRoute(req.routeCount, orig, dest, req.resolvedAccessCategory());
 				if(kRoadLists != null && !kRoadLists.isEmpty()) {
 					HashMap<String, Object> record2 = new HashMap<String, Object>();
 					addKRouteMetrics(record2, kRoadLists);
@@ -2729,7 +2783,7 @@ public class QueryMessageHandler extends MessageHandler {
 				Road origRoad = ContextCreator.getCityContext().findRoadWithOrigID(req.originRoadId);
 				Road destRoad = ContextCreator.getCityContext().findRoadWithOrigID(req.destinationRoadId);
 				if(origRoad != null && destRoad != null) {
-					List<List<Road>> kRoadLists = RouteContext.kShortestPathRoute(req.routeCount, origRoad, destRoad);
+					List<List<Road>> kRoadLists = RouteContext.kShortestPathRoute(req.routeCount, origRoad, destRoad, req.resolvedAccessCategory());
 					if(kRoadLists != null && !kRoadLists.isEmpty()) {
 						HashMap<String, Object> record2 = new HashMap<String, Object>();
 						addKRouteMetrics(record2, kRoadLists);
@@ -2827,8 +2881,9 @@ public class QueryMessageHandler extends MessageHandler {
 		record.put("distance", metrics.roadDistance + metrics.connectorDistance);
 		record.put("roadTravelTime", metrics.roadTravelTime);
 		record.put("connectorTravelTime", metrics.connectorTravelTime);
-		record.put("travelTime", entryWait + metrics.roadTravelTime + metrics.connectorTravelTime);
-		record.put("travelTimeP90", entryWait + metrics.travelTimeP90());
+		record.put("travelTime", Double.isFinite(entryWait)
+				? entryWait + metrics.roadTravelTime + metrics.connectorTravelTime : null);
+		record.put("travelTimeP90", Double.isFinite(entryWait) ? entryWait + metrics.travelTimeP90() : null);
 		record.put("travelTimeConfidence", metrics.confidence());
 		record.put("minimumSegmentTravelTimeConfidence", metrics.minimumConfidence());
 		record.put("liveEvidenceSegmentCount", metrics.liveEvidenceSegmentCount);

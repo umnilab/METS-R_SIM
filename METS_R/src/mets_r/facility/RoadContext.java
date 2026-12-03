@@ -350,6 +350,7 @@ public class RoadContext extends FacilityContext<Road> {
 		this.connectorTopology = new ConnectorTopology(connectorsByMovement,
 				connectorsByInternalID, connectorsByOrigID, connectorsByAlias,
 				intersectionByConnectorID, connectorsByIntersection, intersectionRuntimes);
+		JunctionPriority.configure(connectorsByMovement.values());
 		this.dirtyConnectorTravelTimeVersions.keySet().removeIf(
 				connectorID -> !connectorsByInternalID.containsKey(connectorID));
 		if (ContextCreator.partitioner != null) ContextCreator.partitioner.run();
@@ -437,7 +438,8 @@ public class RoadContext extends FacilityContext<Road> {
 					data.getViaLaneIDs(), data.getInternalEdgeIDs(),
 					data.getParameters(), data.getDirection(),
 					data.getState(), data.getTrafficLightID(), data.getLinkIndex(),
-					data.getDeclaredLength(), data.getSpeed(), data.hasExplicitGeometry()));
+					data.getDeclaredLength(), data.getSpeed(), data.hasExplicitGeometry())
+					.withJunctionRequest(data.getRequestIndex(), data.getResponse(), data.getFoes()));
 			aliases.addAll(data.getViaLaneIDs());
 			aliases.addAll(data.getInternalEdgeIDs());
 			String configuredConnectorID = normalizedConnectorMetadata(

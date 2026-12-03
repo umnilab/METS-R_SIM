@@ -23,6 +23,26 @@ import mets_r.facility.Zone;
  */
 
 public class ElectricBus extends ElectricVehicle {
+	public enum ServiceType { FIXED_ROUTE, MICROTRANSIT }
+	private ServiceType serviceType = ServiceType.FIXED_ROUTE;
+	public ServiceType getServiceType() { return serviceType; }
+	public void setServiceType(ServiceType value) {
+		if (value == null) throw new IllegalArgumentException("serviceType is required");
+		serviceType = value;
+	}
+	@Override
+	public int getAccessCategory() {
+		return serviceType == ServiceType.MICROTRANSIT
+				? mets_r.facility.LaneAccessControl.MICROTRANSIT : mets_r.facility.LaneAccessControl.BUS;
+	}
+	@Override
+	public boolean isNonDrivingBusActivity() {
+		// Starting the next run at this terminal only advances its stop activity.
+		// Keep any pending recovery for admission toward the first actual destination.
+		return super.isNonDrivingBusActivity() || (!this.isOnRoad()
+				&& this.getState() == Vehicle.BUS_TRIP && this.nextStop == 0
+				&& this.getOriginID() == this.getDestID());
+	}
 	/* Local variables */
 	private int routeID;
 	private int passNum;
@@ -281,6 +301,9 @@ public class ElectricBus extends ElectricVehicle {
 						&& !ContextCreator.bus_schedule.hasSchedule(this.stopZones.get(0))) {
 					this.goCharging(ChargingStation.BUS);
 			} else {
+				// Capture the return delay while the completed road is still attached.
+				// A timetable layover consumes this fixed delay even if no run is ready yet.
+				this.prepareRecoveryAtArrival();
 				ContextCreator.bus_schedule.popSchedule(this.stopZones.get(0), this);
 				super.leaveNetwork();
 				// stopRoads is null when popSchedule found no pending schedule and called
@@ -482,17 +505,17 @@ public class ElectricBus extends ElectricVehicle {
 	}
 
 	@Override
-	protected double energyFrontalArea() {
+	protected double defaultEnergyFrontalArea() {
 		return GlobalVariables.BUS_ENERGY_FRONTAL_AREA;
 	}
 
 	@Override
-	protected double energyDragCoefficient() {
+	protected double defaultEnergyDragCoefficient() {
 		return GlobalVariables.BUS_ENERGY_DRAG_COEFFICIENT;
 	}
 
 	@Override
-	protected double energyAuxiliaryPower() {
+	protected double defaultEnergyAuxiliaryPower() {
 		return GlobalVariables.BUS_ENERGY_AUXILIARY_POWER;
 	}
 
