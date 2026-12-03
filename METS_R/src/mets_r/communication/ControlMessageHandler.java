@@ -3423,6 +3423,7 @@ public class ControlMessageHandler extends MessageHandler {
 
 	private int makeTaxiAvailableAfterCancellation(ElectricTaxi taxi, boolean rematch) {
 		if (taxi == null) return -1;
+		taxi.prepareRecoveryForDeparture();
 		int zoneId = resolveTaxiAvailabilityZone(taxi);
 		if (zoneId < 0) return -1;
 		Zone zone = ContextCreator.getZoneContext().get(zoneId);
@@ -3437,7 +3438,7 @@ public class ControlMessageHandler extends MessageHandler {
 
 	private int resolveTaxiAvailabilityZone(ElectricTaxi taxi) {
 		if (taxi == null) return -1;
-		Road road = taxi.getRoad();
+		Road road = taxi.hasPendingRecovery() ? taxi.getRecoveryRoad() : taxi.getRoad();
 		if (road != null) {
 			int zoneId = road.getNeighboringZone(false);
 			if (ContextCreator.getZoneContext().get(zoneId) != null) {
@@ -5053,10 +5054,10 @@ public class ControlMessageHandler extends MessageHandler {
 					record.put("vehicleId", visibleVehicleID);
 					record.put("internalVehicleId", vehicle.getID());
 					record.put("isPrivate", bridgeVehicleType(vehicle));
-					record.put("departureTick", vehicle.getDepTime());
+					record.put("departureTick", vehicle.getEarliestEntryTick());
 
 					int tick = ContextCreator.getCurrentTick();
-					if (tick < vehicle.getDepTime()) {
+					if (tick < vehicle.getEarliestEntryTick()) {
 						record.put("status", "ok");
 						record.put("state", "waitingDepartureTime");
 						record.put("queueSize", road.getEnteringVehicleQueueSnapshot().size());
@@ -5071,15 +5072,15 @@ public class ControlMessageHandler extends MessageHandler {
 					boolean sameBusRoad = busTrip
 							&& vehicle.getOriginRoad() >= 0
 							&& vehicle.getOriginRoad() == vehicle.getDestRoad();
-					if ((busTrip && originEqualsDest) || (busTrip && (vehicle.getOriginID() == vehicle.getDestID()))
-							|| sameBusRoad) {
+					if (!vehicle.hasPendingRecovery() && ((busTrip && originEqualsDest)
+							|| (busTrip && vehicle.getOriginID() == vehicle.getDestID()) || sameBusRoad)) {
 						removeVehicleFromEnteringQueues(vehicle);
 						ContextCreator.getVehicleContext().addArrivalVehicles(vehicle);
 						record.put("status", "ok");
 						record.put("state", "arrived");
 					} else {
 						if (vehicle.enterNetworkByControl(road)) {
-							road.removeVehicleFromNewQueue(vehicle.getDepTime(), vehicle);
+							road.removeVehicleFromNewQueue(vehicle.getEarliestEntryTick(), vehicle);
 							record.put("status", "ok");
 							addConnectorState(record, vehicle);
 						} else {
@@ -6465,6 +6466,7 @@ public class ControlMessageHandler extends MessageHandler {
 	}
 
 	private Road resolveChargingDepartureRoad(ElectricVehicle veh, Zone parkingZoneObj) {
+		if (veh.hasPendingRecovery()) return veh.getRecoveryRoad();
 		if (veh.getRoad() != null && veh.getRoad().canBeTripOrigin()) {
 			return veh.getRoad();
 		}

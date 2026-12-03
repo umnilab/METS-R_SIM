@@ -13,6 +13,28 @@ Distinct from other simulators, METS-R Simulator uniquely:
 <video src="https://user-images.githubusercontent.com/7522913/203042173-8eaa13db-bcdc-4fc3-aa54-40d3640fa6ee.mp4" data-canonical-src="https://user-images.githubusercontent.com/7522913/203042173-8eaa13db-bcdc-4fc3-aa54-40d3640fa6ee.mp4" controls="controls" muted="muted" class="d-block rounded-bottom-2 border-top width-fit" style="max-height:640px;">
 </video>
 
+# Query response schema
+
+Query responses use one canonical representation for entry timing, distances, and routes. This cleanup removes the aliases below; clients reading them must migrate. Existing input selectors and aliases, including explicit mile-based threshold inputs, remain supported.
+
+| Response context | Removed fields | Replacement |
+| --- | --- | --- |
+| Vehicle state, availability, pickup, and vehicle-specific route queries | `recoveryReadyTick`, `recoveryWaitSeconds`, `earliestEntryTick` | `entryWaitSeconds`: remaining planned/recovery delay in seconds; `recoveryRoadId` is present during recovery |
+| Remaining distance / almost-finished taxi queries | `remainingDistanceMiles`, `remainingConnectorDistanceMiles`, `distanceThresholdMiles` | `remainingDistance`, `remainingConnectorDistance`, `distanceThreshold`, all in meters |
+| Vehicle state on a connector | `connectorId`, `connectorDistanceRemaining` | `segmentId`, `distanceToSegmentEnd` |
+| Vehicle state on a connector | `internalEdgeIds`, `connectorPathInternalEdgeIds`, `connectorPathViaLaneIds`, `sourceRoadId`, `targetRoadId`, `intersectionId`, `connectorDistance`, `connectorTravelTime`, `connectorTravelTimeP90` | Query `road` for connector details and `connectorPath` for the path identified by `segmentId` and `connectorPathId` |
+| `coSimVehicle`, `boundaryVehicle` | `routeRoadIds` | Query `vehicleRoute` for the assigned route |
+| Single-route / K-route results | `roadIds`, `connectorIds` / `roadIdLists`, `connectorIdLists`; `routeSegmentCount` in `vehicleRoute` | `segmentIds` / `segmentIdLists`, ordered paths containing roads and connectors; count the array for the segment count |
+| Entering queues | `enteringVehicleIds`, `ready`, the four per-vehicle timing fields, `recoveryRoadId` | Read IDs from `queue`; use each item's effective `departureTick` and the response-level `tick`. The containing record identifies the entry road with `segmentId` |
+| `routingGraphUpdates` | `roadId` | `segmentId` |
+| `activeRoads`, `coSimRoad` | Top-level `roadIds`, `connectorIds` | Read IDs and types from `data[].segmentId` and `data[].segmentType` |
+
+`activeRoads` returns the same compact record for roads and connectors: `segmentId`, `segmentType`, `vehicleCount`, `queuedVehicleCount`, and `status`. Fetch detailed topology and metrics through `road`. Inventory queries that return only ID lists still retain those lists.
+
+For an entering-queue item, the remaining timing delay is `max(0, departureTick - tick) * SIMULATION_STEP_SIZE` seconds. Reaching the deadline makes it eligible by time; queue order, normal entrance gap checks, and co-simulation control still apply. `entryWaitSeconds` has the same timing meaning in ordinary vehicle responses. Internal recovery deadlines and snapshot persistence are retained.
+
+Clients can cache topology from `road` and path metadata from `connectorPath` (pass the vehicle's `segmentId` as `connectorId`). Refresh assigned routes through `vehicleRoute` after dispatch/rerouting or whenever a current route is required. Route IDs can be filtered using cached segment types when a client needs only physical roads. Route distance and travel-time breakdowns retain their existing calculations. `remainingConnectorDistance` covers all remaining connectors on the route, whereas `distanceToSegmentEnd` covers only the current segment.
+
 # Related resources
 
 | Resource name      | Link      |

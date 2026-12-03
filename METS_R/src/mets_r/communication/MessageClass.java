@@ -283,6 +283,9 @@ public class MessageClass{
     class OrigRoadDestRoad {
         String originRoadId;
         String destinationRoadId;
+		// Optional vehicle context adds entry wait and a partial origin segment.
+		Integer vehicleId;
+		boolean isPrivate = false;
 
         // Constructor
         public OrigRoadDestRoad(String originRoadId, String destinationRoadId) {

@@ -239,6 +239,11 @@ public class SnapshotUtil {
 			m.put("originRoadID", -1);
 		}
 		m.put("lastDeparturableRoadID", v.getLastDeparturableRoad());
+		m.put("recoveryRoadID", v.hasPendingRecovery() ? v.getRecoveryRoad().getID() : -1);
+		m.put("recoveryReadyTick", v.getRecoveryReadyTick());
+		m.put("lastDeparturableRoadExitTick", v.getLastDeparturableRoadExitTick());
+		m.put("departurableExcursionTicks", v.getAccumulatedDeparturableExcursionTicks());
+		m.put("departurableExcursionStartTick", v.getDeparturableExcursionStartTick());
 
 		// Dest road
 		try {
@@ -1579,6 +1584,7 @@ public class SnapshotUtil {
 					&& !restoringConnector && !restoringDormantVehicle) {
 				v.rerouteAndSetNextRoad();
 			}
+			restoreVehicleRecoveryState(v, vs);
 			restoreVehicleStuckState(v, vs);
 		}
 //		ContextCreator.logger.info("Loaded vehicle snapshots");
@@ -1773,6 +1779,7 @@ public class SnapshotUtil {
 					&& !restoringConnector && !restoringDormantVehicle) {
 				v.rerouteAndSetNextRoad();
 			}
+			restoreVehicleRecoveryState(v, vs);
 			restoreVehicleStuckState(v, vs);
 		}
 
@@ -1854,6 +1861,20 @@ public class SnapshotUtil {
 	private static Vehicle restoreBaseVehicle(HashMap<String, Object> vs) {
 		return new Vehicle(Vehicle.GV,
 				Vehicle.NONE_OF_THE_ABOVE, restoredVehicleLength(vs));
+	}
+
+	private static void restoreVehicleRecoveryState(Vehicle vehicle, Map<String, Object> snapshot) {
+		int recoveryRoadID = snapshot.containsKey("recoveryRoadID")
+				? toInt(snapshot.get("recoveryRoadID")) : -1;
+		Road recoveryRoad = recoveryRoadID < 0 ? null : ContextCreator.getRoadContext().get(recoveryRoadID);
+		if (recoveryRoadID >= 0 && recoveryRoad == null) {
+			throw new IllegalStateException("Missing recovery road " + recoveryRoadID);
+		}
+		vehicle.restoreRecoveryState(recoveryRoad,
+				snapshot.containsKey("recoveryReadyTick") ? toInt(snapshot.get("recoveryReadyTick")) : -1,
+				snapshot.containsKey("lastDeparturableRoadExitTick") ? toInt(snapshot.get("lastDeparturableRoadExitTick")) : -1,
+				snapshot.containsKey("departurableExcursionTicks") ? toInt(snapshot.get("departurableExcursionTicks")) : 0,
+				snapshot.containsKey("departurableExcursionStartTick") ? toInt(snapshot.get("departurableExcursionStartTick")) : -1);
 	}
 
 	private static double restoredVehicleLength(HashMap<String, Object> vs) {
@@ -2003,7 +2024,8 @@ public class SnapshotUtil {
 				Vehicle vehicle = restoredVehicleMap.get(vehicleID);
 				if (vehicle == null || vehicle.isOnRoad()) continue;
 				Integer selectedRoadID = selectedRoadByVehicle.get(vehicleID);
-				int preferredRoadID = vehicle.getOriginRoad();
+				int preferredRoadID = vehicle.hasPendingRecovery()
+						? vehicle.getRecoveryRoad().getID() : vehicle.getOriginRoad();
 				if (preferredRoadID < 0) {
 					preferredRoadID = vehicle.getLastDeparturableRoad();
 				}

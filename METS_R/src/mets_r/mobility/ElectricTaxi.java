@@ -536,6 +536,7 @@ public class ElectricTaxi extends ElectricVehicle {
 	}
 
 	private int resolveIdleRoadID(Zone z) {
+		if (this.hasPendingRecovery()) return this.getRecoveryRoad().getID();
 		if (this.getRoad() != null) {
 			return this.getRoad().getID();
 		}

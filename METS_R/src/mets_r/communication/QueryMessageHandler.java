@@ -255,15 +255,6 @@ public class QueryMessageHandler extends MessageHandler {
 					if (vehicle instanceof ElectricVehicle) {
 						addElectricVehicleFields(record2, (ElectricVehicle) vehicle);
 					}
-					if(vehicle.isOnRoad() && !vehicle.isOnConnector()) {
-						Lane lane = vehicle.getLane();
-						if(vehicle.isOnLane() && lane != null) {
-							Road laneRoad = lane.getRoad();
-							int laneIndex = laneRoad == null ? -1 : laneRoad.getLaneIndex(lane);
-							record2.put("laneIndex", laneIndex);
-							record2.put("distanceToSegmentEnd", vehicle.getDistanceToNextJunction());
-						}
-					}
 					jsonData.add(record2);
 				}
 				else {
@@ -285,41 +276,27 @@ public class QueryMessageHandler extends MessageHandler {
 	/**
 	* Return active roads from the active-road index.
 	*
-	* <p>Output fields: {@code id_list}/{@code orig_id} contain active road
-	* original IDs. {@code DATA} contains one compact record per active road.
+	* <p>DATA contains compact live counts keyed by segmentId and segmentType.
+	* Use {@code road} for topology, connector paths, and detailed metrics.
 	*/
 	public HashMap<String, Object> getActiveRoad(JSONObject jsonMsg) {
 		HashMap<String, Object> jsonObj = new HashMap<String, Object>();
-		ArrayList<String> activeRoadIDs = new ArrayList<String>();
 		ArrayList<Object> jsonData = new ArrayList<Object>();
 
 		try {
 			if (ContextCreator.getRoadContext() != null) {
 				for (Road road : ContextCreator.getRoadContext().getActiveRoadsSnapshot()) {
 					if (road == null) continue;
-					String roadId = road.getOrigID();
-					HashMap<String, Object> record = new HashMap<String, Object>();
-					record.put("segmentId", roadId);
 					int vehicleCount =
 							ContextCreator.getRoadContext().getQueryableVehicleCount(road);
 					if (vehicleCount == 0 && road.getPendingDepartureVehicleNum() == 0) continue;
-					activeRoadIDs.add(roadId);
-					record.put("vehicleCount", vehicleCount);
-					record.put("queuedVehicleCount", road.getPendingDepartureVehicleNum());
-					record.put("segmentType", "road");
-					record.put("status", "ok");
-					jsonData.add(record);
+					jsonData.add(activeSegmentRecord(road, vehicleCount));
 				}
 				for (ConnectorRoad connector
 						: ContextCreator.getRoadContext().getActiveConnectorsSnapshot()) {
-					String connectorID = connector.getOrigID();
-					activeRoadIDs.add(connectorID);
-					HashMap<String, Object> record = connectorRoadRecord(connector);
-					record.put("status", "ok");
-					jsonData.add(record);
+					jsonData.add(activeSegmentRecord(connector, connector.getVehicleNum()));
 				}
 			}
-			addSegmentIdLists(jsonObj, activeRoadIDs);
 			jsonObj.put("data", jsonData);
 			jsonObj.put("status", "ok");
 			return jsonObj;
@@ -329,6 +306,16 @@ public class QueryMessageHandler extends MessageHandler {
 			jsonObj.put("status", "error");
 			return jsonObj;
 		}
+	}
+
+	private HashMap<String, Object> activeSegmentRecord(Road road, int vehicleCount) {
+		HashMap<String, Object> record = new HashMap<String, Object>();
+		record.put("segmentId", road.getOrigID());
+		record.put("segmentType", road instanceof ConnectorRoad ? "connector" : "road");
+		record.put("vehicleCount", vehicleCount);
+		record.put("queuedVehicleCount", road.getPendingDepartureVehicleNum());
+		record.put("status", "ok");
+		return record;
 	}
 
 	/**
@@ -435,17 +422,13 @@ public class QueryMessageHandler extends MessageHandler {
 	* (i.e. roads previously marked via the {@code setCoSimRoad} control
 	* API). Used by the bridge to a CARLA / SUMO simulator.
 	*
-	* <p>Output DATA: list of {@code {ID, v_type, coord_map, route}} for
-	* each vehicle currently inhabiting a co-sim road, where
-	* {@code coord_map} is a short trail of recent coordinates and
-	* {@code v_type} is {@code true} for private, {@code false} for
-	* public.
+	* <p>Output DATA includes vehicleId, isPrivate, coordinateTrail and current
+	* segment/lane state. Fetch assigned routes separately through vehicleRoute;
+	* connector topology is available through road and connectorPath.
 	*/
 	public  HashMap<String, Object> getCoSimVehicle(JSONObject jsonMsg) {
 		HashMap<String, Object> jsonObj = new HashMap<String, Object>();
 
-//		List<Integer> vehicleIDList = new ArrayList<Integer>();
-//		List<Boolean> vehicleTypeList = new ArrayList<Boolean>();
 		LinkedHashMap<Integer, Vehicle> vehiclesByID =
 				new LinkedHashMap<Integer, Vehicle>();
 		RoadContext roadContext = ContextCreator.getRoadContext();
@@ -533,16 +516,13 @@ public class QueryMessageHandler extends MessageHandler {
 	public HashMap<String, Object> getCoSimRoad(JSONObject jsonMsg) {
 		HashMap<String, Object> jsonObj = new HashMap<String, Object>();
 		ArrayList<Object> jsonData = new ArrayList<Object>();
-		ArrayList<String> roadIDs = new ArrayList<String>();
 		for (Road road : ContextCreator.getRoadContext().getCoSimSegmentsSnapshot()) {
-			roadIDs.add(road.getOrigID());
 			if (road instanceof ConnectorRoad) {
 				jsonData.add(connectorRoadRecord((ConnectorRoad) road));
 			} else {
 				jsonData.add(physicalRoadRecord(road));
 			}
 		}
-		addSegmentIdLists(jsonObj, roadIDs);
 		jsonObj.put("data", jsonData);
 		jsonObj.put("status", "ok");
 		return jsonObj;
@@ -565,7 +545,6 @@ public class QueryMessageHandler extends MessageHandler {
 		record.put("vehicleId", bridgeVehicleID);
 		record.put("isPrivate", privateVehicle);
 		record.put("coordinateTrail", vehicle.getRecentCoordMap(6, true));
-		record.put("routeRoadIds", vehicle.getRoute());
 		addVehicleRoadFields(record, vehicle);
 		jsonData.add(record);
 	}
@@ -650,8 +629,7 @@ public class QueryMessageHandler extends MessageHandler {
 	* originRoadID, destinationRoadId, pass_num, matchedRequests, matchedPassengers, pickupRequests,
 	* pickupPassengers, dropoffRequests, dropoffPassengers}} records. Active
 	* trip states also include connector-inclusive {@code remainingDistance} in
-	* meters, {@code remainingDistanceMiles}, and connector-only distance /
-	* travel-time breakdowns (meters / seconds).
+	* meters and connector-only distance / travel-time breakdowns (meters / seconds).
 	*/
 	public HashMap<String, Object> getTaxi(JSONObject jsonMsg) {
 		HashMap<String, Object> jsonObj = new HashMap<String, Object>();
@@ -713,9 +691,7 @@ public class QueryMessageHandler extends MessageHandler {
 		double remainingDistance = remainingDistance(vehicle);
 		double connectorDistance = vehicle.getRemainingConnectorDistance();
 		record.put("remainingDistance", remainingDistance);
-		record.put("remainingDistanceMiles", remainingDistance / MILE_IN_METERS);
 		record.put("remainingConnectorDistance", connectorDistance);
-		record.put("remainingConnectorDistanceMiles", connectorDistance / MILE_IN_METERS);
 		record.put("remainingConnectorTravelTime",
 				vehicle.getRemainingConnectorTravelTime());
 	}
@@ -734,6 +710,7 @@ public class QueryMessageHandler extends MessageHandler {
 	}
 
 	private void addVehicleRoadFields(HashMap<String, Object> record, Vehicle vehicle) {
+		addEntryFields(record, vehicle);
 		record.put("onRoad", vehicle.isOnRoad());
 		record.put("onConnector", vehicle.isOnConnector());
 		Road currentRoad = vehicle.isOnRoad() ? vehicle.getRoad() : null;
@@ -749,14 +726,9 @@ public class QueryMessageHandler extends MessageHandler {
 		if (connector != null) {
 			record.put("segmentId", connector.getOrigID());
 			record.put("segmentType", "connector");
-			record.put("connectorId", connector.getOrigID());
-			record.put("internalEdgeIds", connector.getInternalEdgeIDs());
 			ConnectorRoad.ConnectorPath connectorPath = vehicle.getCurrentConnectorPath();
 			if (connectorPath != null) {
 				record.put("connectorPathId", connectorPath.getConnectorPathID());
-				record.put("connectorPathInternalEdgeIds",
-						connectorPath.getInternalEdgeIDs());
-				record.put("connectorPathViaLaneIds", connectorPath.getViaLaneIDs());
 			}
 			record.put("laneIndex", null);
 			double connectorDistanceRemaining =
@@ -765,22 +737,13 @@ public class QueryMessageHandler extends MessageHandler {
 					vehicle.getEstimatedConnectorTravelTimeRemaining();
 			if (shouldEmitConnectorDistance(true, connectorDistanceRemaining)) {
 				record.put("distanceToSegmentEnd", connectorDistanceRemaining);
-				record.put("connectorDistanceRemaining", connectorDistanceRemaining);
 			}
 			if (Double.isFinite(connectorTravelTimeRemaining)) {
 				record.put("connectorTravelTimeRemaining",
 						connectorTravelTimeRemaining);
 			}
-			record.put("connectorDistance", connector.getLength());
-			record.put("connectorTravelTime", connector.getTravelTime());
-			record.put("connectorTravelTimeP90", connector.getTravelTimeP90());
 			record.put("controlMode", controlModeName(connector.getControlType()));
 			record.put("segmentActive", connector.hasActiveVehicles());
-			record.put("sourceRoadId",
-					connector.getSourceRoad().getOrigID());
-			record.put("targetRoadId",
-					connector.getTargetRoad().getOrigID());
-			record.put("intersectionId", connector.getIntersectionID());
 			record.put("intersectionCollision",
 					ContextCreator.getRoadContext().connectorHasCollision(connector));
 			return;
@@ -828,6 +791,14 @@ public class QueryMessageHandler extends MessageHandler {
 		if (ContextCreator.getRoadContext() == null) return null;
 		Road road = ContextCreator.getRoadContext().get(roadId);
 		return road == null ? null : road.getOrigID();
+	}
+
+	/** Remaining planned/recovery delay in seconds; entrance congestion is not predicted. */
+	private void addEntryFields(HashMap<String, Object> record, Vehicle vehicle) {
+		record.put("entryWaitSeconds", vehicle.getEntryWaitSeconds());
+		if (vehicle.hasPendingRecovery()) {
+			record.put("recoveryRoadId", vehicle.getRecoveryRoad().getOrigID());
+		}
 	}
 
 	private Road findEnteringQueueRoad(Vehicle vehicle) {
@@ -1036,8 +1007,8 @@ public class QueryMessageHandler extends MessageHandler {
 	 *
 	 * <p>Input DATA: one record or a list of {@code {vehicleId, isPrivate}}.
 	 * The route is read from the vehicle; this query does not calculate or change
-	 * a route. Physical-road IDs, connector IDs, the interleaved segment path,
-	 * connector-aware distance, and mean/P90 travel-time metrics are returned.
+	 * a route. The ordered segmentIds path, connector-aware distance, and
+	 * mean/P90 travel-time metrics are returned.
 	 */
 	public HashMap<String, Object> getVehicleRoute(JSONObject jsonMsg) {
 		HashMap<String, Object> jsonObj = new HashMap<String, Object>();
@@ -1099,9 +1070,6 @@ public class QueryMessageHandler extends MessageHandler {
 
 				record.put("routeScope", "remainingAssignedRoute");
 				addRouteMetrics(record, route);
-				Object segmentIds = record.get("segmentIds");
-				record.put("routeSegmentCount", segmentIds instanceof Collection<?>
-						? ((Collection<?>) segmentIds).size() : route.size());
 				addRemainingDistanceFields(record, vehicle);
 				record.put("status", "ok");
 				jsonData.add(record);
@@ -1641,7 +1609,6 @@ public class QueryMessageHandler extends MessageHandler {
 	private HashMap<String, Object> routingGraphUpdateRecord(Road road, RoutingGraphRoadState state) {
 		HashMap<String, Object> record = new HashMap<String, Object>();
 		record.put("segmentId", state.roadId);
-		record.put("roadId", state.roadId);
 		record.put("visualizationIndex", getVisualizationRoadIndex(road));
 		record.put("roadType", road.getRoadType());
 		record.put("vehicleCount", road.getVehicleNum());
@@ -1856,12 +1823,15 @@ public class QueryMessageHandler extends MessageHandler {
 	* queue. For co-simulation roads, this is the queue that is intentionally
 	* held until the external simulator releases the head vehicle.
 	*
-	* <p>Input DATA: list of original road IDs, or records carrying
-	* {@code roadId}/{@code ID}/{@code origID}. If omitted, all road IDs are
-	* returned.
+	* <p>Input DATA: list of original segment IDs, or records carrying
+	* {@code segmentId}. If omitted, all queryable segment IDs are returned.
+	* <p>Each queue item carries its effective {@code departureTick}, including
+	* any recovery delay. Compare it with the response's {@code tick} for timing
+	* eligibility; queue order and entrance gap checks still govern admission.
 	*/
 	public HashMap<String, Object> getEnteringVehicleQueue(JSONObject jsonMsg) {
 		HashMap<String, Object> jsonObj = new HashMap<String, Object>();
+		jsonObj.put("tick", ContextCreator.getCurrentTick());
 		if (!jsonMsg.containsKey("data")) {
 			addSegmentIdLists(jsonObj, ContextCreator.getRoadContext().getQueryableOrigIDList());
 			jsonObj.put("status", "ok");
@@ -1907,6 +1877,7 @@ public class QueryMessageHandler extends MessageHandler {
 	*/
 	public HashMap<String, Object> getCoSimEnteringVehicleQueue(JSONObject jsonMsg) {
 		HashMap<String, Object> jsonObj = new HashMap<String, Object>();
+		jsonObj.put("tick", ContextCreator.getCurrentTick());
 		try {
 			ArrayList<Object> jsonData = new ArrayList<Object>();
 			for (Road road : ContextCreator.coSimRoads.values()) {
@@ -1924,19 +1895,15 @@ public class QueryMessageHandler extends MessageHandler {
 
 	private HashMap<String, Object> roadEnteringQueueRecord(Road road) {
 		HashMap<String, Object> record = new HashMap<String, Object>();
-		ArrayList<Integer> ids = new ArrayList<Integer>();
 		ArrayList<Object> queue = new ArrayList<Object>();
-		int tick = ContextCreator.getCurrentTick();
 		for (Vehicle vehicle : road.getEnteringVehicleQueueSnapshot()) {
 			int visibleID = bridgeVehicleID(vehicle);
-			ids.add(visibleID);
 			HashMap<String, Object> vehicleRecord = new HashMap<String, Object>();
 			vehicleRecord.put("vehicleId", visibleID);
 			vehicleRecord.put("internalVehicleId", vehicle.getID());
 			vehicleRecord.put("isPrivate", bridgeVehicleType(vehicle));
 			vehicleRecord.put("vehicleClass", vehicle.getVehicleClass());
-			vehicleRecord.put("departureTick", vehicle.getDepTime());
-			vehicleRecord.put("ready", tick >= vehicle.getDepTime());
+			vehicleRecord.put("departureTick", vehicle.getEarliestEntryTick());
 			queue.add(vehicleRecord);
 		}
 		record.put("segmentId", road.getOrigID());
@@ -1945,7 +1912,6 @@ public class QueryMessageHandler extends MessageHandler {
 		if (road instanceof ConnectorRoad) {
 			record.put("laneIndex", null);
 		}
-		record.put("enteringVehicleIds", ids);
 		record.put("queue", queue);
 		record.put("status", "ok");
 		return record;
@@ -2560,9 +2526,9 @@ public class QueryMessageHandler extends MessageHandler {
 	* coordinates are first transformed from the network file's source
 	* CRS into METS-R's internal CRS.
 	*
-	* <p>Output DATA: list of route records. {@code road_list} remains the
-	* physical-road-only path; connector IDs, interleaved paths, and road /
-	* connector / total distance and travel-time estimates are also returned.
+	* <p>Output DATA: list of route records. {@code segmentIds} is the ordered
+	* path of physical roads and connectors, with road / connector / total
+	* distance and travel-time estimates.
 	* Distances are meters and travel times are seconds.
 	*/
 	public HashMap<String, Object> getRoutesBwCoords(JSONObject jsonMsg) {
@@ -2627,9 +2593,11 @@ public class QueryMessageHandler extends MessageHandler {
 	* Like {@link #getRoutesBwCoords} but with origin/destination
 	* specified as road IDs.
 	*
-	* <p>Input DATA: list of {@code {orig, dest}}.
-	* <p>Output DATA: connector-aware route records; {@code road_list} remains
-	* physical-road-only for backward compatibility.
+	* <p>Input DATA: list of {@code {originRoadId, destinationRoadId}}.
+	* Optional {@code vehicleId} and {@code isPrivate} use the vehicle's current/recovery
+	* entry point and include its remaining entry wait in travelTime (seconds).
+	* <p>Output DATA: connector-aware route records with one ordered
+	* {@code segmentIds} path and distance / travel-time estimates.
 	*/
 	public HashMap<String, Object> getRoutesBwRoads(JSONObject jsonMsg) {
 		HashMap<String, Object> jsonObj = new HashMap<String, Object>();
@@ -2646,14 +2614,24 @@ public class QueryMessageHandler extends MessageHandler {
 			// Obtain the query results
 			for (OrigRoadDestRoad origRoadDestRoad: origRoadDestRoads) {
 			// Get orig and dest road
-				Road origRoad = ContextCreator.getCityContext().findRoadWithOrigID(origRoadDestRoad.originRoadId);
+				Vehicle queryVehicle = origRoadDestRoad.vehicleId == null ? null
+						: origRoadDestRoad.isPrivate
+						? ContextCreator.getVehicleContext().getPrivateVehicle(origRoadDestRoad.vehicleId)
+						: ContextCreator.getVehicleContext().getPublicVehicle(origRoadDestRoad.vehicleId);
+				if (origRoadDestRoad.vehicleId != null && queryVehicle == null) {
+					jsonData.add(errorRecord("vehicleId", origRoadDestRoad.vehicleId));
+					continue;
+				}
+				Road origRoad = queryVehicle == null
+						? ContextCreator.getCityContext().findRoadWithOrigID(origRoadDestRoad.originRoadId)
+						: queryVehicle.getRoutingOriginRoad();
 				Road destRoad = ContextCreator.getCityContext().findRoadWithOrigID(origRoadDestRoad.destinationRoadId);
 				if(origRoad!=null && destRoad!=null) {
 				// Get the list of road ID (route)
 					List<Road> roadList = RouteContext.shortestPathRoute(origRoad, destRoad, this.rand_route);
 					if(roadList != null) {
 						HashMap<String, Object> record2 = new HashMap<String, Object>();
-						addRouteMetrics(record2, roadList);
+						addRouteMetrics(record2, roadList, queryVehicle);
 						jsonData.add(record2);
 					}
 					else {
@@ -2679,8 +2657,8 @@ public class QueryMessageHandler extends MessageHandler {
 	*
 	* <p>Input DATA: list of {@code {origX, origY, origZ, destX, destY,
 	* destZ, transformCoordinates, K}}.
-	* <p>Output DATA: list of connector-aware K-route records where
-	* {@code road_lists} remains an array of physical-road-only paths.
+	* <p>Output DATA: connector-aware K-route records where {@code segmentIdLists}
+	* contains the ordered physical-road and connector path for each candidate.
 	*/
 	public HashMap<String, Object> getKRoutesBwCoords(JSONObject jsonMsg) {
 		HashMap<String, Object> jsonObj = new HashMap<String, Object>();
@@ -2732,8 +2710,8 @@ public class QueryMessageHandler extends MessageHandler {
 	* Top-K shortest paths between two road IDs.
 	*
 	* <p>Input DATA: list of {@code {orig, dest, K}}.
-	* <p>Output DATA: connector-aware K-route records; {@code road_lists}
-	* remains physical-road-only for backward compatibility.
+	* <p>Output DATA: connector-aware K-route records with {@code segmentIdLists}
+	* and per-candidate distance / travel-time estimates.
 	*/
 	public HashMap<String, Object> getKRoutesBwRoads(JSONObject jsonMsg) {
 		HashMap<String, Object> jsonObj = new HashMap<String, Object>();
@@ -2833,17 +2811,24 @@ public class QueryMessageHandler extends MessageHandler {
 
 	private void addRouteMetrics(HashMap<String, Object> record,
 			List<Road> roadList) {
-		RouteQueryMetrics metrics = routeMetrics(roadList);
-		record.put("roadIds", metrics.roadIDs);
-		record.put("connectorIds", metrics.connectorIDs);
+		addRouteMetrics(record, roadList, null);
+	}
+
+	private void addRouteMetrics(HashMap<String, Object> record,
+			List<Road> roadList, Vehicle vehicle) {
+		double firstFraction = vehicle == null || roadList == null || roadList.isEmpty()
+				? 1.0 : vehicle.getRoutingOriginFraction(roadList.get(0));
+		RouteQueryMetrics metrics = routeMetrics(roadList, firstFraction);
+		double entryWait = vehicle == null ? 0.0 : vehicle.getEntryWaitSeconds();
+		if (vehicle != null) addEntryFields(record, vehicle);
 		record.put("segmentIds", metrics.interleavedIDs);
 		record.put("roadDistance", metrics.roadDistance);
 		record.put("connectorDistance", metrics.connectorDistance);
 		record.put("distance", metrics.roadDistance + metrics.connectorDistance);
 		record.put("roadTravelTime", metrics.roadTravelTime);
 		record.put("connectorTravelTime", metrics.connectorTravelTime);
-		record.put("travelTime", metrics.roadTravelTime + metrics.connectorTravelTime);
-		record.put("travelTimeP90", metrics.travelTimeP90());
+		record.put("travelTime", entryWait + metrics.roadTravelTime + metrics.connectorTravelTime);
+		record.put("travelTimeP90", entryWait + metrics.travelTimeP90());
 		record.put("travelTimeConfidence", metrics.confidence());
 		record.put("minimumSegmentTravelTimeConfidence", metrics.minimumConfidence());
 		record.put("liveEvidenceSegmentCount", metrics.liveEvidenceSegmentCount);
@@ -2852,8 +2837,6 @@ public class QueryMessageHandler extends MessageHandler {
 
 	private void addKRouteMetrics(HashMap<String, Object> record,
 			List<List<Road>> roadLists) {
-		ArrayList<List<String>> roads = new ArrayList<List<String>>();
-		ArrayList<List<String>> connectors = new ArrayList<List<String>>();
 		ArrayList<List<String>> interleaved = new ArrayList<List<String>>();
 		ArrayList<Double> roadDistances = new ArrayList<Double>();
 		ArrayList<Double> connectorDistances = new ArrayList<Double>();
@@ -2868,8 +2851,6 @@ public class QueryMessageHandler extends MessageHandler {
 		ArrayList<Integer> priorOnlySegmentCounts = new ArrayList<Integer>();
 		for (List<Road> roadList : roadLists) {
 			RouteQueryMetrics metrics = routeMetrics(roadList);
-			roads.add(metrics.roadIDs);
-			connectors.add(metrics.connectorIDs);
 			interleaved.add(metrics.interleavedIDs);
 			roadDistances.add(metrics.roadDistance);
 			connectorDistances.add(metrics.connectorDistance);
@@ -2883,8 +2864,6 @@ public class QueryMessageHandler extends MessageHandler {
 			liveEvidenceSegmentCounts.add(metrics.liveEvidenceSegmentCount);
 			priorOnlySegmentCounts.add(metrics.priorOnlySegmentCount);
 		}
-		record.put("roadIdLists", roads);
-		record.put("connectorIdLists", connectors);
 		record.put("segmentIdLists", interleaved);
 		record.put("roadDistances", roadDistances);
 		record.put("connectorDistances", connectorDistances);
@@ -2900,34 +2879,36 @@ public class QueryMessageHandler extends MessageHandler {
 	}
 
 	private RouteQueryMetrics routeMetrics(List<Road> roadList) {
+		return routeMetrics(roadList, 1.0);
+	}
+
+	private RouteQueryMetrics routeMetrics(List<Road> roadList, double firstFraction) {
 		RouteQueryMetrics result = new RouteQueryMetrics();
 		if (roadList == null) return result;
 		for (int i = 0; i < roadList.size(); i++) {
 			Road road = roadList.get(i);
 			if (road == null) continue;
+			double fraction = i == 0 ? firstFraction : 1.0;
 			if (road instanceof ConnectorRoad) {
 				ConnectorRoad explicitConnector = (ConnectorRoad) road;
-				result.connectorIDs.add(explicitConnector.getOrigID());
 				result.interleavedIDs.add(explicitConnector.getOrigID());
-				result.connectorDistance += finiteDouble(explicitConnector.getLength(), 0.0);
+				result.connectorDistance += fraction * finiteDouble(explicitConnector.getLength(), 0.0);
 				double connectorTravelTime = finiteDouble(
-						explicitConnector.getTravelTime(), 0.0);
+						explicitConnector.getTravelTime(), 0.0) * fraction;
 				result.connectorTravelTime += connectorTravelTime;
-				result.addEvidence(explicitConnector, connectorTravelTime);
+				result.addEvidence(explicitConnector, connectorTravelTime, fraction);
 				continue;
 			}
-			result.roadIDs.add(road.getOrigID());
 			result.interleavedIDs.add(road.getOrigID());
-			result.roadDistance += finiteDouble(road.getLength(), 0.0);
-			double roadTravelTime = finiteDouble(road.getTravelTime(), 0.0);
+			result.roadDistance += fraction * finiteDouble(road.getLength(), 0.0);
+			double roadTravelTime = fraction * finiteDouble(road.getTravelTime(), 0.0);
 			result.roadTravelTime += roadTravelTime;
-			result.addEvidence(road, roadTravelTime);
+			result.addEvidence(road, roadTravelTime, fraction);
 			if (i + 1 >= roadList.size()) continue;
 			Road target = roadList.get(i + 1);
 			ConnectorRoad connector = target == null ? null
 					: ContextCreator.getRoadContext().getConnector(road, target);
 			if (connector == null) continue;
-			result.connectorIDs.add(connector.getOrigID());
 			result.interleavedIDs.add(connector.getOrigID());
 			result.connectorDistance += finiteDouble(connector.getLength(), 0.0);
 			double connectorTravelTime = finiteDouble(connector.getTravelTime(), 0.0);
@@ -2938,8 +2919,6 @@ public class QueryMessageHandler extends MessageHandler {
 	}
 
 	private static final class RouteQueryMetrics {
-		final ArrayList<String> roadIDs = new ArrayList<String>();
-		final ArrayList<String> connectorIDs = new ArrayList<String>();
 		final ArrayList<String> interleavedIDs = new ArrayList<String>();
 		double roadDistance = 0.0;
 		double connectorDistance = 0.0;
@@ -2954,8 +2933,13 @@ public class QueryMessageHandler extends MessageHandler {
 		int priorOnlySegmentCount = 0;
 
 		void addEvidence(Road road, double travelTime) {
+			addEvidence(road, travelTime, 1.0);
+		}
+
+		void addEvidence(Road road, double travelTime, double fraction) {
+			if (fraction <= 0.0) return;
 			double p90 = Math.max(travelTime,
-					finiteStatic(road.getTravelTimeP90(), travelTime));
+					fraction * finiteStatic(road.getTravelTimeP90(), travelTime / fraction));
 			double standardDeviationProxy = (p90 - travelTime) / 1.2815515655446004;
 			this.travelTimeVarianceProxy += standardDeviationProxy * standardDeviationProxy;
 			double confidence = Math.max(0.001,
@@ -3220,6 +3204,7 @@ public class QueryMessageHandler extends MessageHandler {
 				record.put("requestState", requestState);
 				if (vehicle != null) {
 					record.put("state", vehicle.getState());
+					addEntryFields(record, vehicle);
 				}
 				record.put("status", vehicle == null ? "error" : "ok");
 				jsonData.add(record);
@@ -3336,6 +3321,7 @@ public class QueryMessageHandler extends MessageHandler {
 				for (ElectricTaxi t : ContextCreator.getVehicleContext().getAvailableTaxisSorted(z.getID())) {
 					HashMap<String, Object> rec = new HashMap<String, Object>();
 					rec.put("taxiId", t.getID());
+					addEntryFields(rec, t);
 					rec.put("zoneId", z.getID());
 					rec.put("state", t.getState());
 					Coordinate c = t.getCurrentCoord();
@@ -3471,7 +3457,6 @@ public class QueryMessageHandler extends MessageHandler {
 			}
 			jsonObj.put("data", jsonData);
 			jsonObj.put("distanceThreshold", thresholdMeters);
-			jsonObj.put("distanceThresholdMiles", thresholdMeters / MILE_IN_METERS);
 			jsonObj.put("status", "ok");
 			return jsonObj;
 		}

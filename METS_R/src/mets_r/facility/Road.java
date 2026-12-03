@@ -276,7 +276,7 @@ public class Road {
 					// monitor, so two road workers cannot admit or requeue it between
 					// the ownership check and queue cleanup.
 					synchronized (v) {
-						int departTime = v.getDepTime();
+						int departTime = v.getEarliestEntryTick();
 						RoadContext roadContext = ContextCreator.getRoadContext();
 						boolean registeredAnywhere =
 								roadContext.hasEnteringVehicleRegistration(v);
@@ -289,7 +289,7 @@ public class Road {
 						}
 						if (tickcount >= departTime) {
 							boolean busTrip = (v.getVehicleClass() == Vehicle.EBUS);
-							if (busTrip && v.getOriginID() == v.getDestID()) {
+							if (busTrip && !v.hasPendingRecovery() && v.getOriginID() == v.getDestID()) {
 								roadContext.removeVehicleFromEnteringQueues(v);
 								v.reachDest();
 							} else if (v.enterNetwork(this)) {
@@ -434,6 +434,7 @@ public class Road {
 		if (veh == null) {
 			throw new IllegalArgumentException("Vehicle must not be null");
 		}
+		veh.requireNoPendingRecoveryForPositioning();
 		if (lane == null || lane.getRoad() != this) {
 			throw new IllegalArgumentException("Teleport lane must belong to the target road");
 		}
@@ -1078,7 +1079,7 @@ public class Road {
 		}
 		pending.sort((a, b) -> Integer.compare(a.getID(), b.getID()));
 		for (Vehicle v : pending) {
-			int departuretime_ = v.getDepTime();
+			int departuretime_ = v.getEarliestEntryTick();
 			if (!this.departureVehMap.containsKey(departuretime_)) {
 				ArrayList<Vehicle> temporalList = new ArrayList<Vehicle>();
 				temporalList.add(v);
@@ -1094,6 +1095,10 @@ public class Road {
 	public void addVehicleToPendingQueue(Vehicle v) {
 		if (v != null) {
 			synchronized (v) {
+				if (v.hasPendingRecovery() && v.getRecoveryRoad() != this) {
+					v.getRecoveryRoad().addVehicleToPendingQueue(v);
+					return;
+				}
 				RoadContext roadContext = ContextCreator.getRoadContext();
 				if (v.isOnRoad()) {
 					// An active vehicle can never own an entering-queue slot.
@@ -1195,7 +1200,7 @@ public class Road {
 			for (Vehicle queued : entry.getValue()) {
 				if (sameEnteringVehicle(queued, v)) {
 					occurrences++;
-					currentPlacement = entry.getKey().intValue() == v.getDepTime();
+					currentPlacement = entry.getKey().intValue() == v.getEarliestEntryTick();
 				}
 			}
 		}
@@ -1241,7 +1246,7 @@ public class Road {
 		}
 		ArrayList<Vehicle> pending = new ArrayList<Vehicle>(this.toAddDepartureVeh);
 		pending.sort((a, b) -> {
-			int departCompare = Integer.compare(a.getDepTime(), b.getDepTime());
+			int departCompare = Integer.compare(a.getEarliestEntryTick(), b.getEarliestEntryTick());
 			return departCompare != 0 ? departCompare : Integer.compare(a.getID(), b.getID());
 		});
 		for (Vehicle vehicle : pending) {
@@ -1262,7 +1267,7 @@ public class Road {
 		Set<Integer> restoredVehicleIDs = new HashSet<Integer>();
 		for (Vehicle v : vehicles) {
 			if (v == null || v.isOnRoad() || !restoredVehicleIDs.add(v.getID())) continue;
-			int departureTime = v.getDepTime();
+			int departureTime = v.getEarliestEntryTick();
 			ArrayList<Vehicle> queue = this.departureVehMap.get(departureTime);
 			if (queue == null) {
 				queue = new ArrayList<Vehicle>();

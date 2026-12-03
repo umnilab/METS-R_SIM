@@ -146,6 +146,15 @@ public class Vehicle {
 	private Road destRoad_;
 	private Road originRoad_;
 	private Road lastDeparturableRoad_;
+	// Return to the start of the last actually visited origin-capable road.
+	// The delay is the excursion time (excluding off-road idle time) plus that
+	// road's estimated traversal time. Admission uses the normal entry path.
+	// It belongs to the vehicle, independently of its activity/assignment.
+	private Road recoveryRoad_;
+	private int recoveryReadyTick = -1;
+	private int lastDeparturableRoadExitTick = -1;
+	private int departurableExcursionTicks = 0;
+	private int departurableExcursionStartTick = -1;
 	private Coordinate currentCoord_; // this variable is created when the vehicle is initialized
 	private Coordinate originCoord_;
 	private final double length; // vehicle length, fixed at construction
@@ -402,6 +411,7 @@ public class Vehicle {
 			double downstreamDistance, Coordinate authoritativePose,
 			double authoritativeBearing, double authoritativeSpeed,
 			Road destinationRoad, Road requiredNextRoad, Lane requiredNextLane) {
+		this.requireNoPendingRecoveryForPositioning();
 		if (this.onRoad || this.onLane || this.road != null || this.lane != null) {
 			throw new IllegalStateException("Direct COSIM initialization requires a new, detached vehicle");
 		}
@@ -582,6 +592,8 @@ public class Vehicle {
 	}
 
 	private synchronized boolean enterNetwork(Road road, Lane lane, boolean allowCoSimEntry) {
+		if (this.hasPendingRecovery() && (road != this.recoveryRoad_
+				|| ContextCreator.getCurrentTick() < this.getEarliestEntryTick())) return false;
 		// Sanity check
 		if (road == null || lane == null) return false;
 		if(lane.getRoad() != road) return false;
@@ -688,6 +700,10 @@ public class Vehicle {
 	    // Admission is committed while holding this vehicle's monitor. Remove the
 	    // winning entry and any stale duplicates before publishing road membership.
 	    ContextCreator.getRoadContext().removeVehicleFromEnteringQueues(this);
+		// All ordinary admission checks passed. Commit recovery through the same
+		// lane/road insertion and route initialization used by any other departure.
+		this.recoveryRoad_ = null;
+		this.recoveryReadyTick = -1;
 	    this.currentSpeed_ = 0.0;
 	    this.distance_ = 0;
 	    this.setPreviousEpochCoord(lane.getStartCoord());
@@ -711,9 +727,16 @@ public class Vehicle {
 	 * If this vehicle is on road, ignore the road variable and reroute it
 	 */
 	public synchronized void departure(Road road) {
+		// A new assignment can replace the destination, never an outstanding return.
+		if (!this.isOnRoad() && !this.hasPendingRecovery()
+				&& this.lastDeparturableRoadExitTick >= 0
+				&& this.getDeparturableExcursionTicks() > 0
+				&& isDeparturableRoad(this.lastDeparturableRoad_)) {
+			this.scheduleRecovery(this.lastDeparturableRoad_);
+		}
 		Road departureRoad = this.isOnRoad()
 				? resolveOnRoadDepartureRoad(road)
-				: resolveQueuedDepartureRoad(road);
+				: this.hasPendingRecovery() ? this.recoveryRoad_ : resolveQueuedDepartureRoad(road);
 		if (departureRoad == null) {
 			ContextCreator.logger.warn("departure skipped for vehicle " + this.getID() + " because departure road is null.");
 			return;
@@ -729,10 +752,10 @@ public class Vehicle {
 		this.resetMissedLaneRecoveryState();
 		this.numTrips ++;
 		this.originRoad_ = departureRoad;
-		updateLastDeparturableRoad(departureRoad);
 		this.isReachDest = false;
 		if(!this.isOnRoad()) { // If the vehicle not in the network, we add it to a pending list to the closest link
 			this.originCoord_ = departureRoad.getStartCoord();
+			if (this.hasPendingRecovery()) this.setCurrentCoord(this.originCoord_);
 			departureRoad.addVehicleToPendingQueue(this);
 		}
 		else if (!sameRoad(this.road, departureRoad)) {
@@ -842,7 +865,99 @@ public class Vehicle {
 	private void updateLastDeparturableRoad(Road road) {
 		if (isDeparturableRoad(road)) {
 			this.lastDeparturableRoad_ = road;
+			this.lastDeparturableRoadExitTick = -1;
+			this.departurableExcursionTicks = 0;
+			this.departurableExcursionStartTick = -1;
+		} else if (this.lastDeparturableRoad_ != null
+				&& this.departurableExcursionStartTick < 0) {
+			this.departurableExcursionStartTick = ContextCreator.getCurrentTick();
 		}
+	}
+
+	public boolean hasPendingRecovery() { return this.recoveryRoad_ != null; }
+	public Road getRecoveryRoad() { return this.recoveryRoad_; }
+	public int getRecoveryReadyTick() { return this.recoveryReadyTick; }
+	public int getEarliestEntryTick() { return Math.max(this.deptime, this.recoveryReadyTick); }
+	public int getLastDeparturableRoadExitTick() { return this.lastDeparturableRoadExitTick; }
+	public int getDeparturableExcursionStartTick() { return this.departurableExcursionStartTick; }
+	public int getAccumulatedDeparturableExcursionTicks() { return this.departurableExcursionTicks; }
+	/** Establish the same return checkpoint even when cancellation leaves us idle. */
+	public synchronized void prepareRecoveryForDeparture() {
+		if (this.hasPendingRecovery()) return;
+		if (this.onRoad && this.road != null && !isDeparturableRoad(this.road)) {
+			Road fallback = this.departurableFallbackRoad();
+			if (fallback != null) this.queueDepartureFromRoad(fallback);
+		} else if (!this.onRoad && this.lastDeparturableRoadExitTick >= 0
+				&& this.getDeparturableExcursionTicks() > 0
+				&& isDeparturableRoad(this.lastDeparturableRoad_)) {
+			this.scheduleRecovery(this.lastDeparturableRoad_);
+			this.originRoad_ = this.recoveryRoad_;
+			this.originCoord_ = this.recoveryRoad_.getStartCoord();
+			this.setCurrentCoord(this.originCoord_);
+			this.syncPreviousEpochCoord();
+		}
+	}
+
+	/** Routing queries must use the preserved entry point, not a previous trip's origin. */
+	public Road getRoutingOriginRoad() {
+		if (this.hasPendingRecovery()) return this.recoveryRoad_;
+		if (this.onRoad && this.road != null) return this.road;
+		Road queued = ContextCreator.getRoadContext().getEnteringRoadForVehicle(this);
+		if (queued != null) return queued;
+		return ContextCreator.getCityContext().findRoadAtCoordinates(this.getCurrentCoord(), false);
+	}
+	public double getRoutingOriginFraction(Road origin) {
+		if (!this.onRoad || origin != this.road) return 1.0;
+		double length = origin.getLength();
+		double remaining = origin instanceof ConnectorRoad
+				? this.getEstimatedConnectorDistanceRemaining() : this.distance_;
+		return length > 0.0 ? Math.max(0.0, Math.min(1.0, remaining / length)) : 0.0;
+	}
+	public double getEntryWaitSeconds() {
+		return this.onRoad ? 0.0 : Math.max(0.0,
+				(double) this.getEarliestEntryTick() - ContextCreator.getCurrentTick())
+				* GlobalVariables.SIMULATION_STEP_SIZE;
+	}
+	public int getDeparturableExcursionTicks() {
+		long ticks = this.departurableExcursionTicks;
+		if (this.departurableExcursionStartTick >= 0) {
+			ticks += Math.max(0L, (long) ContextCreator.getCurrentTick()
+					- this.departurableExcursionStartTick);
+		}
+		return (int) Math.min(Integer.MAX_VALUE, ticks);
+	}
+	private void pauseDeparturableExcursion() {
+		this.departurableExcursionTicks = this.getDeparturableExcursionTicks();
+		this.departurableExcursionStartTick = -1;
+	}
+	private void scheduleRecovery(Road road) {
+		if (this.hasPendingRecovery()) return;
+		int now = ContextCreator.getCurrentTick();
+		long delay = sameRoad(road, this.lastDeparturableRoad_)
+				? this.getDeparturableExcursionTicks() : 0;
+		// getTravelTime() is in seconds; ceil so rounding never shortens recovery.
+		delay += (int) Math.ceil(road.getTravelTime() / GlobalVariables.SIMULATION_STEP_SIZE);
+		this.recoveryRoad_ = road;
+		this.recoveryReadyTick = (int) Math.min(Integer.MAX_VALUE, (long) now + delay);
+		this.pauseDeparturableExcursion();
+	}
+
+	/** Explicit observations must not silently cancel a queued recovery. */
+	public void requireNoPendingRecoveryForPositioning() {
+		if (this.hasPendingRecovery()) {
+			throw new IllegalStateException("Vehicle has pending recovery; admit it through its road entry queue first");
+		}
+	}
+
+	public void restoreRecoveryState(Road recoveryRoad, int readyTick,
+			int exitTick, int excursionTicks, int excursionStartTick) {
+		this.recoveryRoad_ = recoveryRoad;
+		this.recoveryReadyTick = recoveryRoad == null ? -1 : readyTick;
+		this.lastDeparturableRoadExitTick = exitTick;
+		this.departurableExcursionTicks = Math.max(0, excursionTicks);
+		// Saved ticks are logical simulation ticks. Fast restore adjusts the global
+		// clock after attachment, so never start this clock at the loader's tick.
+		this.departurableExcursionStartTick = excursionStartTick;
 	}
 
 	private boolean sameRoad(Road first, Road second) {
@@ -942,12 +1057,15 @@ public class Vehicle {
 	}
 
 	private synchronized void queueDepartureFromRoad(Road departureRoad) {
+		this.scheduleRecovery(departureRoad);
+		departureRoad = this.recoveryRoad_;
 		this.clearShadowImpact();
 		this.removeFromCurrentLane();
 		this.removeFromCurrentRoad();
 		this.resetStuckStateForSegment();
 		this.onLane = false;
 		this.onRoad = false;
+		this.pauseDeparturableExcursion();
 		this.accRate_ = 0;
 		this.accDecided_ = false;
 		this.hasAccelerationPlan_ = false;
@@ -975,6 +1093,7 @@ public class Vehicle {
 		this.roadPath = null;
 		this.Nshadow = 0;
 		this.futureRoutingRoad = new ArrayList<Road>();
+		this.originRoad_ = departureRoad;
 		this.originCoord_ = departureRoad.getStartCoord();
 		this.setCurrentCoord(this.originCoord_);
 		this.setPreviousEpochCoord(this.originCoord_);
@@ -1024,7 +1143,6 @@ public class Vehicle {
 				+ " is on non-departurable road " + roadLabel(this.road)
 				+ "; requeueing departure from " + roadLabel(fallbackRoad) + ".");
 		this.originRoad_ = fallbackRoad;
-		updateLastDeparturableRoad(fallbackRoad);
 		queueDepartureFromRoad(fallbackRoad);
 		return true;
 	}
@@ -1038,7 +1156,9 @@ public class Vehicle {
 	 * Append vehicle to the pending list to the closest road
 	 */
 	public void departure() {
-		if(this.road!=null) {
+		if (this.hasPendingRecovery()) {
+			departure(this.recoveryRoad_);
+		} else if(this.road!=null) {
 			departure(this.road);
 		}
 		else{
@@ -1291,6 +1411,7 @@ public class Vehicle {
 			ConnectorRoad.ConnectorPath observedConnectorPath,
 			double projectedDownstreamDistance,
 			Double authoritativeBearing, Double authoritativeSpeed) {
+		this.requireNoPendingRecoveryForPositioning();
 		if (observedSegment == null || observedSegment.getControlType() == Road.COSIM) {
 			throw new IllegalArgumentException("Native target required");
 		}
@@ -1473,7 +1594,6 @@ public class Vehicle {
 								+ " is not connected from current road " + roadLabel(this.road)
 								+ "; requeueing departure from fallback road.");
 						this.originRoad_ = r1;
-						updateLastDeparturableRoad(r1);
 						this.isReachDest = false;
 						queueDepartureFromRoad(r1);
 						return;
@@ -1551,7 +1671,6 @@ public class Vehicle {
 					+ " is not departurable; requeueing vehicle " + this.getID()
 					+ " from " + roadLabel(fallbackRoad) + ".");
 			this.originRoad_ = fallbackRoad;
-			updateLastDeparturableRoad(fallbackRoad);
 			this.isReachDest = false;
 			queueDepartureFromRoad(fallbackRoad);
 			return;
@@ -2272,6 +2391,7 @@ public class Vehicle {
 	 * Update coordinates of vehicles given the lane and distance
 	 */
 	public void teleportToLane(Lane lane, double distance) {
+		this.requireNoPendingRecoveryForPositioning();
 		if(distance <= lane.getLength()) {
 			this.distance_ = distance;
 			Vehicle leadVehicle = null;
@@ -4464,6 +4584,7 @@ public class Vehicle {
 			ConnectorRoad.ConnectorPath observedConnectorPath,
 			Coordinate authoritativePose,
 			double authoritativeBearing, double authoritativeSpeed) {
+		this.requireNoPendingRecoveryForPositioning();
 		Road targetSegment = observedSegment == null ? this.road : observedSegment;
 		if (targetSegment == null || targetSegment.getControlType() != Road.COSIM) {
 			throw new IllegalArgumentException(
@@ -4582,6 +4703,7 @@ public class Vehicle {
 	public synchronized void positionInitializedCoSimConnectorVehicle(
 			double projectedDownstreamDistance, Coordinate authoritativePose,
 			double authoritativeBearing, double authoritativeSpeed) {
+		this.requireNoPendingRecoveryForPositioning();
 		ConnectorRoad connector = this.currentConnector;
 		ConnectorRoad.ConnectorPath connectorPath = this.currentConnectorPath;
 		Lane connectorLane = connector == null || connectorPath == null
@@ -5004,6 +5126,7 @@ public class Vehicle {
 	}
 
 	private void attachToRoad(Road road) {
+		this.requireNoPendingRecoveryForPositioning();
 		if (road == null) {
 			throw new IllegalArgumentException("Target road must not be null");
 		}
@@ -5299,6 +5422,9 @@ public class Vehicle {
 	 * @param coord New location
 	 */
 	public synchronized void setCurrentCoord(Coordinate coord) {
+		if (this.hasPendingRecovery()) {
+			coord = this.recoveryRoad_.getStartCoord();
+		}
 		if (coord == null) {
 			ContextCreator.logger.error("New coord is null!");
 		} else {
@@ -5327,11 +5453,7 @@ public class Vehicle {
 		} catch (TransformException e) {
 			e.printStackTrace();
 		}
-		if (coord == null) {
-			ContextCreator.logger.error("New coord is null!");
-		} else {
-			this.setCurrentCoordInternal(coord);
-		}
+		this.setCurrentCoord(coord);
 	}
 
 	private void refreshConnectorPoseState() {
@@ -5368,6 +5490,7 @@ public class Vehicle {
 	}
 
 	protected void pauseOnRoadWithoutMovement() {
+		this.pauseDeparturableExcursion();
 		this.clearShadowImpact();
 		this.currentSpeed_ = 0.0;
 		this.accRate_ = 0.0;
@@ -5421,6 +5544,7 @@ public class Vehicle {
 		this.clearShadowImpact();
 		this.removeFromCurrentLane();
 		this.removeFromCurrentRoad();
+		this.pauseDeparturableExcursion();
 		this.resetStuckStateForSegment();
 		this.onLane = false;
 		this.onRoad = false;
@@ -5457,7 +5581,6 @@ public class Vehicle {
 		if (ContextCreator.getZoneContext().get(zoneID) == null) {
 			zoneID = road.getNeighboringZone(false);
 		}
-		updateLastDeparturableRoad(road);
 		this.onParkedOnRoad(road, zoneID);
 		this.currentParkingRoad = road.getID();
 		this.leaveNetwork();
@@ -5556,6 +5679,11 @@ public class Vehicle {
 	 */
 	public void removeFromCurrentRoad() {
 		if (this.road != null) {
+			if (this.road == this.lastDeparturableRoad_ && !this.hasPendingRecovery()) {
+				this.lastDeparturableRoadExitTick = ContextCreator.getCurrentTick();
+				this.departurableExcursionTicks = 0;
+				this.departurableExcursionStartTick = this.lastDeparturableRoadExitTick;
+			}
 			// Current road of this vehicle
 			Road pr = this.getRoad();
 			pr.changeNumberOfVehicles(-1);
@@ -6142,7 +6270,6 @@ public class Vehicle {
 		Road fallbackRoad = this.departurableFallbackRoad(this.road);
 		if (fallbackRoad != null) {
 			this.originRoad_ = fallbackRoad;
-			this.updateLastDeparturableRoad(fallbackRoad);
 			this.isReachDest = false;
 			this.queueDepartureFromRoad(fallbackRoad);
 			return;
@@ -6155,6 +6282,7 @@ public class Vehicle {
 		this.clearShadowImpact();
 		this.removeFromCurrentLane();
 		this.removeFromCurrentRoad();
+		this.pauseDeparturableExcursion();
 		this.onLane = false;
 		this.onRoad = false;
 		this.currentSpeed_ = 0.0;
@@ -7493,7 +7621,7 @@ public class Vehicle {
 	public void setNumTrips(int n) { this.numTrips = n; }
 	public void setLinkTravelTime(double t) { this.linkTravelTime = t; }
 	public void setDestRoad(Road r) { this.destRoad_ = r; }
-	public void setOriginRoad(Road r) { this.originRoad_ = r; if (r != null && this.originCoord_ == null) this.originCoord_ = r.getStartCoord(); updateLastDeparturableRoad(r); }
+	public void setOriginRoad(Road r) { this.originRoad_ = r; if (r != null && this.originCoord_ == null) this.originCoord_ = r.getStartCoord(); }
 	public void setLastDeparturableRoad(Road r) {
 		// Migrate snapshots written while connectors were incorrectly cached by
 		// restoring their physical source checkpoint.
