@@ -65,75 +65,76 @@ public class QueryMessageHandler extends MessageHandler {
 		messageHandlers.put("tick", this::getTick);
 		messageHandlers.put("stepStatus", this::getStepStatus);
 		messageHandlers.put("capabilities", this::getCapabilities);
-        // =============================================================
-        // Vehicles
-        // =============================================================
-        messageHandlers.put("vehicle", this::getVehicle);
+		// =============================================================
+		// Vehicles
+		// =============================================================
+		messageHandlers.put("vehicle", this::getVehicle);
 		messageHandlers.put("vehicleRoute", this::getVehicleRoute);
 		messageHandlers.put("vehicle_route", this::getVehicleRoute);
-        messageHandlers.put("onRoadVehicles", this::getOnRoadVehicles);
-        messageHandlers.put("coSimVehicle", this::getCoSimVehicle);
-        messageHandlers.put("boundaryVehicle", this::queryBoundaryVeh);
-        messageHandlers.put("taxi", this::getTaxi);
-        messageHandlers.put("bus", this::getBus);
+		messageHandlers.put("onRoadVehicles", this::getOnRoadVehicles);
+		messageHandlers.put("coSimVehicle", this::getCoSimVehicle);
+		messageHandlers.put("boundaryVehicle", this::queryBoundaryVeh);
+		messageHandlers.put("taxi", this::getTaxi);
+		messageHandlers.put("bus", this::getBus);
 
-        // =============================================================
-        // Roads & geometry
-        // =============================================================
-        messageHandlers.put("road", this::getRoad);
+		// =============================================================
+		// Roads & geometry
+		// =============================================================
+		messageHandlers.put("road", this::getRoad);
+		messageHandlers.put("trafficState", this::getTrafficState);
 		messageHandlers.put("getLaneAccess", this::getLaneAccess);
 		messageHandlers.put("connectorPath", this::getConnectorPath);
 		messageHandlers.put("connector_path", this::getConnectorPath);
-        messageHandlers.put("coSimRoad", this::getCoSimRoad);
-        messageHandlers.put("activeRoads", this::getActiveRoad);
-        messageHandlers.put("enteringVehicleQueue", this::getEnteringVehicleQueue);
-        messageHandlers.put("coSimEnteringVehicleQueue", this::getCoSimEnteringVehicleQueue);
-        messageHandlers.put("centerLine", this::getCenterLine);
+		messageHandlers.put("coSimRoad", this::getCoSimRoad);
+		messageHandlers.put("activeRoads", this::getActiveRoad);
+		messageHandlers.put("enteringVehicleQueue", this::getEnteringVehicleQueue);
+		messageHandlers.put("coSimEnteringVehicleQueue", this::getCoSimEnteringVehicleQueue);
+		messageHandlers.put("centerLine", this::getCenterLine);
 
-        // =============================================================
-        // Routes & routing weights
-        // =============================================================
-        messageHandlers.put("routesBwCoords", this::getRoutesBwCoords);
-        messageHandlers.put("routesBwRoads", this::getRoutesBwRoads);
-        messageHandlers.put("multiRoutesBwCoords", this::getKRoutesBwCoords);
-        messageHandlers.put("multiRoutesBwRoads", this::getKRoutesBwRoads);
-        messageHandlers.put("edgeWeight", this::getEdgeWeight);
+		// =============================================================
+		// Routes & routing weights
+		// =============================================================
+		messageHandlers.put("routesBwCoords", this::getRoutesBwCoords);
+		messageHandlers.put("routesBwRoads", this::getRoutesBwRoads);
+		messageHandlers.put("multiRoutesBwCoords", this::getKRoutesBwCoords);
+		messageHandlers.put("multiRoutesBwRoads", this::getKRoutesBwRoads);
+		messageHandlers.put("edgeWeight", this::getEdgeWeight);
 		messageHandlers.put("routingGraphUpdates", this::getRoutingGraphUpdates);
 		messageHandlers.put("routingTopology", this::getRoutingTopology);
 
-        // =============================================================
-        // Zones
-        // =============================================================
-        messageHandlers.put("zone", this::getZone);
+		// =============================================================
+		// Zones
+		// =============================================================
+		messageHandlers.put("zone", this::getZone);
 
-        // =============================================================
-        // Charging stations
-        // =============================================================
-        messageHandlers.put("chargingStation", this::getChargingStation);
+		// =============================================================
+		// Charging stations
+		// =============================================================
+		messageHandlers.put("chargingStation", this::getChargingStation);
 
-        // =============================================================
-        // Bus routes
-        // =============================================================
-        messageHandlers.put("busRoute", this::getBusRoute);
-        messageHandlers.put("busWithRoute", this::getBusWithRoute);
+		// =============================================================
+		// Bus routes
+		// =============================================================
+		messageHandlers.put("busRoute", this::getBusRoute);
+		messageHandlers.put("busWithRoute", this::getBusWithRoute);
 
-        // =============================================================
-        // Traffic signals
-        // =============================================================
-        messageHandlers.put("signal", this::getSignal);
-        messageHandlers.put("signalGroup", this::getSignalGroup);
-        messageHandlers.put("signalForConnection", this::getSignalForConnection);
+		// =============================================================
+		// Traffic signals
+		// =============================================================
+		messageHandlers.put("signal", this::getSignal);
+		messageHandlers.put("signalGroup", this::getSignalGroup);
+		messageHandlers.put("signalForConnection", this::getSignalForConnection);
 
-        // =============================================================
-        // Ride-hailing requests
-        // =============================================================
-        messageHandlers.put("pendingRequests", this::getPendingRequests);
-        messageHandlers.put("request", this::getRequest);
-        messageHandlers.put("availableTaxis", this::getAvailableTaxis);
-        messageHandlers.put("almostFinishedTaxis", this::getAlmostFinishedTaxis);
-        messageHandlers.put("pickupTaxiInfo", this::getPickupTaxiInfo);
-        messageHandlers.put("occupiedTaxiInfo", this::getOccupiedTaxiInfo);
-    }
+		// =============================================================
+		// Ride-hailing requests
+		// =============================================================
+		messageHandlers.put("pendingRequests", this::getPendingRequests);
+		messageHandlers.put("request", this::getRequest);
+		messageHandlers.put("availableTaxis", this::getAvailableTaxis);
+		messageHandlers.put("almostFinishedTaxis", this::getAlmostFinishedTaxis);
+		messageHandlers.put("pickupTaxiInfo", this::getPickupTaxiInfo);
+		messageHandlers.put("occupiedTaxiInfo", this::getOccupiedTaxiInfo);
+	}
 
 	public String handleMessage(String msgType, JSONObject jsonMsg) {
 		CustomizableHandler handler = messageHandlers.get(msgType);
@@ -1045,6 +1046,130 @@ public class QueryMessageHandler extends MessageHandler {
 		jsonObj.put("status", "error");
 		return jsonObj;
 		}
+	}
+
+	/**
+	 * Aggregate live traffic on physical roads by walking each road's vehicle chain.
+	 *
+	 * <p>Input data: a list of {@code {segmentId, startLength, endLength}} records,
+	 * using original road IDs. Both bounds default to 0, selecting the full lane.
+	 * Non-negative startLength is measured from the lane entrance; negative
+	 * startLength is measured backward from its exit (e.g. -100 starts 100 m before
+	 * the exit). Non-negative endLength is measured backward from the lane exit;
+	 * negative endLength is measured from its entrance (e.g. -100 ends 100 m after
+	 * the entrance). Resolved bounds are clipped to each lane and are inclusive.
+	 * Lanes whose resolved end is at or before their start are excluded.
+	 *
+	 * <p>Output data: one record per request with {@code vehicleCount},
+	 * {@code density} (vehicles per lane-meter), and {@code averageSpeed} (m/s).
+	 * {@code laneMeters} is the summed length of the selected lane intervals.
+	 * Empty traffic returns zero for all three metrics; intervals with no positive
+	 * lane length are errors. Parked, queued, and connector vehicles are excluded.
+	 */
+	public HashMap<String, Object> getTrafficState(JSONObject jsonMsg) {
+		HashMap<String, Object> response = new HashMap<String, Object>();
+		if (jsonMsg.get("data") == null) {
+			response.put("status", "error");
+			response.put("errorCode", "MISSING_DATA");
+			response.put("message", "trafficState requires data with segmentId and optional startLength/endLength");
+			return response;
+		}
+		try {
+			TrafficStateQuery[] requests = new Gson().fromJson(
+					jsonMsg.get("data").toString(), TrafficStateQuery[].class);
+			if (requests == null) throw new IllegalArgumentException("data must be an array of road intervals");
+			return ContextCreator.runAtStepBoundary(() -> {
+				HashMap<String, Object> result = new HashMap<String, Object>();
+				ArrayList<Object> records = new ArrayList<Object>();
+				for (TrafficStateQuery request : requests) {
+					String id = request == null ? null : request.segmentId;
+					Road road = findQueryableRoad(id);
+					HashMap<String, Object> record = errorRecord("segmentId", id);
+					if (road == null) {
+						record.put("errorCode", "ROAD_NOT_FOUND");
+					} else if (road instanceof ConnectorRoad) {
+						record.put("errorCode", "UNSUPPORTED_SEGMENT_TYPE");
+						record.put("message", "trafficState requires a physical road");
+					} else {
+						try {
+							record = trafficStateRecord(road, request.startLength, request.endLength);
+						} catch (IllegalArgumentException invalid) {
+							record.put("errorCode", "INVALID_TRAFFIC_STATE_RANGE");
+							record.put("message", invalid.getMessage());
+						}
+					}
+					records.add(record);
+				}
+				result.put("status", "ok");
+				result.put("data", records);
+				return result;
+			});
+		} catch (Exception failure) {
+			response.put("status", "error");
+			response.put("errorCode", failure instanceof IllegalStateException
+					? "SIMULATION_BOUNDARY_UNAVAILABLE" : "INVALID_TRAFFIC_STATE_QUERY");
+			response.put("message", failure.getMessage());
+			return response;
+		}
+	}
+
+	private HashMap<String, Object> trafficStateRecord(Road road, double startLength, double endLength) {
+		if (!Double.isFinite(startLength) || !Double.isFinite(endLength)) {
+			throw new IllegalArgumentException("startLength and endLength must be finite distances in meters");
+		}
+		double laneMeters = 0.0;
+		for (Lane lane : road.getLanes()) {
+			double laneLength = lane.getLength();
+			if (!Double.isFinite(laneLength) || laneLength <= 0.0) continue;
+			double start = Math.max(0.0, Math.min(laneLength,
+					startLength >= 0.0 ? startLength : laneLength + startLength));
+			double end = Math.max(0.0, Math.min(laneLength,
+					endLength >= 0.0 ? laneLength - endLength : -endLength));
+			laneMeters += Math.max(0.0, end - start);
+		}
+		if (!Double.isFinite(laneMeters) || laneMeters <= 0.0) {
+			throw new IllegalArgumentException("The interval must overlap a positive length of road lanes");
+		}
+
+		int vehicleCount = 0;
+		double speedSum = 0.0;
+		Vehicle vehicle = road.firstVehicle();
+		while (vehicle != null) {
+			Vehicle nextVehicle = vehicle.macroTrailing();
+			Lane lane = vehicle.getLane();
+			if (vehicle.isOnRoad() && vehicle.getRoad() == road && !vehicle.isOnConnector()
+					&& lane != null && lane.getRoad() == road) {
+				double laneLength = lane.getLength();
+				double remaining = vehicle.getDistanceToNextJunction();
+				double position = laneLength - remaining;
+				double start = Math.max(0.0, Math.min(laneLength,
+						startLength >= 0.0 ? startLength : laneLength + startLength));
+				double end = Math.max(0.0, Math.min(laneLength,
+						endLength >= 0.0 ? laneLength - endLength : -endLength));
+				if (Double.isFinite(laneLength) && Double.isFinite(remaining) && remaining >= 0.0
+						&& end > start && position >= start && position <= end) {
+					vehicleCount++;
+					speedSum += vehicle.currentSpeed();
+				}
+			}
+			vehicle = nextVehicle;
+		}
+		HashMap<String, Object> record = new HashMap<String, Object>();
+		record.put("segmentId", road.getOrigID());
+		record.put("startLength", startLength);
+		record.put("endLength", endLength);
+		record.put("laneMeters", laneMeters);
+		record.put("vehicleCount", vehicleCount);
+		record.put("density", vehicleCount / laneMeters);
+		record.put("averageSpeed", vehicleCount == 0 ? 0.0 : speedSum / vehicleCount);
+		record.put("status", "ok");
+		return record;
+	}
+
+	private static final class TrafficStateQuery {
+		String segmentId;
+		double startLength = 0.0;
+		double endLength = 0.0;
 	}
 
 	/**
