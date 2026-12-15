@@ -654,6 +654,21 @@ public class SnapshotUtil {
 		return m;
 	}
 
+	// A reset can restore different settings from the last ZIP's on-disk Data.properties.
+	private static void putRuntimeSettings(HashMap<String, Object> globalState) {
+		globalState.put("chargingTaperStartSoc", GlobalVariables.CHARGING_TAPER_START_SOC);
+		globalState.put("chargingTargetSoc", GlobalVariables.CHARGING_TARGET_SOC);
+		putBackgroundTrafficState(globalState);
+	}
+
+	private static void restoreRuntimeSettings(HashMap<String, Object> globalState) {
+		// Older ZIPs use the values read from their Data.properties.
+		GlobalVariables.restoreChargingConfig(
+				toDouble(globalState.getOrDefault("chargingTaperStartSoc", GlobalVariables.CHARGING_TAPER_START_SOC)),
+				toDouble(globalState.getOrDefault("chargingTargetSoc", GlobalVariables.CHARGING_TARGET_SOC)));
+		restoreBackgroundTrafficState(globalState);
+	}
+
 	private static void putBackgroundTrafficState(HashMap<String, Object> globalState) {
 		BackgroundTraffic profile = ContextCreator.background_traffic;
 		if (globalState == null || profile == null) return;
@@ -705,7 +720,7 @@ public class SnapshotUtil {
 		globalState.put("initTick", ContextCreator.initTick);
 		globalState.put("zoneNum", ContextCreator.getZoneContext().ZONE_NUM);
 		globalState.put("hubIndexes", new ArrayList<Integer>(ContextCreator.getZoneContext().HUB_INDEXES));
-		putBackgroundTrafficState(globalState);
+		putRuntimeSettings(globalState);
 		try {
 			putNetworkTopologyState(globalState);
 		} catch (IOException e) {
@@ -960,7 +975,7 @@ public class SnapshotUtil {
 		if (ContextCreator.getRoadContext() != null) {
 			ContextCreator.getRoadContext().resetConnectorRuntimeState();
 		}
-		restoreBackgroundTrafficState(snapshot.globalState);
+		restoreRuntimeSettings(snapshot.globalState);
 
 		String globalRandomStr = (String) snapshot.globalState.get("globalRandom");
 		String bsmRandomStr = (String) snapshot.globalState.get("bsmRandom");
@@ -1085,7 +1100,7 @@ public class SnapshotUtil {
 		globalState.put("initTick", ContextCreator.initTick);
 		globalState.put("zoneNum", ContextCreator.getZoneContext().ZONE_NUM);
 		globalState.put("hubIndexes", new ArrayList<Integer>(ContextCreator.getZoneContext().HUB_INDEXES));
-		putBackgroundTrafficState(globalState);
+		putRuntimeSettings(globalState);
 		putNetworkTopologyState(globalState);
 
 		// 2. Collect all vehicle snapshots
@@ -1238,6 +1253,7 @@ public class SnapshotUtil {
 			// refreshed. This targeted reload supplies the correct fallback profile
 			// for older snapshots which predate background-speed state in JSON.
 			GlobalVariables.reloadBackgroundTrafficConfig();
+			GlobalVariables.reloadChargingConfig();
 			ContextCreator.logger.info("Data.properties restored");
 		}
 		
@@ -1325,7 +1341,7 @@ public class SnapshotUtil {
 		// 4. Rebuild the road network and zone/charging station from data.properties
 		// (similar to reset, but we'll restore dynamic state afterwards)
 		ContextCreator.rebuildForLoad(savedInitTick, savedTick);
-		restoreBackgroundTrafficState(globalState);
+		restoreRuntimeSettings(globalState);
 
 		// 5. Restore agent ID counter
 		setAgentIDCounter(savedAgentID);

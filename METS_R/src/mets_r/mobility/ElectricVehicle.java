@@ -216,7 +216,7 @@ public class ElectricVehicle extends Vehicle {
 	public int decideChargerType() {
 		double utilityL2 = GlobalVariables.CHARGING_UTILITY_C0 + 
 				GlobalVariables.CHARGING_UTILITY_BETA * ChargingStation.chargingTimeL2(this) * GlobalVariables.CHARGING_FEE_L2 + 
-				GlobalVariables.CHARGING_UTILITY_C1 * (this.getSoC() > 0.8 ? 1 : 0);
+				GlobalVariables.CHARGING_UTILITY_C1 * (this.getSoC() > GlobalVariables.CHARGING_TAPER_START_SOC ? 1 : 0);
 		double utilityL3 =  GlobalVariables.CHARGING_UTILITY_BETA * ChargingStation.chargingTimeL3(this) * GlobalVariables.CHARGING_FEE_DCFC + 
 				GlobalVariables.CHARGING_UTILITY_GAMMA * ChargingStation.chargingTimeL3(this);
 		

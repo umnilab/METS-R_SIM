@@ -20,7 +20,7 @@ import mets_r.mobility.Vehicle;
  */
 public class ChargingStation {
 	/* Constants */
-	public final static double ChargingThres = 0.9; // Charging is considered as finished when reaching 90% SoC 
+	private static final double FULL_CHARGE_TOLERANCE = 1e-6;
 	public final static int L2 = 0;
 	public final static int L3 = 1;
 	public final static int BUS = 2;
@@ -222,7 +222,7 @@ public class ChargingStation {
 			if ((numL2 > 0) && (numL3 > 0)) {
 				double utilityL2 = GlobalVariables.CHARGING_UTILITY_C0 + GlobalVariables.CHARGING_UTILITY_ALPHA * waitingTimeL2() + 
 						GlobalVariables.CHARGING_UTILITY_BETA * chargingTimeL2(ev) * GlobalVariables.CHARGING_FEE_L2 + 
-						GlobalVariables.CHARGING_UTILITY_C1 * (ev.getSoC() > 0.8 ? 1 : 0);
+						GlobalVariables.CHARGING_UTILITY_C1 * (ev.getSoC() > GlobalVariables.CHARGING_TAPER_START_SOC ? 1 : 0);
 				double utilityL3 = GlobalVariables.CHARGING_UTILITY_ALPHA * waitingTimeL3() + 
 						GlobalVariables.CHARGING_UTILITY_BETA * chargingTimeL3(ev) * GlobalVariables.CHARGING_FEE_DCFC + 
 						GlobalVariables.CHARGING_UTILITY_GAMMA * chargingTimeL3(ev);
@@ -241,30 +241,40 @@ public class ChargingStation {
 		}
 	}
 
+	// The three queues share the same energy limit and completion rule.
+	record ChargingStep(double energyKWh, boolean finished) {}
+
+	static ChargingStep chargingStep(double energyKWh, double capacityKWh, double powerKW, double hours) {
+		double target = GlobalVariables.CHARGING_TARGET_SOC;
+		double demand = capacityKWh * target - energyKWh;
+		if (demand <= 0.0) {
+			return new ChargingStep(0.0, true);
+		}
+		double soc = energyKWh / capacityKWh;
+		double supply = (nonlinearCharging(soc, capacityKWh, powerKW, hours) - soc) * capacityKWh;
+		// The exponential tail approaches 100% asymptotically. Allow the last
+		// one-millionth of capacity only within the interval's rated energy budget.
+		boolean full = target == 1.0 && demand - supply <= capacityKWh * FULL_CHARGE_TOLERANCE
+				&& demand <= powerKW * hours;
+		return supply >= demand || full
+				? new ChargingStep(demand, true) : new ChargingStep(supply, false);
+	}
+
+	private static boolean chargeVehicle(ElectricVehicle vehicle, double powerKW) {
+		double hours = GlobalVariables.SIMULATION_CHARGING_STATION_REFRESH_INTERVAL
+				* GlobalVariables.SIMULATION_STEP_SIZE / 3600.0;
+		ChargingStep step = chargingStep(vehicle.getBatteryLevel(), vehicle.getBatteryCapacity(), powerKW, hours);
+		vehicle.chargeItself(step.energyKWh());
+		return step.finished();
+	}
+
 	// Function3: charge the vehicle by the L2 chargers.
 	public void chargeL2() {
 		if (chargingVehicleL2.size() > 0) { // the number of vehicles that are at chargers.
 			ArrayList<ElectricVehicle> toRemoveVeh = new ArrayList<ElectricVehicle>();
 			for (ElectricVehicle ev : chargingVehicleL2) {
-				double maxChargingDemand = ev.getBatteryCapacity() * ChargingThres - ev.getBatteryLevel();
-
-				// double maxChargingSupply = chargingRateL2/3600.0 *
-				// GlobalVariables.SIMULATION_CHARGING_STATION_REFRESH_INTERVAL
-				// *GlobalVariables.SIMULATION_STEP_SIZE; // the maximal charging supply(kWh)
-				// within every 100 ticks.
-				double C_car = ev.getBatteryCapacity();
-				double SOC_i = ev.getBatteryLevel() / C_car;
-				double P = GlobalVariables.CHARGING_SPEED_L2;
-				double t = GlobalVariables.SIMULATION_CHARGING_STATION_REFRESH_INTERVAL
-						* GlobalVariables.SIMULATION_STEP_SIZE / 3600.0;
-				double maxChargingSupply = (nonlinearCharging(SOC_i, C_car, P, t) - SOC_i) * C_car;
-				
-				if (maxChargingDemand > maxChargingSupply) { // the vehicle completes charging
-					ev.chargeItself(maxChargingSupply); // battery increases by maxSupply
-				} else {
-					ev.chargeItself(maxChargingDemand); // battery increases by maxChargingDemand
-					toRemoveVeh.add(ev); // the vehicle leaves the charger
-					// add vehicle to departureQueue of corresponding road
+				if (chargeVehicle(ev, GlobalVariables.CHARGING_SPEED_L2)) {
+					toRemoveVeh.add(ev);
 					this.finishedVehicleL2.add(ev);
 				}
 			}
@@ -289,20 +299,8 @@ public class ChargingStation {
 		if (chargingVehicleL3.size() > 0) { // the number of vehicles that are at chargers.
 			ArrayList<ElectricVehicle> toRemoveVeh = new ArrayList<ElectricVehicle>();
 			for (ElectricVehicle ev : chargingVehicleL3) {
-				double maxChargingDemand = ev.getBatteryCapacity() * ChargingThres - ev.getBatteryLevel(); // the maximal battery
-																								// level is 50.0kWh
-				double C_car = ev.getBatteryCapacity();
-				double SOC_i = ev.getBatteryLevel() / C_car;
-				double P = GlobalVariables.CHARGING_SPEED_DCFC;
-				double t = GlobalVariables.SIMULATION_CHARGING_STATION_REFRESH_INTERVAL
-						* GlobalVariables.SIMULATION_STEP_SIZE / 3600.0;
-				double maxChargingSupply = (nonlinearCharging(SOC_i, C_car, P, t) - SOC_i) * C_car;
-				
-				if (maxChargingDemand > maxChargingSupply) { // the vehicle completes charging
-					ev.chargeItself(maxChargingSupply); // battery increases by maxSupply
-				} else {
-					ev.chargeItself(maxChargingDemand); // battery increases by maxChargingDemand
-					toRemoveVeh.add(ev); // the vehicle leaves the charger
+				if (chargeVehicle(ev, GlobalVariables.CHARGING_SPEED_DCFC)) {
+					toRemoveVeh.add(ev);
 					this.finishedVehicleL3.add(ev);
 				}
 			}
@@ -326,20 +324,8 @@ public class ChargingStation {
 		if (chargingBus.size() > 0) {
 			ArrayList<ElectricBus> toRemoveBus = new ArrayList<ElectricBus>();
 			for (ElectricBus evBus : chargingBus) {
-				double maxChargingDemand = evBus.getBatteryCapacity() * ChargingThres - evBus.getBatteryLevel(); // the maximal battery
-																									// level is 250kWh
-				double C_bus = evBus.getBatteryCapacity();
-				double SOC_i = evBus.getBatteryLevel() / C_bus;
-				double P = GlobalVariables.CHARGING_SPEED_BUS;
-				double t = GlobalVariables.SIMULATION_CHARGING_STATION_REFRESH_INTERVAL
-						* GlobalVariables.SIMULATION_STEP_SIZE / 3600.0;
-				double maxChargingSupply = (nonlinearCharging(SOC_i, C_bus, P, t) - SOC_i) * C_bus;
-
-				if (maxChargingDemand > maxChargingSupply) { // The vehicle completes charging
-					evBus.chargeItself(maxChargingSupply); // Battery increases by maxSupply
-				} else {
-					evBus.chargeItself(maxChargingDemand); // Battery increases by maxChargingDemand
-					toRemoveBus.add(evBus); // The vehicle leaves the charger
+				if (chargeVehicle(evBus, GlobalVariables.CHARGING_SPEED_BUS)) {
+					toRemoveBus.add(evBus);
 					evBus.setState(Vehicle.BUS_TRIP);
 					this.finishedBus.add(evBus);
 				}
@@ -363,7 +349,7 @@ public class ChargingStation {
 	// Estimating time of using L2, L3 charger. Unite: hour
 	public static double chargingTimeL2(ElectricVehicle ev) {
 		return Math.max(0.0,
-				(ev.getBatteryCapacity() * ChargingThres - ev.getBatteryLevel())
+				(ev.getBatteryCapacity() * GlobalVariables.CHARGING_TARGET_SOC - ev.getBatteryLevel())
 						/ GlobalVariables.CHARGING_SPEED_L2);
 	}
 	
@@ -376,7 +362,7 @@ public class ChargingStation {
 	
     public static double chargingTimeL3(ElectricVehicle ev) {
 		return Math.max(0.0,
-				(ev.getBatteryCapacity() * ChargingThres - ev.getBatteryLevel())
+				(ev.getBatteryCapacity() * GlobalVariables.CHARGING_TARGET_SOC - ev.getBatteryLevel())
 						/ GlobalVariables.CHARGING_SPEED_DCFC);
 	}
 	
@@ -420,7 +406,10 @@ public class ChargingStation {
 		double beta = P / C;
 		double soc = initialSOC;
 		double remainingHours = t;
-		final double taperStartSOC = 0.8;
+		final double taperStartSOC = GlobalVariables.CHARGING_TAPER_START_SOC;
+		if (taperStartSOC == 1.0) {
+			return Math.min(1.0, initialSOC + beta * t);
+		}
 		final double taperRateFactor = 1.0 / (1.0 - taperStartSOC);
 
 		if (soc < taperStartSOC) {

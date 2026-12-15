@@ -35,6 +35,36 @@ A controller can take over dispatching, repositioning or charging through
 `DISPATCHING_CONTROLLED_BY_CONTROL_APIS`, `REPOSITIONING_CONTROLLED_BY_CONTROL_APIS`
 or `CHARGING_CONTROLLED_BY_CONTROL_APIS`. Enable only the decisions the controller will make.
 
+## Charging stations
+
+Set both values as fractions of battery capacity in `Data.properties`. They
+apply to Level 2, DC fast and bus chargers. Older files use the defaults below.
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `CHARGING_TAPER_START_SOC` | `0.8` | The charger delivers rated power up to this state of charge, then gradually reduces power. Accepts 0 through 1. |
+| `CHARGING_TARGET_SOC` | `0.9` | The station ends the session once the battery reaches this level. Accepts values greater than 0 and up to 1. |
+
+This example reduces power after 70% and releases the charger at 85%.
+
+```properties
+CHARGING_TAPER_START_SOC = 0.7
+CHARGING_TARGET_SOC = 0.85
+```
+
+Set the taper start to `1.0` or any value at or above the target to charge
+at rated power throughout. With a `1.0` target, the exponential curve approaches
+full charge gradually. The station fills the last millionth of capacity once
+it fits within the rated energy for the update.
+
+The vehicle and station use the taper start for the high-charge preference
+when choosing a charger. Charging-time estimates use the target and rated
+power. The `RECHARGE_LEVEL_LOW` and `RECHARGE_LEVEL_HIGH` settings and their
+taxi and bus equivalents govern when vehicles seek charging.
+
+Loading a snapshot restores the saved charging thresholds. A reset to the
+in-memory starting state restores the original run settings.
+
 ## Roundabouts and timed access
 
 Roundabout entry follows yielding relationships from the SUMO network.

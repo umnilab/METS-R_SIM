@@ -492,6 +492,29 @@ public class GlobalVariables {
 	public static double BUS_BASE = Double.valueOf(loadConfig("BUS_BASE"));
 	
 	// Parameters for charging station
+	public static double CHARGING_TAPER_START_SOC;
+	public static double CHARGING_TARGET_SOC;
+	static {
+		reloadChargingConfig();
+	}
+
+	/** Read both fractions together at startup and when a snapshot replaces Data.properties. */
+	public static void reloadChargingConfig() {
+		restoreChargingConfig(loadDoubleConfig("CHARGING_TAPER_START_SOC", 0.8),
+				loadDoubleConfig("CHARGING_TARGET_SOC", 0.9));
+	}
+
+	static void restoreChargingConfig(double taper, double target) {
+		if (!(taper >= 0.0 && taper <= 1.0)) {
+			throw new IllegalArgumentException("CHARGING_TAPER_START_SOC must be in [0, 1]: " + taper);
+		}
+		if (!(target > 0.0 && target <= 1.0)) {
+			throw new IllegalArgumentException("CHARGING_TARGET_SOC must be in (0, 1]: " + target);
+		}
+		CHARGING_TAPER_START_SOC = taper;
+		CHARGING_TARGET_SOC = target;
+	}
+
 	public static double CHARGING_SPEED_L2 = Double.valueOf(loadConfig("CHARGING_SPEED_L2"));
 	public static double CHARGING_SPEED_DCFC = Double.valueOf(loadConfig("CHARGING_SPEED_DCFC"));
 	public static double CHARGING_SPEED_BUS = Double.valueOf(loadConfig("CHARGING_SPEED_BUS"));
