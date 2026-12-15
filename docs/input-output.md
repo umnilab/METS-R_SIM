@@ -1,0 +1,83 @@
+# Simulation inputs and outputs
+
+Start with the [NYC scenario](https://github.com/umnilab/METS-R_SIM/tree/master/METS_R/data/NYC)
+and change paths in [Data.properties](https://github.com/umnilab/METS-R_SIM/blob/master/METS_R/data/Data.properties).
+Keep the scenario files and configuration in the same run directory.
+
+## Network and facilities
+
+- `NETWORK_FILE` points to the SUMO `.net.xml` network and takes precedence over the road and lane shapefile settings.
+  When changing a network or its zones, start with a fresh run directory and omit any old neighboring graph cache
+  such as `nyc.json` beside `nyc.net.xml`.
+- `ZONES_SHAPEFILE` and `ZONES_CSV` describe zones.
+  The sample CSV has columns `Borough,LocationID,Capacity,Type`.
+- `CHARGER_SHAPEFILE` and `CHARGER_CSV` describe charging stations.
+  The sample header is `FID,OBJECTID,num_L1,num_L2,num_DC,num_Bus`.
+  The simulator reads the L2, DC and bus charger counts.
+- Keep all shapefile components, including the CRS in `.prj`.
+  [ShapefileRows](https://github.com/umnilab/METS-R_SIM/blob/master/METS_R/src/mets_r/spatial/ShapefileRows.java) pairs each feature with the corresponding CSV row
+  after the header and numbers the rows from one. Keep their order and counts aligned.
+
+## Travel demand and service
+
+| Setting | File contents |
+| --- | --- |
+| `RH_DEMAND_FILE` | JSON object keyed by zero-based origin and destination, e.g. `"(131, 1)"`. Values are arrays of nonnegative hourly demand. |
+| `RH_SHARE_PERCENTAGE` | Same keys and time coverage. When `RH_DEMAND_SHARABLE` is enabled, supply probabilities from 0 to 1. |
+| `RH_WAITING_TIME` | CSV with a waiting threshold in seconds in the first column for each demand interval. |
+| `EV_DEMAND_FILE`, `GV_DEMAND_FILE` | CSV with a header and integer columns `vid,time_ind,origin,destination`. Sort by departure minute and use zero-based zone positions. |
+| `EV_CHARGING_PREFERENCE` | CSV with a header and columns `vehID,BatteryCapacity,BatteryLevel,LowerThres,UpperThres`. |
+| `BUS_SCHEDULE` | JSON with equally sized `names`, `routes`, `nums` and `gaps` arrays. Each route needs at least two recognized stop locations. Gaps are in minutes. |
+| `BT_EVENT_FILE`, `BT_STD_FILE` | Hourly mean and standard deviation of background speed in mph, keyed by original road ID. `BT_START_HOUR` selects the first profile hour. |
+
+[TravelDemand](https://github.com/umnilab/METS-R_SIM/blob/master/METS_R/src/mets_r/data/input/TravelDemand.java) adds one to each zero-based zone position
+from demand files. Position zero therefore refers to the first zone row, whose simulator ID is one.
+[Bus schedules](https://github.com/umnilab/METS-R_SIM/blob/master/METS_R/src/mets_r/data/input/BusSchedule.java) use `LocationID` from the zone CSV.
+Keep these identifiers distinct when joining data.
+
+## Aggregate reports
+
+`ENABLE_AGGREGATE_WRITE` controls aggregate reports independently of trajectory collection.
+Files appear under `AGG_DEFAULT_PATH` in a folder named for the taxi and bus counts,
+such as `agg_output/4000_40/`. Use the CSV headers for exact field names.
+
+| File prefix | What to examine |
+| --- | --- |
+| `NetworkLog` | Vehicle counts, service requests, completed trips and energy totals. |
+| `ZoneLog` | Supply, demand, waits and service outcomes by zone. |
+| `LinkLog` | Flow, speed and consumption by link. |
+| `EVLog`, `BusLog` | Vehicle trips, energy, occupancy and pickups or drop-offs. |
+| `RequestLog` | Request generation, matching, pickup and arrival times. |
+| `ChargerLog` | Waiting and charging durations and initial battery level. |
+| `UnfinishedTripLog` | Trips still active when the simulation ends. |
+
+[AggregatedLogger](https://github.com/umnilab/METS-R_SIM/blob/master/METS_R/src/mets_r/data/output/AggregatedLogger.java) defines the headers.
+A short run may produce only a header for events that have yet to occur.
+
+## Trajectory recordings
+
+Set `ENABLE_DATA_COLLECTION = true` and `ENABLE_TRAJECTORY_BINARY_WRITE = true` for binary output.
+By default a timestamped subdirectory of `trajectory_output/` contains `manifest.json` and binary chunks.
+Keep the manifest with the chunks. It records byte order, coordinate scale, frame schemas,
+dictionaries and the list of chunks. Each chunk starts with full zone and charger state.
+Subsequent frames contain changes and removed IDs for those groups.
+
+`JSON_TICKS_BETWEEN_TWO_RECORDS` controls the tick interval even for binary output.
+Multiply by `SIMULATION_STEP_SIZE` to obtain simulated seconds between frames.
+`TRAJECTORY_BINARY_TICK_LIMIT_PER_FILE` controls chunk size.
+Enable `ENABLE_JSON_WRITE` separately for legacy JSON output.
+
+### Binary versions 8 and 9
+
+Check the version in the manifest and chunk header before decoding.
+
+- **Version 9** writes `roadId:int32` for each vehicle. This is the simulation segment ID
+  for a road or connector, or `-1` when unavailable. The manifest declares
+  `vehicleRoadIdEncoding` as `simulationSegmentId`. Only link `roadIndex` values
+  index `roadIdDictionary`.
+- **Version 8** advertised `roadId` but omitted its four bytes from each gasoline vehicle,
+  private EV, taxi and bus record. Remove that field from vehicle schemas when reading v8.
+  The missing road identities cannot be recovered from those bytes.
+
+The [binary writer](https://github.com/umnilab/METS-R_SIM/blob/master/METS_R/src/mets_r/data/output/BinaryTrajectoryOutputWriter.java) defines the on-disk layout.
+See [WebSocket responses](websocket-api.md) for IDs returned by live queries.
