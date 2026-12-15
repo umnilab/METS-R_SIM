@@ -103,17 +103,28 @@ jobs:
           set -euo pipefail
           docker load -i mets-r.tar
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker tag "$IMAGE:local" "$IMAGE:sha-$GITHUB_SHA"
-          docker push "$IMAGE:sha-$GITHUB_SHA" | tee push.log
+          push_image() {
+            docker tag "$IMAGE:local" "$1"
+            if docker push "$1" 2>&1 | tee push.log; then
+              return 0
+            fi
+            # GHCR can return a bare denial after accepting the layers on first publish.
+            grep -Eiq '^(error from registry: )?denied[[:space:]]*$' push.log || return 1
+            echo "::warning::GHCR denied the push. Retrying the same image once in 30 seconds."
+            sleep 30
+            docker push "$1" 2>&1 | tee push.log
+          }
+
+          push_image "$IMAGE:sha-$GITHUB_SHA"
           digest=$(sed -nE 's/.*digest: (sha256:[0-9a-f]{64}).*/\1/p' push.log | tail -1)
           test -n "$digest"
+          docker pull --platform linux/amd64 "$IMAGE@$digest"
           echo "Verified image for HPC: \`$IMAGE@$digest\`" >> "$GITHUB_STEP_SUMMARY"
 
           # A slow earlier run or release of an older commit must not roll back java25.
           head=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/master" --jq '.object.sha')
           if [[ "$GITHUB_REF" == refs/heads/master && "$head" == "$GITHUB_SHA" ]]; then
-            docker tag "$IMAGE:local" "$IMAGE:java25"
-            docker push "$IMAGE:java25"
+            push_image "$IMAGE:java25"
             echo "Updated \`$IMAGE:java25\`." >> "$GITHUB_STEP_SUMMARY"
           else
             echo "This run is not the current master branch build. Kept the rolling tag unchanged." >> "$GITHUB_STEP_SUMMARY"
