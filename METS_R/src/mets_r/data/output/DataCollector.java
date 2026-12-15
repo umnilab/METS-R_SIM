@@ -6,7 +6,7 @@ import java.util.TreeMap;
 import java.util.Vector;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
-import com.vividsolutions.jts.geom.Coordinate;
+import org.locationtech.jts.geom.Coordinate;
 
 import mets_r.ContextCreator;
 import mets_r.GlobalVariables;
@@ -50,6 +50,7 @@ public class DataCollector {
 
 	/** The current tick snapshot into which new data is being stored. */
 	private volatile TickSnapshot currentSnapshot;
+	private BinaryTrajectoryOutputWriter.FacilitySampler facilitySampler;
 
 	private ConcurrentLinkedQueue<Road> pendingRoadParkingSnapshots;
 
@@ -149,6 +150,9 @@ public class DataCollector {
 				cleanupTimeout * 2, // delay until first run
 				cleanupTimeout); // delay between runs
 
+		// Start with a full facility sample for each new collection, including after a load.
+		if (facilitySampler != null) facilitySampler = new BinaryTrajectoryOutputWriter.FacilitySampler();
+
 		// Tell each of the consumers to start
 		for (DataConsumer dc : this.registeredConsumers) {
 			if (dc != null) {
@@ -239,8 +243,12 @@ public class DataCollector {
 	public void stopTickCollection() {
 		if(this.currentSnapshot != null) {
 			this.recordPendingRoadParkingSnapshots();
-			// Place the current tick into the buffer if anything was recorded
-			if (!this.currentSnapshot.isEmpty()) {
+			int tick = this.currentSnapshot.getTickNumber();
+			if (facilitySampler != null && tick > 0 && tick % GlobalVariables.JSON_TICKS_BETWEEN_TWO_RECORDS == 0) {
+				this.currentSnapshot.facilities = facilitySampler.capture();
+			}
+			// Facilities can change on a frame with no vehicles or link changes.
+			if (this.currentSnapshot.facilities != null || !this.currentSnapshot.isEmpty()) {
 				this.recordFrameSummary(this.currentSnapshot);
 				this.buffer.add(this.currentSnapshot);
 				this.tickIndex.put(this.currentSnapshot.getTickNumber(), this.currentSnapshot);
@@ -322,7 +330,7 @@ public class DataCollector {
 				snapshot.logRoadSummary(nVehicles, speed);
 			}
 			if (changed) {
-				snapshot.logLinkSnapshot(new LinkSnapshot(road.getOrigID(), speed,
+				snapshot.logLinkSnapshot(new LinkSnapshot(road.getID(), road.getOrigID(), speed,
 						nVehicles, road.getTotalEnergy(), road.getTotalFlow(),
 						road.getParkingCapacity(), road.getParkedNum()));
 			}
@@ -404,6 +412,9 @@ public class DataCollector {
 
 		// Add the consumer to the list
 		this.registeredConsumers.add(consumer);
+		if (consumer instanceof BinaryTrajectoryOutputWriter && facilitySampler == null) {
+			facilitySampler = new BinaryTrajectoryOutputWriter.FacilitySampler();
+		}
 
 		// If we are already collecting data, start the consumer, too
 		if (this.isCollecting()) {
@@ -445,6 +456,10 @@ public class DataCollector {
 		boolean removed = this.registeredConsumers.remove(consumer);
 
 		// Return whether or not the consumer was removed from the list
+		if (removed && consumer instanceof BinaryTrajectoryOutputWriter
+				&& registeredConsumers.stream().noneMatch(BinaryTrajectoryOutputWriter.class::isInstance)) {
+			facilitySampler = null;
+		}
 		return removed;
 	}
 

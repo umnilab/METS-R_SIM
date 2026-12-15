@@ -47,11 +47,10 @@ public class GlobalVariables {
 	private static String loadConfig(String property) {
 		if (config == null) {
 			config = new Properties();
-			try {
-				String working_dir = System.getProperty("user.dir");
-				config.load(new FileInputStream(working_dir + "/data/Data.properties"));
+			try (var input = new FileInputStream("data/Data.properties")) {
+				config.load(input);
 			} catch (IOException ex) {
-				ex.printStackTrace();
+				throw new IllegalStateException("Cannot read data/Data.properties in " + System.getProperty("user.dir"), ex);
 			}
 		}
 		String value = config.getProperty(property);

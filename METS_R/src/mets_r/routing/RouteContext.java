@@ -13,17 +13,15 @@ import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
-import com.vividsolutions.jts.geom.Coordinate;
-import com.vividsolutions.jts.geom.GeometryFactory;
+import org.locationtech.jts.geom.Coordinate;
+import org.locationtech.jts.geom.GeometryFactory;
 
 import mets_r.ContextCreator;
 import mets_r.facility.*;
-import repast.simphony.space.graph.RepastEdge;
 
 public class RouteContext {
 	public static GeometryFactory geomFac; // Used for creating Geometries
 	public static volatile VehicleRouting vbr;
-	private static final Object ROUTING_GRAPH_LOCK = new Object();
 	private static final Set<Integer> roadAdjacencyFallbackOrigins =
 			Collections.newSetFromMap(new ConcurrentHashMap<Integer, Boolean>());
 
@@ -32,20 +30,26 @@ public class RouteContext {
 	public static double little_buffer_distance; 
 	public static double big_buffer_distance;
 
-	/* Initialize route object */
-	public static void createRoute(){
-		VehicleRouting rebuilt = new VehicleRouting(ContextCreator.getRoadNetwork());
-		for (ConnectorRoad connector : ContextCreator.getRoadContext().getAllConnectors()) {
-			rebuilt.setConnectorWeight(connector);
-		}
-		synchronized (ROUTING_GRAPH_LOCK) {
+	/** Publish routing and connector weights atomically to concurrent path queries. */
+	public static void createRoute() {
+		updateTopology(() -> {
+			VehicleRouting rebuilt = new VehicleRouting(ContextCreator.getRoadNetwork());
+			for (ConnectorRoad connector : ContextCreator.getRoadContext().getAllConnectors()) {
+				rebuilt.setConnectorWeight(connector);
+			}
 			geomFac = new GeometryFactory();
 			vbr = rebuilt;
-			VehicleRouting.markSharedGraphRebuilt();
-			roadAdjacencyFallbackOrigins.clear();
 			little_buffer_distance = 0.0001;
 			big_buffer_distance = 100;
-		}
+		});
+	}
+
+	/** Keep live graph edits and their road/turn indexes under the same write lock. */
+	public static void updateTopology(Runnable change) {
+		VehicleRouting.updateTopology(() -> {
+			roadAdjacencyFallbackOrigins.clear();
+			change.run();
+		});
 	}
 
 	/* Update the node based routing object, update the next nearest node matrix */
@@ -54,12 +58,12 @@ public class RouteContext {
 		if (routing != null) routing.setEdgeWeight(node1, node2, weight);
 	}
 
-	public static boolean setRoadNetworkEdgeWeight(RepastEdge<Node> edge, double weight) {
+	public static boolean setRoadNetworkEdgeWeight(RoadEdge<Node> edge, double weight) {
 		return VehicleRouting.setSharedEdgeWeight(edge, weight);
 	}
 
 	public static int setRoadNetworkEdgeWeights(
-			Map<RepastEdge<Node>, Double> updates) {
+			Map<RoadEdge<Node>, Double> updates) {
 		return VehicleRouting.setSharedEdgeWeights(updates);
 	}
 
@@ -165,18 +169,16 @@ public class RouteContext {
 		if (graphRoute != null) return graphRoute;
 
 		// Road.downStreamRoads is the movement authority used by vehicle physics.
-		// If it can reach the destination while the node graph cannot, rebuild the
-		// derived graph once and retain the authoritative route as a safe fallback.
+		// A concurrent topology update may have published a fresh routing object.
+		// Otherwise retrying the same shared graph would repeat the failed search.
+		VehicleRouting current = vbr;
+		if (current != routing) {
+			graphRoute = computeGraphRouteQuietly(current, originRoad, destRoad,
+					originDownStreamNode, destUpStreamNode, rand, category, allowRestrictedOriginExit);
+			if (graphRoute != null) return graphRoute;
+		}
 		List<Road> fallback = roadAdjacencyShortestPath(originRoad, destRoad, category, allowRestrictedOriginExit);
 		if (fallback != null) {
-			VehicleRouting repaired = rebuildRoutingGraphAfterFailure(routing);
-			List<Road> repairedRoute = computeGraphRouteQuietly(repaired, originRoad, destRoad,
-					originDownStreamNode, destUpStreamNode, rand, category, allowRestrictedOriginExit);
-			if (repairedRoute != null) {
-				ContextCreator.logger.warn("Rebuilt an inconsistent routing graph after a missing path from "
-						+ roadLabel(originRoad) + " to " + roadLabel(destRoad) + ".");
-				return repairedRoute;
-			}
 			if (roadAdjacencyFallbackOrigins.add(originRoad.getID())) {
 				ContextCreator.logger.warn("Routing graph remains inconsistent at origin "
 						+ roadLabel(originRoad) + "; using road-adjacency routing for that origin.");
@@ -198,16 +200,6 @@ public class RouteContext {
 			return routing.computeRoute(originRoad, destRoad, originNode, destNode, rand, false, category, allowRestrictedOriginExit);
 		} catch (Exception ex) {
 			return null;
-		}
-	}
-
-	private static VehicleRouting rebuildRoutingGraphAfterFailure(VehicleRouting failedRouting) {
-		synchronized (ROUTING_GRAPH_LOCK) {
-			if (vbr != null && vbr != failedRouting) return vbr;
-			VehicleRouting rebuilt = new VehicleRouting(ContextCreator.getRoadNetwork());
-			vbr = rebuilt;
-			VehicleRouting.markSharedGraphRebuilt();
-			return rebuilt;
 		}
 	}
 
@@ -271,7 +263,7 @@ public class RouteContext {
 		Node sourceNode = source.getDownStreamNode();
 		Node targetNode = target.getUpStreamNode();
 		if (sourceNode != null && targetNode != null && ContextCreator.getRoadNetwork() != null) {
-			RepastEdge<Node> movementEdge = ContextCreator.getRoadNetwork().getEdge(sourceNode, targetNode);
+			RoadEdge<Node> movementEdge = ContextCreator.getRoadNetwork().getEdge(sourceNode, targetNode);
 			if (movementEdge != null && Double.isFinite(movementEdge.getWeight())) {
 				movementCost = Math.max(1.0e-3, movementEdge.getWeight());
 			} else {

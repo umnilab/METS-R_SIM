@@ -12,20 +12,20 @@ import java.util.Queue;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.function.Consumer;
+import java.util.function.ToIntFunction;
 
 import mets_r.ContextCreator;
 import mets_r.GlobalVariables;
 import mets_r.facility.*;
-import repast.simphony.context.DefaultContext;
-import repast.simphony.space.gis.Geography;
+import mets_r.runtime.ModelContext;
+import mets_r.spatial.Geography;
 
-public class VehicleContext extends DefaultContext<Vehicle> {
+public class VehicleContext extends ModelContext<Vehicle> {
 	private static final Comparator<ElectricTaxi> TAXI_ID_ORDER =
 			Comparator.comparingInt(ElectricTaxi::getID);
 	private static final Comparator<Vehicle> VEHICLE_ID_ORDER =
 			Comparator.comparingInt(Vehicle::getID);
-	private static final Comparator<Vehicle> TRANSFER_PRIORITY_ORDER =
-			Comparator.comparingInt(VehicleContext::transferPriority).thenComparingInt(Vehicle::getID);
 	private static final int RECOVERY_PATH_CACHE_MAX_ENTRIES = 16384;
 
 	// For taxi/ride-hailing operation
@@ -50,7 +50,7 @@ public class VehicleContext extends DefaultContext<Vehicle> {
 	ConcurrentLinkedQueue<Vehicle> allTransferringVehicles;
 	ConcurrentLinkedQueue<Vehicle> allArrivingVehicles;
 	private ConcurrentLinkedQueue<Vehicle> deferredRoadRecoveryVehicles;
-	private ArrayList<Vehicle> transferringVehicleBuffer;
+	private final TransferBatch<Vehicle> transfers = new TransferBatch<>(VehicleContext::transferPriority, VEHICLE_ID_ORDER);
 	private ArrayList<Vehicle> arrivingVehicleBuffer;
 	private ArrayList<Vehicle> deferredRoadRecoveryBuffer;
 	private Map<Long, List<Road>> recoveryPathCache;
@@ -108,7 +108,6 @@ public class VehicleContext extends DefaultContext<Vehicle> {
 		allTransferringVehicles = new ConcurrentLinkedQueue<Vehicle>();
 		allArrivingVehicles = new ConcurrentLinkedQueue<Vehicle>();
 		deferredRoadRecoveryVehicles = new ConcurrentLinkedQueue<Vehicle>();
-		transferringVehicleBuffer = new ArrayList<Vehicle>();
 		arrivingVehicleBuffer = new ArrayList<Vehicle>();
 		deferredRoadRecoveryBuffer = new ArrayList<Vehicle>();
 		recoveryPathCache = new LinkedHashMap<Long, List<Road>>(256, 0.75f, true) {
@@ -140,7 +139,6 @@ public class VehicleContext extends DefaultContext<Vehicle> {
 				num_total -= vehicle_num_to_generate;
 				for (int i = 0; i < vehicle_num_to_generate; i++) {
 					ElectricTaxi v = new ElectricTaxi();																	
-					this.add(v);
 					// initialize a plan to get the origin info recorded
 					v.initializePlan(z.getID(), z.getClosestRoad(false), (int) ContextCreator.getCurrentTick());
 					v.setCurrentZone(z.getID());
@@ -163,7 +161,6 @@ public class VehicleContext extends DefaultContext<Vehicle> {
 					for (int i = 0; i < vehicle_num_to_generate; i++) {
 						// GeometryFactory fac = new GeometryFactory();
 						ElectricTaxi v = new ElectricTaxi();
-						this.add(v);
 						v.initializePlan(z.getID(), z.getClosestRoad(false), (int) ContextCreator.getCurrentTick());
 						v.setCurrentZone(z.getID());
 						total_vehicles += 1;
@@ -215,7 +212,6 @@ public class VehicleContext extends DefaultContext<Vehicle> {
 					ElectricBus b;
 					b = new ElectricBus(-1, route,  departure_time);
 					b.addPlan(z.getID(), z.getClosestRoad(false), ContextCreator.getCurrentTick());
-					this.add(b);
 					b.setCurrentCoord(z.getCoord());
 					b.addPlan(z.getID(), z.getClosestRoad(false), ContextCreator.getCurrentTick());
 					b.setNextPlan();
@@ -690,7 +686,6 @@ public class VehicleContext extends DefaultContext<Vehicle> {
 	}
 
 	public void executeGlobalTransfers() {
-		ArrayList<Vehicle> sortedTransfers = this.transferringVehicleBuffer;
 		ArrayList<Vehicle> sortedArrivals = this.arrivingVehicleBuffer;
 		ArrayList<Vehicle> sortedRecoveries = this.deferredRoadRecoveryBuffer;
 		try {
@@ -705,47 +700,63 @@ public class VehicleContext extends DefaultContext<Vehicle> {
 				vehicle.performDeferredRoadRecovery(this.recoveryPathCache);
 			}
 
-			drainVehicleQueue(this.allTransferringVehicles, sortedTransfers);
-			sortedTransfers.sort(TRANSFER_PRIORITY_ORDER);
-	    
-	    for (Vehicle currentVehicle: sortedTransfers) {
-	        if (currentVehicle.isDormantOnRoad()) {
-	            currentVehicle.setSpeed(0.0f);
-	            currentVehicle.setAccRate(0.0f);
-	            currentVehicle.setMovingFlag(false);
-	            continue;
-	        }
-	        Road r = currentVehicle.getRoad();
-	        long traversalEpoch = currentVehicle.getRoadTraversalEpoch();
-	        double traversalTicks = currentVehicle.getLinkTravelTime();
-	        Vehicle.RoadTransitionOutcome outcome = currentVehicle.changeRoadWithOutcome();
-            if (!outcome.completesSourceTraversal()) {
-                currentVehicle.setSpeed(0.0f);
-                currentVehicle.setAccRate(0.0f);
-                currentVehicle.setMovingFlag(false);
-            } else { 
-	            boolean recordedTraversal = r != null && r.recordTravelTime(
-						currentVehicle, traversalEpoch, traversalTicks);
-                if (recordedTraversal) {
-	                r.recordEnergyConsumption(currentVehicle);
-                }
-	                // Vehicle.move() already records the physical distance traveled.
-	                // A road transfer changes network membership, but is not additional movement.
-	                currentVehicle.setMovingFlag(outcome.transitioned());
-            }
-	    }
-	    
-	    drainVehicleQueue(this.allArrivingVehicles, sortedArrivals);
-	    sortedArrivals.sort(VEHICLE_ID_ORDER);
-	    
-	    for (Vehicle currentVehicle: sortedArrivals) {
-	    	currentVehicle.reachDest();
-	    }
+			transfers.process(allTransferringVehicles, VehicleContext::transfer);
+
+			drainVehicleQueue(this.allArrivingVehicles, sortedArrivals);
+			sortedArrivals.sort(VEHICLE_ID_ORDER);
+			for (Vehicle currentVehicle : sortedArrivals) currentVehicle.reachDest();
 		} finally {
 			sortedRecoveries.clear();
-			sortedTransfers.clear();
 			sortedArrivals.clear();
 		}
+	}
+
+	/** Resolve connector priority once per vehicle, before the first vehicle moves.
+	 * Stable ID sorts within the four ranks preserve priority, ID and queue order. */
+	static final class TransferBatch<T> {
+		private final List<ArrayList<T>> ranks = List.of(
+				new ArrayList<>(), new ArrayList<>(), new ArrayList<>(), new ArrayList<>());
+		private final ToIntFunction<T> priority;
+		private final Comparator<T> byID;
+
+		TransferBatch(ToIntFunction<T> priority, Comparator<T> byID) {
+			this.priority = priority;
+			this.byID = byID;
+		}
+
+		void process(Queue<T> queue, Consumer<T> move) {
+			try {
+				for (T vehicle; (vehicle = queue.poll()) != null;) {
+					ranks.get(priority.applyAsInt(vehicle)).add(vehicle);
+				}
+				for (var group : ranks) {
+					if (group.size() > 1) group.sort(byID);
+					group.forEach(move);
+				}
+			} finally {
+				for (var group : ranks) group.clear();
+			}
+		}
+	}
+
+	private static void transfer(Vehicle vehicle) {
+		if (!vehicle.isDormantOnRoad()) {
+			Road source = vehicle.getRoad();
+			long epoch = vehicle.getRoadTraversalEpoch();
+			double ticks = vehicle.getLinkTravelTime();
+			Vehicle.RoadTransitionOutcome outcome = vehicle.changeRoadWithOutcome();
+			if (outcome.completesSourceTraversal()) {
+				if (source != null && source.recordTravelTime(vehicle, epoch, ticks)) {
+					source.recordEnergyConsumption(vehicle);
+				}
+				// Vehicle.move() already records the physical distance traveled.
+				vehicle.setMovingFlag(outcome.transitioned());
+				return;
+			}
+		}
+		vehicle.setSpeed(0.0f);
+		vehicle.setAccRate(0.0f);
+		vehicle.setMovingFlag(false);
 	}
 
 	private static int transferPriority(Vehicle vehicle) {

@@ -13,6 +13,46 @@ Distinct from other simulators, METS-R Simulator uniquely:
 <video src="https://user-images.githubusercontent.com/7522913/203042173-8eaa13db-bcdc-4fc3-aa54-40d3640fa6ee.mp4" data-canonical-src="https://user-images.githubusercontent.com/7522913/203042173-8eaa13db-bcdc-4fc3-aa54-40d3640fa6ee.mp4" controls="controls" muted="muted" class="d-block rounded-bottom-2 border-top width-fit" style="max-height:640px;">
 </video>
 
+## Build and run
+
+METS-R is a standalone Java application. Use JDK 25 or 27. The included Maven wrapper builds Java 25 bytecode and resolves dependencies from Maven Central and OSGeo. No Eclipse or Repast installation is required.
+
+From the repository root on Linux or macOS, run
+
+```sh
+sh ./mvnw clean verify
+cd METS_R
+java -Xmx6g -jar target/mets-r.jar
+```
+
+On Windows, use PowerShell
+
+```powershell
+.\mvnw.cmd -v
+.\mvnw.cmd clean verify
+Set-Location METS_R
+java -Xmx6g -jar target/mets-r.jar
+```
+
+Check that Maven reports Java 25 or 27. If Windows reports an invalid `JAVA_HOME`, use the JDK directory containing both `bin\java.exe` and `bin\javac.exe`. For a PowerShell session, set these before building or running the JAR, replacing the example with the installed JDK path.
+
+```powershell
+$env:JAVA_HOME = 'C:\path\to\jdk-25'
+$env:Path = "$env:JAVA_HOME\bin;$env:Path"
+```
+
+If another project needs your legacy Java settings, you can put the absolute JDK path on one line without quotes in `.mvn\java-home.txt`. Git ignores this file. The Windows wrapper reads it only if `JAVA_HOME` is missing or lacks `bin\javac.exe`. This fallback applies only to Maven. To use the same JDK for a direct launch, set `$env:JAVA_HOME = Get-Content .\.mvn\java-home.txt -First 1` from the repository root and prepend its `bin` directory to `Path` as above. Update the file if a JDK or IDE upgrade moves the directory.
+
+The simulator reads `data/Data.properties` relative to its working directory. **Before running**, review the supplied NYC settings. They enable the WebSocket server, V2X, and trajectory and aggregate output. Set `V2X = false` for runs without a Kafka broker. For offline runs set `ENABLE_NETWORK = false` and `SYNCHRONIZED = false`. Use one writable working directory per simulation.
+
+Keep `target/lib/` and `target/legal/` next to `target/mets-r.jar` when deploying. See [Docker, GHCR and the one-file METS-R_HPC integration](docs/standalone-deployment.md) for the container workflow, controller tests and measured runtime changes.
+
+For routine releases, copy the [Docker deployment note](docs/docker-sticky-note.txt). The [Java 25 performance study](docs/runtime-optimization.md) covers routing, signal scheduling, transfers and reproducibility checks.
+
+## Licensing
+
+UMNILAB licenses `METS_R/src/mets_r` and `METS_R/data` under [CC BY 4.0](LICENSE). The [third-party notices](THIRD-PARTY-NOTICES.txt) cover the separate libraries. Maven generates the runtime inventory in `METS_R/target/legal/dependencies.txt`. The Docker image carries the distribution's notices and library sources in `/opt/metsr/legal/`.
+
 # Query response schema
 
 Query responses use one canonical representation for entry timing, distances, and routes. This cleanup removes the aliases below; clients reading them must migrate. Existing input selectors and aliases, including explicit mile-based threshold inputs, remain supported.

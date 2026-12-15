@@ -1,6 +1,6 @@
 package mets_r.data.output;
 
-import com.vividsolutions.jts.geom.Coordinate;
+import org.locationtech.jts.geom.Coordinate;
 
 import mets_r.mobility.ElectricVehicle;
 

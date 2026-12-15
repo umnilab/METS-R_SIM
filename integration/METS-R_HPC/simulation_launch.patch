@@ -1,0 +1,70 @@
+--- a/utils/simulation_launch.py
++++ b/utils/simulation_launch.py
+@@ -16,6 +16,30 @@
+     SimulationLaunchGroup, SimulationLaunchHandle, _attach_launch_group,
+     _preparation_duration, _write_metsr_container_id,
+ )
++
++
++# METS-R SIM standalone distributions keep the application outside the run mount.
++_STANDALONE_REPO = "ghcr.io/umnilab/mets-r_sim"
++
++
++def _is_standalone(image):
++    repo = image.removeprefix("docker://").split("@", 1)[0].split(":", 1)[0]
++    return repo == _STANDALONE_REPO
++
++
++def _container_java_command(options, index, sim_dir, image):
++    # Reuse the HPC JVM options and validated, run-scoped JFR arguments.
++    argv, jfr = _build_batch_java_command(options, index, sim_dir)
++    if not _is_standalone(image):
++        return argv, jfr
++    main = argv.index("repast.simphony.batch.BatchMain")
++    if argv[main - 2] != "-cp":
++        raise RuntimeError("Unexpected HPC JVM command layout")
++    flags = [
++        arg for arg in argv[1:main - 2]
++        if arg != "-XX:+UnlockCommercialFeatures" and not arg.startswith("-Dlog4j.configuration=")
++    ]
++    return ["java", *flags, "-jar", "/opt/metsr/mets-r.jar"], jfr
+ 
+ 
+ def run_simulations(options):
+@@ -174,14 +198,14 @@
+                     "Thin-run Data.properties is missing; call prepare_sim_dirs() "
+                     f"before launching ({property_file})"
+                 )
+-            java_command, jfr = _build_batch_java_command(options, i, sim_dir)
++            java_command, jfr = _container_java_command(options, i, sim_dir, image)
+             resources = _launcher_resources(options, "docker", i)
+             resources["jfr"] = jfr
+             command = [
+                 docker_executable,
+                 *cli_args,
+                 "run",
+-                "--pull=always",
++                "--pull=never" if image == _STANDALONE_REPO + ":local" else "--pull=always",
+                 "-d",
+                 "--rm",
+                 "--label",
+@@ -190,6 +214,10 @@
+             if network not in (None, "", False):
+                 command.extend(["--network", str(network)])
+             _append_resource_arguments(command, resources)
++            if _is_standalone(image) and hasattr(os, "getuid") and not any(
++                arg in ("-u", "--user") or arg.startswith("--user=") for arg in runtime_args
++            ):
++                command.extend(["--user", f"{os.getuid()}:{os.getgid()}"])
+             command.extend(runtime_args)
+             command.extend(
+                 [
+@@ -367,7 +395,7 @@
+                     "Thin-run Data.properties is missing; call prepare_sim_dirs() "
+                     f"before launching ({property_file})"
+                 )
+-            java_command, jfr = _build_batch_java_command(options, i, sim_dir)
++            java_command, jfr = _container_java_command(options, i, sim_dir, image)
+             resources = _launcher_resources(options, "appcontainer", i)
+             resources["jfr"] = jfr
+             command = [

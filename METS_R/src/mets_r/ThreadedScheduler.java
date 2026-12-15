@@ -12,6 +12,7 @@ import mets_r.facility.ChargingStation;
 import mets_r.facility.Road;
 import mets_r.facility.RoadContext;
 import mets_r.facility.Signal;
+import mets_r.facility.SignalContext;
 import mets_r.facility.Zone;
 import mets_r.routing.RouteContext;
 
@@ -458,14 +459,18 @@ public class ThreadedScheduler {
 	public void paraSignalStep() {
 		if (!claimSignalTick()) return;
 		long totalStart = profileStart();
-		ArrayList<ArrayList<Signal>> partitions = ContextCreator.partitioner.getpartitionedSignals();
-		for (int i = 0; i < this.nPartitions; i++) {
-			this.signalTasks[i].setSignals(i < partitions.size()
-					? partitions.get(i) : Collections.<Signal>emptyList());
-		}
 		beginStage("signal");
 		try {
-			submitAndAwait(this.signalTasks);
+			if (SignalContext.USE_CALENDAR) {
+				ContextCreator.getSignalContext().stepDueSignals();
+			} else {
+				ArrayList<ArrayList<Signal>> partitions = ContextCreator.partitioner.getpartitionedSignals();
+				for (int i = 0; i < this.nPartitions; i++) {
+					this.signalTasks[i].setSignals(i < partitions.size()
+							? partitions.get(i) : Collections.<Signal>emptyList());
+				}
+				submitAndAwait(this.signalTasks);
+			}
 		} catch (Exception ex) {
 			throw stageFailure("signal", ex);
 		} finally {

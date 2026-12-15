@@ -7,22 +7,31 @@ import java.util.List;
 import java.util.Map;
 
 import mets_r.ContextCreator;
-import repast.simphony.context.DefaultContext;
+import mets_r.runtime.ModelContext;
+import mets_r.spatial.Geography;
 
-public class FacilityContext<T> extends DefaultContext<T>{
-	private Map<Integer, T> facilityDictionary;
+public class FacilityContext<T> extends ModelContext<T> {
+	private final Map<Integer, T> facilityDictionary = new LinkedHashMap<>();
+	private final Geography<T> geography = new Geography<>();
 	
 	public FacilityContext(String facilityName) {
 		super(facilityName);
-		facilityDictionary = new LinkedHashMap<Integer, T>();
+	}
+
+	public Geography<T> getGeography() {
+		return geography;
+	}
+
+	public int size() {
+		return facilityDictionary.size();
 	}
 	
 	public void put(int ID, T newFacility) {
-		if(facilityDictionary.containsKey(ID)) {
+		T previous = facilityDictionary.put(ID, newFacility);
+		if (previous != null && previous != newFacility) {
 			ContextCreator.logger.warn("Facility with ID: " + ID + " already exists.");
+			geography.remove(previous);
 		}
-		this.facilityDictionary.put(ID, newFacility);
-		this.add(newFacility);
 	}
 	
 	public T get(int ID) {
@@ -45,7 +54,7 @@ public class FacilityContext<T> extends DefaultContext<T>{
 	public void remove(int ID) {
 		T facility = this.facilityDictionary.remove(ID);
 		if (facility != null) {
-			super.remove(facility); // also removes from all Repast projections (e.g. Geography)
+			geography.remove(facility);
 		}
 	}
 }

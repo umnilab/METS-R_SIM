@@ -4,13 +4,13 @@ import java.io.IOException;
 
 import mets_r.ContextCreator;
 import mets_r.GlobalVariables;
-import repast.simphony.context.DefaultContext;
+import mets_r.runtime.ModelContext;
 
 /**
- * Repast context for trajectory collection. Periodic aggregate and console
+ * Trajectory collection. Periodic aggregate and console
  * metrics live in {@link MetricsReporter} and are scheduled independently.
  */
-public class DataCollectionContext extends DefaultContext<Object> {
+public class DataCollectionContext extends ModelContext<Object> {
 
 	private JsonOutputWriter jsonOutputWriter;
 	private BinaryTrajectoryOutputWriter binaryTrajectoryOutputWriter;

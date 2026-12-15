@@ -21,7 +21,7 @@ import java.util.TreeMap;
 
 import org.json.simple.JSONObject;
 
-import com.vividsolutions.jts.geom.Coordinate;
+import org.locationtech.jts.geom.Coordinate;
 
 import mets_r.ContextCreator;
 import mets_r.GlobalVariables;
@@ -57,7 +57,6 @@ public class BinaryTrajectoryOutputWriter implements DataConsumer {
 	protected volatile int currentTick;
 	private volatile boolean consuming;
 	private volatile boolean paused;
-	private int ticksWritten;
 	private int fileSeriesNumber;
 	private String currentChunkFilename;
 	private int currentChunkFirstTick;
@@ -71,8 +70,6 @@ public class BinaryTrajectoryOutputWriter implements DataConsumer {
 	private ArrayList<HashMap<String, Object>> zoneDictionary;
 	private ArrayList<HashMap<String, Object>> chargingStationDictionary;
 	private ArrayList<HashMap<String, Object>> busRouteDictionary;
-	private TreeMap<Integer, BinaryZoneRecord> previousZoneRecords;
-	private TreeMap<Integer, BinaryChargingStationRecord> previousChargingStationRecords;
 
 	public BinaryTrajectoryOutputWriter() {
 		this(null, false);
@@ -87,7 +84,6 @@ public class BinaryTrajectoryOutputWriter implements DataConsumer {
 		this.currentTick = -1;
 		this.consuming = false;
 		this.paused = false;
-		this.ticksWritten = 0;
 		this.fileSeriesNumber = 1;
 		this.currentChunkFilename = null;
 		this.currentChunkFirstTick = -1;
@@ -101,8 +97,6 @@ public class BinaryTrajectoryOutputWriter implements DataConsumer {
 		this.zoneDictionary = new ArrayList<HashMap<String, Object>>();
 		this.chargingStationDictionary = new ArrayList<HashMap<String, Object>>();
 		this.busRouteDictionary = new ArrayList<HashMap<String, Object>>();
-		this.previousZoneRecords = new TreeMap<Integer, BinaryZoneRecord>();
-		this.previousChargingStationRecords = new TreeMap<Integer, BinaryChargingStationRecord>();
 	}
 
 	@Override
@@ -136,7 +130,6 @@ public class BinaryTrajectoryOutputWriter implements DataConsumer {
 		this.paused = false;
 		this.writingFailure = null;
 		this.fileSeriesNumber = 1;
-		this.ticksWritten = 0;
 		this.currentChunkFirstTick = -1;
 		this.currentChunkLastTick = -1;
 		this.currentChunkTickCount = 0;
@@ -210,24 +203,17 @@ public class BinaryTrajectoryOutputWriter implements DataConsumer {
 							}
 						}
 
-						BinaryTrajectoryOutputWriter.this.currentTick += GlobalVariables.JSON_TICKS_BETWEEN_TWO_RECORDS;
+						BinaryTrajectoryOutputWriter.this.currentTick = nextTick;
+						// getNextTick can synthesize blanks preceding the first sample after a load.
+						if (snapshot.facilities == null && totalCount == 0) continue;
 						try {
-							BinaryTrajectoryOutputWriter.this.writeTickSnapshot(
-									snapshot, BinaryTrajectoryOutputWriter.this.currentTick);
+							BinaryTrajectoryOutputWriter.this.writeTickSnapshot(snapshot);
 							totalCount++;
 							writeCount++;
 						} catch (Throwable t) {
 							BinaryTrajectoryOutputWriter.this.writingFailure = t;
 							ContextCreator.logger.error("Binary trajectory writer failed at tick "
 									+ BinaryTrajectoryOutputWriter.this.currentTick, t);
-							break;
-						}
-
-						try {
-							if (ContextCreator.dataCollector.isCollecting()) {
-								Thread.sleep(5);
-							}
-						} catch (InterruptedException ie) {
 							break;
 						}
 					}
@@ -327,8 +313,6 @@ public class BinaryTrajectoryOutputWriter implements DataConsumer {
 				+ this.fileSeriesNumber + "." + GlobalVariables.TRAJECTORY_BINARY_DEFAULT_EXTENSION;
 		File file = new File(this.outputDirectory, this.currentChunkFilename);
 		this.writer = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(file, this.append)));
-		this.previousZoneRecords.clear();
-		this.previousChargingStationRecords.clear();
 		this.writeChunkHeader();
 	}
 
@@ -346,7 +330,6 @@ public class BinaryTrajectoryOutputWriter implements DataConsumer {
 		this.closeCurrentChunk();
 		this.fileSeriesNumber++;
 		this.openCurrentChunkWriter();
-		this.ticksWritten = 0;
 		this.writeManifest();
 	}
 
@@ -458,11 +441,14 @@ public class BinaryTrajectoryOutputWriter implements DataConsumer {
 		return activeChunk;
 	}
 
-	private void writeTickSnapshot(TickSnapshot tick, int currentTick) throws IOException {
+	private void writeTickSnapshot(TickSnapshot tick) throws IOException {
 		if (this.writer == null) {
 			throw new IOException("The binary trajectory file is not open for writing.");
 		}
-		if (this.ticksWritten >= GlobalVariables.TRAJECTORY_BINARY_TICK_LIMIT_PER_FILE) {
+		if (tick.facilities == null) {
+			throw new IOException("Missing binary sample at tick " + tick.getTickNumber());
+		}
+		if (tick.facilities.full && this.currentChunkTickCount > 0) {
 			this.startNextOutputFile();
 		}
 		if (this.currentChunkTickCount == 0) {
@@ -476,10 +462,7 @@ public class BinaryTrajectoryOutputWriter implements DataConsumer {
 		ArrayList<ETaxiSnapshot> chargingTaxis = this.getETaxiRecords(tick, Vehicle.CHARGING_TRIP);
 		ArrayList<ETaxiSnapshot> attackTaxis = this.getAttackVehicleRecords(tick);
 		ArrayList<BusSnapshot> buses = this.getBusRecords(tick);
-		FrameSummary summary = this.createFrameSummary(tick, privateEvs, occupiedTaxis,
-				relocationTaxis, chargingTaxis, buses);
-		BinaryZoneGroup zones = this.getChangedZoneRecords();
-		BinaryChargingStationGroup chargingStations = this.getChangedChargingStationRecords();
+		FrameSummary summary = this.createFrameSummary(tick);
 
 		this.writer.writeInt(tick.getTickNumber());
 		this.writer.writeInt(summary.matchedRequests);
@@ -505,20 +488,17 @@ public class BinaryTrajectoryOutputWriter implements DataConsumer {
 		this.writeETaxiGroup(attackTaxis);
 		this.writeBusGroup(buses);
 		this.writeLinkGroup(summary.links);
-		this.writeZoneGroup(zones);
-		this.writeChargingStationGroup(chargingStations);
+		this.writeZoneGroup(tick.facilities.zones);
+		this.writeChargingStationGroup(tick.facilities.stations);
 		int vehicleRecords = vehicles.size() + privateEvs.size() + occupiedTaxis.size() + relocationTaxis.size()
 				+ chargingTaxis.size() + attackTaxis.size() + buses.size();
 		this.currentChunkLastTick = tick.getTickNumber();
 		this.currentChunkTickCount++;
 		this.currentChunkVehicleCount += vehicleRecords;
 		this.currentChunkLinkCount += summary.links.size();
-		this.ticksWritten++;
 	}
 
-	private FrameSummary createFrameSummary(TickSnapshot tick, ArrayList<EVSnapshot> privateEvs,
-			ArrayList<ETaxiSnapshot> occupiedTaxis, ArrayList<ETaxiSnapshot> relocationTaxis,
-			ArrayList<ETaxiSnapshot> chargingTaxis, ArrayList<BusSnapshot> buses) {
+	private FrameSummary createFrameSummary(TickSnapshot tick) {
 		FrameSummary summary = new FrameSummary();
 		if (tick == null || !tick.hasFrameSummary()) {
 			return summary;
@@ -536,9 +516,14 @@ public class BinaryTrajectoryOutputWriter implements DataConsumer {
 		summary.privateEVEnergy = tick.getPrivateEVEnergy();
 		summary.eTaxiEnergy = tick.getETaxiEnergy();
 		summary.eBusEnergy = tick.getEBusEnergy();
-		summary.energyConsumption = summary.privateEVEnergy + summary.eTaxiEnergy + summary.eBusEnergy;
+		summary.energyConsumption = tick.getEnergyConsumption();
 
-		for (LinkSnapshot link : tick.getLinkSnapshots()) {
+		// Parallel workers finish in different orders. Sort by simulation ID
+		// because connectors share dictionary index -1. Repeated updates to
+		// one road retain their original order.
+		var links = tick.getLinkSnapshots();
+		links.sort((a, b) -> Integer.compare(a.segmentId, b.segmentId));
+		for (LinkSnapshot link : links) {
 			summary.links.add(new BinaryLinkRecord(this.getRoadDictionaryIndex(link.getId()),
 					link.nVehicles(), (float) link.getSpeed(), link.getFlow(), (float) link.getEnergy(),
 					link.getParkingCapacity(), link.getParkedNum()));
@@ -553,7 +538,7 @@ public class BinaryTrajectoryOutputWriter implements DataConsumer {
 
 	private void initializeZoneDictionary() {
 		this.zoneDictionary = new ArrayList<HashMap<String, Object>>();
-		for (Zone zone : this.getZoneRecords()) {
+		for (Zone zone : getZoneRecords()) {
 			HashMap<String, Object> record = new HashMap<String, Object>();
 			record.put("id", zone.getID());
 			record.put("type", zone.getZoneType());
@@ -568,7 +553,7 @@ public class BinaryTrajectoryOutputWriter implements DataConsumer {
 
 	private void initializeChargingStationDictionary() {
 		this.chargingStationDictionary = new ArrayList<HashMap<String, Object>>();
-		for (ChargingStation station : this.getChargingStationRecords()) {
+		for (ChargingStation station : getChargingStationRecords()) {
 			HashMap<String, Object> record = new HashMap<String, Object>();
 			record.put("id", station.getID());
 			record.put("numL2", station.numCharger(ChargingStation.L2));
@@ -655,59 +640,82 @@ public class BinaryTrajectoryOutputWriter implements DataConsumer {
 		return records;
 	}
 
-	private ArrayList<Zone> getZoneRecords() {
+	private static ArrayList<Zone> getZoneRecords() {
 		ArrayList<Zone> records = new ArrayList<Zone>();
 		records.addAll(ContextCreator.getZoneContext().getAll());
 		records.sort((a, b) -> Integer.compare(a.getID(), b.getID()));
 		return records;
 	}
 
-	private ArrayList<ChargingStation> getChargingStationRecords() {
+	private static ArrayList<ChargingStation> getChargingStationRecords() {
 		ArrayList<ChargingStation> records = new ArrayList<ChargingStation>();
 		records.addAll(ContextCreator.getChargingStationContext().getAll());
 		records.sort((a, b) -> Integer.compare(a.getID(), b.getID()));
 		return records;
 	}
 
-	private BinaryZoneGroup getChangedZoneRecords() {
-		BinaryZoneGroup changedGroup = new BinaryZoneGroup();
-		TreeMap<Integer, BinaryZoneRecord> currentRecords = new TreeMap<Integer, BinaryZoneRecord>();
-		for (Zone zone : this.getZoneRecords()) {
-			BinaryZoneRecord record = new BinaryZoneRecord(zone);
-			currentRecords.put(record.id, record);
-			BinaryZoneRecord previousRecord = this.previousZoneRecords.get(record.id);
-			if (previousRecord == null || !record.hasSameValues(previousRecord)) {
-				changedGroup.records.add(record);
-			}
-		}
-		for (Integer previousID : this.previousZoneRecords.keySet()) {
-			if (!currentRecords.containsKey(previousID)) {
-				changedGroup.removedIds.add(previousID);
-			}
-		}
-		this.previousZoneRecords = currentRecords;
-		return changedGroup;
-	}
+	// Only the simulation thread touches the sampler. Publish primitive records
+	// with their tick so a delayed writer can never read the next tick's state.
+	record FacilityDelta(boolean full, BinaryZoneGroup zones, BinaryChargingStationGroup stations) {}
 
-	private BinaryChargingStationGroup getChangedChargingStationRecords() {
-		BinaryChargingStationGroup changedGroup = new BinaryChargingStationGroup();
-		TreeMap<Integer, BinaryChargingStationRecord> currentRecords =
-				new TreeMap<Integer, BinaryChargingStationRecord>();
-		for (ChargingStation station : this.getChargingStationRecords()) {
-			BinaryChargingStationRecord record = new BinaryChargingStationRecord(station);
-			currentRecords.put(record.id, record);
-			BinaryChargingStationRecord previousRecord = this.previousChargingStationRecords.get(record.id);
-			if (previousRecord == null || !record.hasSameValues(previousRecord)) {
-				changedGroup.records.add(record);
+	static final class FacilitySampler {
+		private TreeMap<Integer, BinaryZoneRecord> previousZoneRecords = new TreeMap<>();
+		private TreeMap<Integer, BinaryChargingStationRecord> previousChargingStationRecords = new TreeMap<>();
+		private int samplesInChunk;
+
+		FacilityDelta capture() {
+			// Count actual samples, even when a run starts at a restored tick.
+			// This flag is also the writer's single source of chunk boundaries.
+			boolean full = samplesInChunk == 0 || samplesInChunk >= GlobalVariables.TRAJECTORY_BINARY_TICK_LIMIT_PER_FILE;
+			if (full) {
+				samplesInChunk = 0;
+				previousZoneRecords.clear();
+				previousChargingStationRecords.clear();
 			}
+			samplesInChunk++;
+			return new FacilityDelta(full, getChangedZoneRecords(), getChangedChargingStationRecords());
 		}
-		for (Integer previousID : this.previousChargingStationRecords.keySet()) {
-			if (!currentRecords.containsKey(previousID)) {
-				changedGroup.removedIds.add(previousID);
+
+		private BinaryZoneGroup getChangedZoneRecords() {
+			BinaryZoneGroup changedGroup = new BinaryZoneGroup();
+			TreeMap<Integer, BinaryZoneRecord> currentRecords = new TreeMap<Integer, BinaryZoneRecord>();
+			for (Zone zone : getZoneRecords()) {
+				BinaryZoneRecord record = new BinaryZoneRecord(zone);
+				currentRecords.put(record.id, record);
+				BinaryZoneRecord previousRecord = this.previousZoneRecords.get(record.id);
+				if (previousRecord == null || !record.hasSameValues(previousRecord)) {
+					changedGroup.records.add(record);
+				}
 			}
+			for (Integer previousID : this.previousZoneRecords.keySet()) {
+				if (!currentRecords.containsKey(previousID)) {
+					changedGroup.removedIds.add(previousID);
+				}
+			}
+			this.previousZoneRecords = currentRecords;
+			return changedGroup;
 		}
-		this.previousChargingStationRecords = currentRecords;
-		return changedGroup;
+
+		private BinaryChargingStationGroup getChangedChargingStationRecords() {
+			BinaryChargingStationGroup changedGroup = new BinaryChargingStationGroup();
+			TreeMap<Integer, BinaryChargingStationRecord> currentRecords =
+					new TreeMap<Integer, BinaryChargingStationRecord>();
+			for (ChargingStation station : getChargingStationRecords()) {
+				BinaryChargingStationRecord record = new BinaryChargingStationRecord(station);
+				currentRecords.put(record.id, record);
+				BinaryChargingStationRecord previousRecord = this.previousChargingStationRecords.get(record.id);
+				if (previousRecord == null || !record.hasSameValues(previousRecord)) {
+					changedGroup.records.add(record);
+				}
+			}
+			for (Integer previousID : this.previousChargingStationRecords.keySet()) {
+				if (!currentRecords.containsKey(previousID)) {
+					changedGroup.removedIds.add(previousID);
+				}
+			}
+			this.previousChargingStationRecords = currentRecords;
+			return changedGroup;
+		}
 	}
 
 	private void writeVehicleGroup(ArrayList<VehicleSnapshot> records) throws IOException {

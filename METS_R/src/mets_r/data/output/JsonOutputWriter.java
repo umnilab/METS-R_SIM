@@ -1030,8 +1030,7 @@ public class JsonOutputWriter implements DataConsumer {
 			// a bit of randomization and just hope that is good enough.
 			int hashCode = System.identityHashCode(filename);
 			filename = defaultFilename + "_" + hashCode + ".1." + defaultExtension;
-			outpath = defaultDir + File.pathSeparator + filename;
-			outfile = new File(outpath);
+			outfile = new File(defaultDir, filename);
 		}
 
 		try {

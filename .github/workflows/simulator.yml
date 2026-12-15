@@ -1,0 +1,120 @@
+name: Build and publish METS-R SIM
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the verified image to GHCR
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# Serialize builds per ref. A newer push replaces an older pending build.
+concurrency:
+  group: metsr-sim-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/umnilab/mets-r_sim
+  # Only prepare a publishable archive on trusted events in the upstream repo.
+  EXPORT_IMAGE: >-
+    ${{ github.repository == 'umnilab/METS-R_SIM' &&
+        (github.event_name == 'push' || github.event_name == 'release' ||
+         (inputs.publish && github.ref == 'refs/heads/master')) }}
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        java: [25, 27]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+          cache: maven
+      - run: sh ./mvnw -B -ntp clean verify
+      - name: Build the Java 25 runtime image
+        if: matrix.java == 25
+        run: docker build --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "$IMAGE:local" .
+      - name: Check license inventory and image contents
+        if: matrix.java == 25
+        run: python3 integration/check_distribution_licenses.py --image "$IMAGE:local"
+      - name: Get the reference launcher
+        if: matrix.java == 25
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: umnilab/METS-R_HPC
+          ref: a32dd0e7af0a3770e9740cf30c75d8ad6b3470f2
+          path: build/hpc
+          sparse-checkout: utils
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        if: matrix.java == 25
+        with:
+          node-version: 24
+      - name: Test HPC launch, WebSocket control, snapshot, and shutdown
+        if: matrix.java == 25
+        run: |
+          git -C build/hpc apply "$GITHUB_WORKSPACE/integration/METS-R_HPC/simulation_launch.patch"
+          (cd build/hpc && python3 -m unittest discover -s utils/tests -p test_simulation_launch.py)
+          python3 integration/METS-R_HPC/test_container.py build/hpc
+      - name: Export the tested image
+        if: matrix.java == 25 && env.EXPORT_IMAGE == 'true'
+        run: docker save -o "$RUNNER_TEMP/mets-r.tar" "$IMAGE:local"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: matrix.java == 25 && env.EXPORT_IMAGE == 'true'
+        with:
+          name: tested-image
+          path: ${{ runner.temp }}/mets-r.tar
+          retention-days: 1
+
+  publish:
+    needs: verify
+    if: >-
+      github.repository == 'umnilab/METS-R_SIM' &&
+      (github.event_name == 'push' || github.event_name == 'release' ||
+       (inputs.publish && github.ref == 'refs/heads/master'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: tested-image
+      - name: Publish exactly the image that passed the HPC test
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          docker load -i mets-r.tar
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker tag "$IMAGE:local" "$IMAGE:sha-$GITHUB_SHA"
+          docker push "$IMAGE:sha-$GITHUB_SHA" | tee push.log
+          digest=$(sed -nE 's/.*digest: (sha256:[0-9a-f]{64}).*/\1/p' push.log | tail -1)
+          test -n "$digest"
+          echo "Verified image for HPC: \`$IMAGE@$digest\`" >> "$GITHUB_STEP_SUMMARY"
+
+          # A slow earlier run or release of an older commit must not roll back java25.
+          head=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/master" --jq '.object.sha')
+          if [[ "$GITHUB_REF" == refs/heads/master && "$head" == "$GITHUB_SHA" ]]; then
+            docker tag "$IMAGE:local" "$IMAGE:java25"
+            docker push "$IMAGE:java25"
+            echo "Updated \`$IMAGE:java25\`." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "This run is not the current master branch build. Kept the rolling tag unchanged." >> "$GITHUB_STEP_SUMMARY"
+          fi

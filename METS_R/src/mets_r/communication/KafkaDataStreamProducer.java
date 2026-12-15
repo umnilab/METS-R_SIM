@@ -4,23 +4,24 @@ import java.util.Properties;
 
 import org.apache.kafka.clients.producer.*;
 
-import com.vividsolutions.jts.geom.Coordinate;
+import org.locationtech.jts.geom.Coordinate;
 
 import mets_r.ContextCreator;
 import mets_r.mobility.Vehicle;
 
 
 public class KafkaDataStreamProducer{
-	private static final String BOOTSTRAP_SERVERS = "localhost:29092";
-	private Producer<String, String> myProducer;
+	private final Producer<String, String> myProducer;
 	
 	public KafkaDataStreamProducer(){
 		Properties props = new Properties();
-		props.put("bootstrap.servers", BOOTSTRAP_SERVERS);
+		props.put("bootstrap.servers", System.getenv().getOrDefault("METSR_KAFKA_BOOTSTRAP_SERVERS", "localhost:29092"));
 		props.put("key.serializer", "org.apache.kafka.common.serialization.StringSerializer");
 		props.put("value.serializer", "org.apache.kafka.common.serialization.StringSerializer");
 		props.put("buffer.memory", "33554432");
 		props.put("max.block.ms", "100");
+		// Retain immediate delivery with Kafka 4 and a 30 s delivery deadline.
+		props.put("linger.ms", "0");
 		props.put("delivery.timeout.ms", "30000");
 		
 		myProducer = new KafkaProducer<String, String>(props);

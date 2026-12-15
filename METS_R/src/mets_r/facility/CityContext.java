@@ -19,36 +19,35 @@ import java.util.Queue;
 import org.geotools.referencing.GeodeticCalculator;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.vividsolutions.jts.geom.Coordinate;
-import com.vividsolutions.jts.geom.Geometry;
-import com.vividsolutions.jts.geom.GeometryFactory;
-import com.vividsolutions.jts.geom.Point;
+import org.locationtech.jts.geom.Coordinate;
+import org.locationtech.jts.geom.Geometry;
+import org.locationtech.jts.geom.GeometryFactory;
+import org.locationtech.jts.geom.Point;
 
 import mets_r.*;
 import mets_r.data.input.SumoXML;
+import mets_r.routing.RoadEdge;
 import mets_r.routing.RouteContext;
+import mets_r.routing.SimWeightedGraph;
 import mets_r.data.input.NeighboringGraphCache;
 
-import repast.simphony.context.DefaultContext;
-import repast.simphony.context.space.graph.NetworkFactory;
-import repast.simphony.context.space.graph.NetworkFactoryFinder;
-import repast.simphony.space.gis.Geography;
-import repast.simphony.space.graph.Network;
-import repast.simphony.space.graph.RepastEdge;
+import mets_r.runtime.ModelContext;
+import mets_r.spatial.Geography;
 
 /**
  * Inherent from A-RESCUE
  * 
  * Initialize and maintain facility agents
  **/
-public class CityContext extends DefaultContext<Object> {
+public class CityContext extends ModelContext<Object> {
 	private static final double MIN_TURN_CONTROL_POINT_SEPARATION_METERS = 0.001;
 	private final ThreadLocal<GeodeticCalculator> distanceCalculators =
 			ThreadLocal.withInitial(() -> new GeodeticCalculator(
 					ContextCreator.getLaneGeography().getCRS()));
 
-	private HashMap<RepastEdge<?>, Integer> edgeRoadID_KeyEdge; // Store the TOIDs of edges (Edge as key)
-	private HashMap<Integer, RepastEdge<?>> edgeIDEdge_KeyID; // Store the TOIDs of edges (TOID as key)
+	private final SimWeightedGraph<Node, RoadEdge<Node>> roadNetwork = new SimWeightedGraph<>();
+	private final Map<RoadEdge<Node>, Integer> edgeRoadID_KeyEdge = new HashMap<>();
+	private final Map<Integer, RoadEdge<Node>> edgeIDEdge_KeyID = new HashMap<>();
 	private HashMap<Coordinate, Road> coordOrigRoad_KeyCoord; // Cache the closest road
 	private HashMap<Coordinate, Road> coordDestRoad_KeyCoord; // Cache the closest road
 	private HashMap<Integer, HashMap<Integer, Road>> nodeIDRoad_KeyNodeID;
@@ -59,17 +58,15 @@ public class CityContext extends DefaultContext<Object> {
 	private boolean physicalEstimatorRefreshInitialized = false;
           
 	public CityContext() {
-		super("CityContext"); // Very important otherwise repast complains
-		this.edgeRoadID_KeyEdge = new HashMap<RepastEdge<?>, Integer>();
-		this.edgeIDEdge_KeyID = new HashMap<Integer, RepastEdge<?>>();
+		super("CityContext");
 		this.coordOrigRoad_KeyCoord = new HashMap<Coordinate, Road>();
 		this.coordDestRoad_KeyCoord = new HashMap<Coordinate, Road>();
 		this.nodeIDRoad_KeyNodeID = new HashMap<Integer, HashMap<Integer, Road>>();
 		this.origRoadID_RoadID = new HashMap<String, Integer>();
-		
-		/* Create a Network projection for the road network--->Network Projection */
-		NetworkFactory netFac = NetworkFactoryFinder.createNetworkFactory(new HashMap<String, Object>());
-		netFac.createNetwork("RoadNetwork", this, true);
+	}
+
+	public SimWeightedGraph<Node, RoadEdge<Node>> getRoadNetwork() {
+		return roadNetwork;
 	}
 
 	public void createSubContexts() {
@@ -602,7 +599,7 @@ public class CityContext extends DefaultContext<Object> {
 		for (Road r : roadGeography.getAllObjects()) {
 			if (r.getNeighboringZone(false) == 0) {
 				r.setDistToZone(Double.MAX_VALUE, false);
-				com.vividsolutions.jts.geom.Point pt1 = geomFac.createPoint(r.getStartCoord());
+				org.locationtech.jts.geom.Point pt1 = geomFac.createPoint(r.getStartCoord());
 				double searchBuffer = GlobalVariables.SEARCHING_BUFFER;
 				while (r.getNeighboringZone(false) == 0) {
 					java.util.List<Zone> zones = new java.util.ArrayList<>();
@@ -621,7 +618,7 @@ public class CityContext extends DefaultContext<Object> {
 			}
 			if (r.getNeighboringZone(true) == 0) {
 				r.setDistToZone(Double.MAX_VALUE, true);
-				com.vividsolutions.jts.geom.Point pt2 = geomFac.createPoint(r.getEndCoord());
+				org.locationtech.jts.geom.Point pt2 = geomFac.createPoint(r.getEndCoord());
 				double searchBuffer = GlobalVariables.SEARCHING_BUFFER;
 				while (r.getNeighboringZone(true) == 0) {
 					java.util.List<Zone> zones = new java.util.ArrayList<>();
@@ -669,10 +666,9 @@ public class CityContext extends DefaultContext<Object> {
 	public void buildRoadNetwork() {
 		Geography<Junction> junctionGeography = ContextCreator.getJunctionGeography();
 		JunctionContext junctionContext = ContextCreator.getJunctionContext();
-		Network<Node> roadNetwork = ContextCreator.getRoadNetwork();
 		GeometryFactory geomFac = new GeometryFactory();
 		
-		// Create a repast network for routing
+		// Create a node pair for each physical road.
 		if (GlobalVariables.NETWORK_FILE.length() == 0) {
 			// Case 1: junction is not provided so we infer it from roads and lanes, shp case
 			for (Road road : ContextCreator.getRoadContext().getAll()) {
@@ -784,11 +780,10 @@ public class CityContext extends DefaultContext<Object> {
 		for(Road road: ContextCreator.getRoadContext().getAll()) {
 			Node node1 = road.getUpStreamNode();
 			Node node2 = road.getDownStreamNode();
-			RepastEdge<Node> edge = new RepastEdge<Node>(node1, node2, true,
+			RoadEdge<Node> edge = new RoadEdge<>(node1, node2,
 					road.getLength() / road.getSpeedLimit());
 			
-			if (!roadNetwork.containsEdge(edge)) {
-				roadNetwork.addEdge(edge);
+			if (roadNetwork.addEdge(edge)) {
 				this.edgeRoadID_KeyEdge.put(edge, road.getID());
 				this.edgeIDEdge_KeyID.put(road.getID(), edge);
 				if (this.nodeIDRoad_KeyNodeID.containsKey(node1.getID())) {
@@ -996,9 +991,8 @@ public class CityContext extends DefaultContext<Object> {
 				for(int r2: j.getDelay().get(r1).keySet()) {
 					Node node1 = ContextCreator.getRoadContext().get(r1).getDownStreamNode();
 					Node node2 = ContextCreator.getRoadContext().get(r2).getUpStreamNode();
-					RepastEdge<Node> edge = new RepastEdge<Node>(node1, node2, true,j.getDelay(r1, r2));
-					if (!roadNetwork.containsEdge(edge)) {
-						roadNetwork.addEdge(edge);
+					RoadEdge<Node> edge = new RoadEdge<>(node1, node2, j.getDelay(r1, r2));
+					if (roadNetwork.addEdge(edge)) {
 						this.edgeRoadID_KeyEdge.put(edge, -1); // negative value to signal this is not a road
 					} else {
 						ContextCreator.logger
@@ -1217,8 +1211,8 @@ public class CityContext extends DefaultContext<Object> {
 		}
 
 		RoadContext roadContext = ContextCreator.getRoadContext();
-		LinkedHashMap<RepastEdge<Node>, Double> weightUpdates =
-				new LinkedHashMap<RepastEdge<Node>, Double>();
+		LinkedHashMap<RoadEdge<Node>, Double> weightUpdates =
+				new LinkedHashMap<RoadEdge<Node>, Double>();
 		ArrayList<Road> refreshedPhysicalRoads = roadContext.isRoutingMetricTrackingEnabled()
 				? new ArrayList<Road>() : null;
 		Collection<Road> roadsToRefresh = this.physicalEstimatorRefreshInitialized
@@ -1292,8 +1286,8 @@ public class CityContext extends DefaultContext<Object> {
 	}
 
 	public void updateBackgroundSpeeds() {
-		LinkedHashMap<RepastEdge<Node>, Double> weightUpdates =
-				new LinkedHashMap<RepastEdge<Node>, Double>();
+		LinkedHashMap<RoadEdge<Node>, Double> weightUpdates =
+				new LinkedHashMap<RoadEdge<Node>, Double>();
 		ArrayList<Road> changedRoads = new ArrayList<Road>();
 		for (Road road : ContextCreator.getRoadContext().getAll()) {
 			if (road.updateBackgroundSpeed()) {
@@ -1318,7 +1312,7 @@ public class CityContext extends DefaultContext<Object> {
 		if (node1 == null || node2 == null) {
 			return false;
 		}
-		RepastEdge<Node> edge = ContextCreator.getRoadNetwork().getEdge(node1, node2);
+		RoadEdge<Node> edge = roadNetwork.getEdge(node1, node2);
 		if (edge == null) {
 			return false;
 		}
@@ -1328,42 +1322,35 @@ public class CityContext extends DefaultContext<Object> {
 		return updated;
 	}
 
-	private boolean queueRoadRoutingWeight(Map<RepastEdge<Node>, Double> updates,
+	private boolean queueRoadRoutingWeight(Map<RoadEdge<Node>, Double> updates,
 			Road road, double weight) {
 		if (updates == null || road == null || !Double.isFinite(weight)) return false;
 		Node node1 = road.getUpStreamNode();
 		Node node2 = road.getDownStreamNode();
 		if (node1 == null || node2 == null) return false;
-		RepastEdge<Node> edge = ContextCreator.getRoadNetwork().getEdge(node1, node2);
+		RoadEdge<Node> edge = roadNetwork.getEdge(node1, node2);
 		if (edge == null) return false;
 		updates.put(edge, Double.valueOf(Math.max(weight, 1.0e-3)));
 		return true;
 	}
 
-//	private boolean updateConnectorRoutingWeight(ConnectorRoad connector) {
-//		LinkedHashMap<RepastEdge<Node>, Double> update =
-//				new LinkedHashMap<RepastEdge<Node>, Double>(1);
-//		if (!queueConnectorRoutingWeight(update, connector)) return false;
-//		return RouteContext.setRoadNetworkEdgeWeights(update) > 0;
-//	}
-
 	private boolean queueConnectorRoutingWeight(
-			Map<RepastEdge<Node>, Double> updates, ConnectorRoad connector) {
+			Map<RoadEdge<Node>, Double> updates, ConnectorRoad connector) {
 		if (updates == null || connector == null) return false;
 		double travelTime = connector.getTravelTime();
 		if (!Double.isFinite(travelTime)) return false;
 		Node node1 = connector.getSourceRoad().getDownStreamNode();
 		Node node2 = connector.getTargetRoad().getUpStreamNode();
 		if (node1 == null || node2 == null) return false;
-		RepastEdge<Node> edge = ContextCreator.getRoadNetwork().getEdge(node1, node2);
+		RoadEdge<Node> edge = roadNetwork.getEdge(node1, node2);
 		if (edge == null) return false;
 		updates.put(edge, Double.valueOf(Math.max(1.0e-3, travelTime)));
 		return true;
 	}
 
 	public void refreshRoadNetworkWeights() {
-		LinkedHashMap<RepastEdge<Node>, Double> weightUpdates =
-				new LinkedHashMap<RepastEdge<Node>, Double>();
+		LinkedHashMap<RoadEdge<Node>, Double> weightUpdates =
+				new LinkedHashMap<RoadEdge<Node>, Double>();
 		for (Road road : ContextCreator.getRoadContext().getAll()) {
 			queueRoadRoutingWeight(weightUpdates, road, road.getTravelTime());
 		}
@@ -1380,7 +1367,12 @@ public class CityContext extends DefaultContext<Object> {
 	public void registerAddedRoad(Road road, List<Road> upstreamRoads, List<Road> downstreamRoads,
 			Integer upstreamJunctionControlType, Integer downstreamJunctionControlType) {
 		if (road == null) return;
+		RouteContext.updateTopology(() -> registerAddedRoadLocked(road, upstreamRoads, downstreamRoads,
+				upstreamJunctionControlType, downstreamJunctionControlType));
+	}
 
+	private void registerAddedRoadLocked(Road road, List<Road> upstreamRoads, List<Road> downstreamRoads,
+			Integer upstreamJunctionControlType, Integer downstreamJunctionControlType) {
 		GeometryFactory geomFac = new GeometryFactory();
 		Junction upstreamJunction = resolveAddedRoadJunction(road, upstreamRoads, true,
 				upstreamJunctionControlType, geomFac);
@@ -1476,8 +1468,7 @@ public class CityContext extends DefaultContext<Object> {
 		Node node2 = road.getDownStreamNode();
 		if (node1 == null || node2 == null) return;
 
-		Network<Node> roadNetwork = ContextCreator.getRoadNetwork();
-		RepastEdge<Node> existingEdge = roadNetwork.getEdge(node1, node2);
+		RoadEdge<Node> existingEdge = roadNetwork.getEdge(node1, node2);
 		if (existingEdge != null) {
 			RouteContext.setRoadNetworkEdgeWeight(existingEdge, road.getTravelTime());
 			this.edgeRoadID_KeyEdge.put(existingEdge, road.getID());
@@ -1485,7 +1476,7 @@ public class CityContext extends DefaultContext<Object> {
 			return;
 		}
 
-		RepastEdge<Node> edge = new RepastEdge<Node>(node1, node2, true, road.getTravelTime());
+		RoadEdge<Node> edge = new RoadEdge<>(node1, node2, road.getTravelTime());
 		roadNetwork.addEdge(edge);
 		this.edgeRoadID_KeyEdge.put(edge, road.getID());
 		this.edgeIDEdge_KeyID.put(road.getID(), edge);
@@ -1570,15 +1561,14 @@ public class CityContext extends DefaultContext<Object> {
 		Node node2 = toRoad.getUpStreamNode();
 		if (node1 == null || node2 == null) return;
 
-		Network<Node> roadNetwork = ContextCreator.getRoadNetwork();
-		RepastEdge<Node> existingEdge = roadNetwork.getEdge(node1, node2);
+		RoadEdge<Node> existingEdge = roadNetwork.getEdge(node1, node2);
 		if (existingEdge != null) {
 			RouteContext.setRoadNetworkEdgeWeight(existingEdge, weight);
 			this.edgeRoadID_KeyEdge.put(existingEdge, -1);
 			return;
 		}
 
-		RepastEdge<Node> edge = new RepastEdge<Node>(node1, node2, true, weight);
+		RoadEdge<Node> edge = new RoadEdge<>(node1, node2, weight);
 		roadNetwork.addEdge(edge);
 		this.edgeRoadID_KeyEdge.put(edge, -1);
 	}
@@ -1602,34 +1592,15 @@ public class CityContext extends DefaultContext<Object> {
 
 	public void removeRoadReferences(Road road) {
 		if (road == null) return;
+		RouteContext.updateTopology(() -> removeRoadReferencesLocked(road));
+	}
 
-		RepastEdge<?> edge = this.edgeIDEdge_KeyID.remove(road.getID());
-		if (edge != null) {
-			this.edgeRoadID_KeyEdge.remove(edge);
-			boolean removed = false;
-			try {
-				Object result = ContextCreator.getRoadNetwork().getClass()
-						.getMethod("removeEdge", RepastEdge.class)
-						.invoke(ContextCreator.getRoadNetwork(), edge);
-				removed = !(result instanceof Boolean) || ((Boolean) result).booleanValue();
-			} catch (Exception e) {
-				try {
-					Object graph = ContextCreator.getRoadNetwork().getClass()
-							.getMethod("getGraph")
-							.invoke(ContextCreator.getRoadNetwork());
-					Object result = graph.getClass()
-							.getMethod("removeEdge", Object.class)
-							.invoke(graph, edge);
-					removed = !(result instanceof Boolean) || ((Boolean) result).booleanValue();
-				} catch (Exception inner) {
-					ContextCreator.logger.warn("removeRoadReferences: failed to remove road-network edge for road "
-							+ road.getID() + ": " + inner.getMessage());
-				}
-			}
-			if (!removed) {
-				ContextCreator.logger.warn("removeRoadReferences: road-network edge was not removed for road " + road.getID());
-			}
-		}
+	private void removeRoadReferencesLocked(Road road) {
+		this.edgeIDEdge_KeyID.remove(road.getID());
+		// Each road owns its two nodes. Remove the road and the adjoining turn
+		// edges together, including their reverse lookup entries.
+		removeRoadVertex(road.getUpStreamNode());
+		removeRoadVertex(road.getDownStreamNode());
 
 		if (road.getUpStreamNode() != null && road.getDownStreamNode() != null) {
 			HashMap<Integer, Road> downstreamMap = this.nodeIDRoad_KeyNodeID.get(road.getUpStreamNode().getID());
@@ -1651,19 +1622,25 @@ public class CityContext extends DefaultContext<Object> {
 		}
 	}
 
+	private void removeRoadVertex(Node node) {
+		if (node == null || !roadNetwork.containsVertex(node)) return;
+		for (RoadEdge<Node> edge : roadNetwork.edgesOf(node)) {
+			this.edgeRoadID_KeyEdge.remove(edge);
+		}
+		roadNetwork.removeVertex(node);
+	}
+
 	public void clearRoadLookupCaches() {
 		this.coordOrigRoad_KeyCoord.clear();
 		this.coordDestRoad_KeyCoord.clear();
 	}
 
-	public int getRoadIDFromEdge(RepastEdge<Node> edge) {
-		int id = this.edgeRoadID_KeyEdge.get(edge);
-		return id;
+	public int getRoadIDFromEdge(RoadEdge<Node> edge) {
+		return this.edgeRoadID_KeyEdge.get(edge);
 	}
 
-	public RepastEdge<?> getEdgeFromIDNum(int id) {
-		RepastEdge<?> edge = this.edgeIDEdge_KeyID.get(id);
-		return edge;
+	public RoadEdge<Node> getEdgeFromIDNum(int id) {
+		return this.edgeIDEdge_KeyID.get(id);
 	}
 	
 	// Return the cheapest charging station, no matter whether they are full or not

@@ -13,7 +13,7 @@ import java.util.TreeMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
 
-import com.vividsolutions.jts.geom.Coordinate;
+import org.locationtech.jts.geom.Coordinate;
 import mets_r.*;
 import mets_r.data.input.BackgroundTraffic;
 import mets_r.mobility.ElectricBus;
@@ -1971,7 +1971,7 @@ public class Road {
 	public void printRoadInfo() {
 		ContextCreator.logger.info("Road: " + this.getID() + " has lanes from right (SUMO 0) to left as follow: ");
 		for (int i = 0; i < this.lanes.size(); i++) {
-			ContextCreator.logger.info(this.lanes.get(i).getID() + " with Repast ID: " + this.lanes.get(i).getID());
+			ContextCreator.logger.info("Lane ID: {}", this.lanes.get(i).getID());
 		}
 	}
 

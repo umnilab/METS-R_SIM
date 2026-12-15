@@ -25,23 +25,19 @@ import javax.xml.parsers.SAXParser;
 import javax.xml.parsers.SAXParserFactory;
 
 import org.geotools.geometry.jts.JTS;
-import org.geotools.referencing.CRS;
 import org.geotools.referencing.ReferencingFactoryFinder;
-import org.geotools.referencing.factory.ReferencingFactoryContainer;
-import org.opengis.parameter.ParameterValueGroup;
-import org.opengis.referencing.FactoryException;
-import org.opengis.referencing.crs.CoordinateReferenceSystem;
-import org.opengis.referencing.crs.GeographicCRS;
-import org.opengis.referencing.crs.ProjectedCRS;
-import org.opengis.referencing.cs.CartesianCS;
-import org.opengis.referencing.operation.MathTransform;
-import org.opengis.referencing.operation.MathTransformFactory;
-import org.opengis.referencing.operation.TransformException;
+import org.geotools.api.parameter.ParameterValueGroup;
+import org.geotools.api.referencing.FactoryException;
+import org.geotools.api.referencing.crs.GeographicCRS;
+import org.geotools.api.referencing.cs.CartesianCS;
+import org.geotools.api.referencing.operation.MathTransform;
+import org.geotools.api.referencing.operation.MathTransformFactory;
+import org.geotools.api.referencing.operation.TransformException;
 import org.w3c.dom.Document;
 import org.xml.sax.Attributes;
 import org.xml.sax.SAXException;
 
-import com.vividsolutions.jts.geom.Coordinate;
+import org.locationtech.jts.geom.Coordinate;
 
 /**
  * SUMO xml loader
@@ -217,9 +213,9 @@ public class SumoXML {
 
 			handler = new SumoXMLHandler();
 
-			saxParser.parse(this.xml_file, handler);
+			saxParser.parse(new java.io.File(this.xml_file), handler);
 		} catch (ParserConfigurationException | SAXException | IOException e) {
-			e.printStackTrace();
+			throw new IllegalArgumentException("Cannot load SUMO network " + this.xml_file, e);
 		}
 		
 	}
@@ -619,7 +615,6 @@ public class SumoXML {
 				double latitudeOfOrigin, double scaleFactor, double falseEasting, double falseNorthing)
 				throws FactoryException {
 			MathTransformFactory mtFactory = ReferencingFactoryFinder.getMathTransformFactory(null);
-			ReferencingFactoryContainer factories = new ReferencingFactoryContainer(null);
 			GeographicCRS geoCRS = org.geotools.referencing.crs.DefaultGeographicCRS.WGS84;
 			CartesianCS cartCS = org.geotools.referencing.cs.DefaultCartesianCS.GENERIC_2D;
 			ParameterValueGroup parameters = mtFactory.getDefaultParameters("Transverse_Mercator");
@@ -628,11 +623,12 @@ public class SumoXML {
 			parameters.parameter("scale_factor").setValue(scaleFactor);
 			parameters.parameter("false_easting").setValue(falseEasting);
 			parameters.parameter("false_northing").setValue(falseNorthing);
-			Map<String, String> properties = Collections.singletonMap("name", name);
-			@SuppressWarnings("deprecation")
-			ProjectedCRS sourceCRS = factories.createProjectedCRS(properties, geoCRS, null, parameters, cartCS);
-			CoordinateReferenceSystem targetlatlong = CRS.decode("EPSG:4326", true);
-			return CRS.findMathTransform(sourceCRS, targetlatlong, false);
+			// SUMO coordinates are projected metres. Invert the WGS84 projection to get lon/lat.
+			try {
+				return mtFactory.createBaseToDerived(geoCRS, parameters, cartCS).inverse();
+			} catch (org.geotools.api.referencing.operation.NoninvertibleTransformException failure) {
+				throw new FactoryException("Cannot invert SUMO projection " + name, failure);
+			}
 		}
 
 		private MathTransform createTransformFromProjParameters(String proj4) throws FactoryException {

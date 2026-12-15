@@ -16,15 +16,10 @@ import org.jgrapht.alg.shortestpath.BidirectionalDijkstraShortestPath;
 import org.jgrapht.alg.shortestpath.DijkstraShortestPath;
 import org.jgrapht.alg.shortestpath.YenKShortestPath;
 import org.jgrapht.alg.interfaces.ShortestPathAlgorithm;
-import org.jgrapht.graph.DefaultDirectedWeightedGraph;
 import org.jgrapht.graph.MaskSubgraph;
+import org.jgrapht.Graph;
 import org.jgrapht.GraphPath;
 
-import repast.simphony.context.space.graph.ContextJungNetwork;
-import repast.simphony.space.graph.JungNetwork;
-import repast.simphony.space.graph.Network;
-import repast.simphony.space.graph.RepastEdge;
-import edu.uci.ics.jung.graph.Graph;
 import mets_r.ContextCreator;
 import mets_r.GlobalVariables;
 import mets_r.facility.ConnectorRoad;
@@ -35,24 +30,29 @@ import mets_r.facility.Road;
 import mets_r.facility.RoadContext;
 
 public class VehicleRouting {
-	public DefaultDirectedWeightedGraph<Node, RepastEdge<Node>> transformedNetwork = null;
-	// NodeToJgraph intentionally reuses the RepastEdge instances from the source
-	// network. Keep one lock across every VehicleRouting generation so a route on
-	// an old or newly rebuilt graph cannot overlap a shared edge-weight update.
+	private final Graph<Node, RoadEdge<Node>> network;
+	// Topology, weights and caches share a lock across routing generations.
 	private static final ReentrantReadWriteLock SHARED_GRAPH_LOCK = new ReentrantReadWriteLock();
 	private static final AtomicLong SHARED_GRAPH_VERSION = new AtomicLong();
+	// Guarded by SHARED_GRAPH_LOCK. Weight-only edits do not affect access masks.
+	private static long topologyVersion;
 	private static final int MAX_DETERMINISTIC_ROUTE_CACHE_ENTRIES = 65536;
 	private final Object deterministicRouteCacheLock = new Object();
 	private volatile DeterministicRouteCache deterministicRouteCache =
 			new DeterministicRouteCache(Long.MIN_VALUE, Long.MIN_VALUE);
 	private volatile AccessGraphSnapshot accessGraphSnapshot;
+	private final boolean indexedRoutingEnabled =
+			Boolean.parseBoolean(System.getProperty("metsr.indexedRouting", "true"));
+	private volatile IndexedRouting indexedRouting;
 
 	/** One mask per existing edge, rebuilt only when access changes (not every route). */
 	private static final class AccessGraphSnapshot {
 		final long epoch;
-		final Map<RepastEdge<Node>, Integer> masks = new IdentityHashMap<>();
-		final Map<RepastEdge<Node>, Integer> exitMasks = new IdentityHashMap<>();
+		final long topology = topologyVersion;
+		final Map<RoadEdge<Node>, Integer> masks = new IdentityHashMap<>();
+		final Map<RoadEdge<Node>, Integer> exitMasks = new IdentityHashMap<>();
 		AccessGraphSnapshot(long epoch) { this.epoch = epoch; }
+		boolean matches(long accessEpoch) { return epoch == accessEpoch && topology == topologyVersion; }
 	}
 
 	public static int roadAccessMask(Road road) {
@@ -94,10 +94,10 @@ public class VehicleRouting {
 	private AccessGraphSnapshot accessSnapshot() {
 		long epoch = LaneAccessControl.getEpoch();
 		AccessGraphSnapshot snapshot = this.accessGraphSnapshot;
-		if (snapshot != null && snapshot.epoch == epoch) return snapshot;
+		if (snapshot != null && snapshot.matches(epoch)) return snapshot;
 		synchronized (this) {
 			snapshot = this.accessGraphSnapshot;
-			if (snapshot != null && snapshot.epoch == epoch) return snapshot;
+			if (snapshot != null && snapshot.matches(epoch)) return snapshot;
 			AccessGraphSnapshot built = new AccessGraphSnapshot(epoch);
 			Map<Node, Road> upstream = new IdentityHashMap<>(), downstream = new IdentityHashMap<>();
 			for (Road road : ContextCreator.getRoadContext().getAll()) {
@@ -105,12 +105,13 @@ public class VehicleRouting {
 				upstream.put(road.getUpStreamNode(), road);
 				downstream.put(road.getDownStreamNode(), road);
 			}
-			for (RepastEdge<Node> edge : this.transformedNetwork.edgeSet()) {
+			for (RoadEdge<Node> edge : this.network.edgeSet()) {
 				int roadID = ContextCreator.getCityContext().getRoadIDFromEdge(edge);
 				if (roadID >= 0) {
 					built.masks.put(edge, roadAccessMask(ContextCreator.getRoadContext().get(roadID)));
 				} else {
-					Road source = downstream.get(edge.getSource()), target = upstream.get(edge.getTarget());
+					Road source = downstream.get(network.getEdgeSource(edge));
+					Road target = upstream.get(network.getEdgeTarget(edge));
 					built.masks.put(edge, movementAccessMask(source, target, false));
 					built.exitMasks.put(edge, movementAccessMask(source, target, true));
 				}
@@ -120,40 +121,21 @@ public class VehicleRouting {
 		}
 	}
 
-	private org.jgrapht.Graph<Node, RepastEdge<Node>> accessNetwork(int category, Road origin,
+	private Graph<Node, RoadEdge<Node>> accessNetwork(int category, Road origin,
 			boolean allowRestrictedOriginExit) {
-		org.jgrapht.Graph<Node, RepastEdge<Node>> network = routingNetwork();
 		if (category == 0 || !LaneAccessControl.hasRestrictions()) return network;
 		AccessGraphSnapshot snapshot = accessSnapshot();
 		Node originExit = origin == null || !RouteContext.permitsRestrictedOriginExit(origin, category, allowRestrictedOriginExit)
 				? null : origin.getDownStreamNode();
-		return new MaskSubgraph<Node, RepastEdge<Node>>(network, node -> false, edge -> {
-			Integer mask = edge.getSource() == originExit ? snapshot.exitMasks.get(edge) : null;
+		return new MaskSubgraph<Node, RoadEdge<Node>>(network, node -> false, edge -> {
+			Integer mask = network.getEdgeSource(edge) == originExit ? snapshot.exitMasks.get(edge) : null;
 			if (mask == null) mask = snapshot.masks.get(edge);
 			return mask == null || (mask.intValue() & category) == 0;
 		});
 	}
 
-	private org.jgrapht.Graph<Node, RepastEdge<Node>> routingNetwork() {
-		return this.transformedNetwork instanceof SimWeightedGraph
-				? ((SimWeightedGraph<Node, RepastEdge<Node>>) this.transformedNetwork).routingView()
-				: this.transformedNetwork;
-	}
-
-	@SuppressWarnings({"unchecked", "rawtypes"})
-	public VehicleRouting(Network<Node> roadNetwork) {
-		SHARED_GRAPH_LOCK.writeLock().lock();
-		try {
-			Graph<Node, RepastEdge<Node>> graphA = null;
-			if (roadNetwork instanceof JungNetwork)
-				graphA = ((JungNetwork) roadNetwork).getGraph();
-			else if (roadNetwork instanceof ContextJungNetwork)
-				graphA = ((ContextJungNetwork) roadNetwork).getGraph();
-			NodeToJgraph<Node> converter = new NodeToJgraph<Node>();
-			transformedNetwork = converter.convertToJgraph(graphA);
-		} finally {
-			SHARED_GRAPH_LOCK.writeLock().unlock();
-		}
+	public VehicleRouting(SimWeightedGraph<Node, RoadEdge<Node>> roadNetwork) {
+		this.network = roadNetwork.routingView();
 	}
 
 	public void setEdgeWeight(Node node1, Node node2, double weight) {
@@ -161,14 +143,14 @@ public class VehicleRouting {
 		if (node1 == null || node2 == null || !Double.isFinite(weight)) return;
 		SHARED_GRAPH_LOCK.writeLock().lock();
 		try {
-			RepastEdge<Node> edge = transformedNetwork.getEdge(node1, node2);
+			RoadEdge<Node> edge = network.getEdge(node1, node2);
 			if (edge != null) setSharedEdgeWeightLocked(edge, weight);
 		} finally {
 			SHARED_GRAPH_LOCK.writeLock().unlock();
 		}
 	}
 
-	static boolean setSharedEdgeWeight(RepastEdge<Node> edge, double weight) {
+	static boolean setSharedEdgeWeight(RoadEdge<Node> edge, double weight) {
 		if (edge == null || !Double.isFinite(weight)) return false;
 		SHARED_GRAPH_LOCK.writeLock().lock();
 		try {
@@ -178,13 +160,13 @@ public class VehicleRouting {
 		}
 	}
 
-	static int setSharedEdgeWeights(Map<RepastEdge<Node>, Double> updates) {
+	static int setSharedEdgeWeights(Map<RoadEdge<Node>, Double> updates) {
 		if (updates == null || updates.isEmpty()) return 0;
 		SHARED_GRAPH_LOCK.writeLock().lock();
 		try {
 			int applied = 0;
-			for (Map.Entry<RepastEdge<Node>, Double> update : updates.entrySet()) {
-				RepastEdge<Node> edge = update.getKey();
+			for (Map.Entry<RoadEdge<Node>, Double> update : updates.entrySet()) {
+				RoadEdge<Node> edge = update.getKey();
 				Double weight = update.getValue();
 				if (edge == null || weight == null || !Double.isFinite(weight.doubleValue())) {
 					continue;
@@ -201,7 +183,7 @@ public class VehicleRouting {
 		}
 	}
 
-	private static boolean setSharedEdgeWeightLocked(RepastEdge<Node> edge, double weight) {
+	private static boolean setSharedEdgeWeightLocked(RoadEdge<Node> edge, double weight) {
 		double normalizedWeight = Math.max(1.0e-3, weight);
 		if (sameWeight(edge.getWeight(), normalizedWeight)) return false;
 		edge.setWeight(normalizedWeight);
@@ -218,8 +200,16 @@ public class VehicleRouting {
 		return SHARED_GRAPH_VERSION.get();
 	}
 
-	static void markSharedGraphRebuilt() {
-		SHARED_GRAPH_VERSION.incrementAndGet();
+	static void updateTopology(Runnable change) {
+		SHARED_GRAPH_LOCK.writeLock().lock();
+		try {
+			change.run();
+		} finally {
+			// A failed edit may also have changed part of the graph.
+			topologyVersion++;
+			SHARED_GRAPH_VERSION.incrementAndGet();
+			SHARED_GRAPH_LOCK.writeLock().unlock();
+		}
 	}
 
 	static <T> T withSharedGraphReadLock(Supplier<T> action) {
@@ -247,10 +237,8 @@ public class VehicleRouting {
 		}
 		SHARED_GRAPH_LOCK.readLock().lock();
 		try {
-			ShortestPathAlgorithm.SingleSourcePaths<Node, RepastEdge<Node>> paths =
-					new DijkstraShortestPath<Node, RepastEdge<Node>>(
-							routingNetwork())
-							.getPaths(originRoad.getDownStreamNode());
+			ShortestPathAlgorithm.SingleSourcePaths<Node, RoadEdge<Node>> paths =
+					new DijkstraShortestPath<>(network).getPaths(originRoad.getDownStreamNode());
 			return new SingleSourcePathCache(originRoad, paths,
 					SHARED_GRAPH_VERSION.get(), LaneAccessControl.getEpoch(), category, allowRestrictedOriginExit, this);
 		} finally {
@@ -260,7 +248,7 @@ public class VehicleRouting {
 
 	public static final class SingleSourcePathCache {
 		private final Road originRoad;
-		private final ShortestPathAlgorithm.SingleSourcePaths<Node, RepastEdge<Node>> paths;
+		private final ShortestPathAlgorithm.SingleSourcePaths<Node, RoadEdge<Node>> paths;
 		private final long graphVersion;
 		private final long accessEpoch;
 		private final int category;
@@ -268,7 +256,7 @@ public class VehicleRouting {
 		private final boolean allowRestrictedOriginExit;
 
 		SingleSourcePathCache(Road originRoad,
-				ShortestPathAlgorithm.SingleSourcePaths<Node, RepastEdge<Node>> paths,
+				ShortestPathAlgorithm.SingleSourcePaths<Node, RoadEdge<Node>> paths,
 				long graphVersion, long accessEpoch, int category, boolean allowRestrictedOriginExit, VehicleRouting owner) {
 			this.originRoad = originRoad;
 			this.paths = paths;
@@ -294,13 +282,13 @@ public class VehicleRouting {
 					sameRoad.add(this.originRoad);
 					return sameRoad;
 				}
-				GraphPath<Node, RepastEdge<Node>> graphPath =
+				GraphPath<Node, RoadEdge<Node>> graphPath =
 						this.paths.getPath(destinationRoad.getUpStreamNode());
 				if (graphPath == null) return null;
 				ArrayList<Road> route =
 						new ArrayList<Road>(graphPath.getEdgeList().size() + 2);
 				route.add(this.originRoad);
-				for (RepastEdge<Node> edge : graphPath.getEdgeList()) {
+				for (RoadEdge<Node> edge : graphPath.getEdgeList()) {
 					int roadID = ContextCreator.getCityContext().getRoadIDFromEdge(edge);
 					if (roadID >= 0) {
 						Road road = ContextCreator.getRoadContext().get(roadID);
@@ -351,17 +339,17 @@ public class VehicleRouting {
 	private List<List<Road>> computeKRouteLocked(int K, Road currentRoad, Road destRoad, Node currNode,
 			Node destNode, int category, boolean allowRestrictedOriginExit) {
 		List<List<Road>> roadPath_ = new ArrayList<List<Road>>();
-		YenKShortestPath<Node, RepastEdge<Node>> ksp = new YenKShortestPath<Node, RepastEdge<Node>>(
+		YenKShortestPath<Node, RoadEdge<Node>> ksp = new YenKShortestPath<Node, RoadEdge<Node>>(
 				accessNetwork(category, currentRoad, allowRestrictedOriginExit));
-		List<GraphPath<Node, RepastEdge<Node>>> kshortestPath = ksp.getPaths(currNode, destNode, K);
+		List<GraphPath<Node, RoadEdge<Node>>> kshortestPath = ksp.getPaths(currNode, destNode, K);
 		for (int k = 0; k < kshortestPath.size(); k++) {
-			List<RepastEdge<Node>> shortestPath = kshortestPath.get(k).getEdgeList();
+			List<RoadEdge<Node>> shortestPath = kshortestPath.get(k).getEdgeList();
 			// Find the roads which are associated with these edges
 			if (shortestPath != null) { // Found the shortest path
 				List<Road> oneRoadPath_ = new ArrayList<Road>(); // Save this path as a list of road and store it in
 																	// oneRoadPath_
 				oneRoadPath_.add(currentRoad);
-				for (RepastEdge<Node> edge : shortestPath) {
+				for (RoadEdge<Node> edge : shortestPath) {
 					int roadID = ContextCreator.getCityContext().getRoadIDFromEdge(edge);
 					if(roadID > 0) {
 						oneRoadPath_.add(ContextCreator.getRoadContext().get(roadID));
@@ -414,7 +402,7 @@ public class VehicleRouting {
 			if (unrestricted == null || RouteContext.isRouteAccessible(unrestricted, category, allowRestrictedOriginExit)) return unrestricted;
 		}
 		List<Road> roadPath_ = null;
-		List<RepastEdge<Node>> shortestPath = null;
+		List<RoadEdge<Node>> shortestPath = null;
 
 		// Get the edges that make up the shortest path
 		int K = GlobalVariables.K_VALUE;
@@ -427,9 +415,9 @@ public class VehicleRouting {
 		else {
 			if (GlobalVariables.K_SHORTEST_PATH && rand != null) { // rand is null when this is used merely for travel time estimation
 				// Find the k-shortest path
-				YenKShortestPath<Node, RepastEdge<Node>> ksp = new YenKShortestPath<Node, RepastEdge<Node>>(
+				YenKShortestPath<Node, RoadEdge<Node>> ksp = new YenKShortestPath<Node, RoadEdge<Node>>(
 						accessNetwork(category, currentRoad, allowRestrictedOriginExit));
-				List<GraphPath<Node, RepastEdge<Node>>> kshortestPath = ksp.getPaths(currNode, destNode, K);
+				List<GraphPath<Node, RoadEdge<Node>>> kshortestPath = ksp.getPaths(currNode, destNode, K);
 				if (kshortestPath == null || kshortestPath.isEmpty()) {
 					if (logFailure) logNoPath(currentRoad, destRoad);
 					return null;
@@ -440,7 +428,7 @@ public class VehicleRouting {
 				List<Double> cumProb = new ArrayList<Double>();
 				double total = 0.0;
 	
-				for (GraphPath<Node, RepastEdge<Node>> kpath : kshortestPath) {
+				for (GraphPath<Node, RoadEdge<Node>> kpath : kshortestPath) {
 					pathLength.add(kpath.getWeight());
 				}
 				for (int i = 0; i < kshortestPath.size(); i++) {
@@ -479,9 +467,9 @@ public class VehicleRouting {
 							cachedPath.intermediateRoadIDs);
 				}
 				try {
-					BidirectionalDijkstraShortestPath<Node, RepastEdge<Node>> sp = new BidirectionalDijkstraShortestPath<Node, RepastEdge<Node>>(
+					BidirectionalDijkstraShortestPath<Node, RoadEdge<Node>> sp = new BidirectionalDijkstraShortestPath<Node, RoadEdge<Node>>(
 							accessNetwork(category, currentRoad, allowRestrictedOriginExit));
-					GraphPath<Node, RepastEdge<Node>> graphPath = sp.getPath(currNode, destNode);
+					GraphPath<Node, RoadEdge<Node>> graphPath = sp.getPath(currNode, destNode);
 					if (graphPath == null) {
 						if (logFailure) logNoPath(currentRoad, destRoad);
 						return null;
@@ -500,7 +488,7 @@ public class VehicleRouting {
 			if (shortestPath != null) { // Found the shortest path
 				roadPath_ = new ArrayList<Road>();
 				roadPath_.add(currentRoad);
-				for (RepastEdge<Node> edge : shortestPath) {
+				for (RoadEdge<Node> edge : shortestPath) {
 					int roadID = ContextCreator.getCityContext().getRoadIDFromEdge(edge);
 					if(roadID >= 0) {
 						roadPath_.add(ContextCreator.getRoadContext().get(roadID));
@@ -560,25 +548,43 @@ public class VehicleRouting {
 		}
 	}
 
+	// Called under SHARED_GRAPH_LOCK's read lock. Weight changes invalidate
+	// cached paths but the adjacency arrays still refer to the same live edges.
+	private IndexedRouting routingIndex() {
+		IndexedRouting index = indexedRouting;
+		if (index != null && index.topologyVersion == topologyVersion) return index;
+		synchronized (this) {
+			index = indexedRouting;
+			if (index == null || index.topologyVersion != topologyVersion) {
+				indexedRouting = index = new IndexedRouting(network, topologyVersion);
+			}
+			return index;
+		}
+	}
+
+	List<RoadEdge<Node>> deterministicPathEdges(Node currNode, Node destNode, int category,
+			Road origin, boolean allowRestrictedOriginExit) {
+		var graph = accessNetwork(category, origin, allowRestrictedOriginExit);
+		if (indexedRoutingEnabled && graph == network) return routingIndex().findPath(currNode, destNode);
+		var path = new BidirectionalDijkstraShortestPath<>(graph).getPath(currNode, destNode);
+		return path == null ? null : path.getEdgeList();
+	}
+
 	private CachedShortestPath computeDeterministicPath(Node currNode, Node destNode, int category,
 			Road origin, boolean allowRestrictedOriginExit) {
-		GraphPath<Node, RepastEdge<Node>> graphPath;
+		List<RoadEdge<Node>> edges;
 		try {
-			BidirectionalDijkstraShortestPath<Node, RepastEdge<Node>> sp =
-					new BidirectionalDijkstraShortestPath<Node, RepastEdge<Node>>(
-							accessNetwork(category, origin, allowRestrictedOriginExit));
-			graphPath = sp.getPath(currNode, destNode);
+			edges = deterministicPathEdges(currNode, destNode, category, origin, allowRestrictedOriginExit);
 		} catch (Exception e) {
 			// Preserve the existing error path and logging by falling through to the
 			// uncached computation in computeRouteLocked.
 			return null;
 		}
-		if (graphPath == null) return CachedShortestPath.noPath();
+		if (edges == null) return CachedShortestPath.noPath();
 
-		List<RepastEdge<Node>> edges = graphPath.getEdgeList();
 		int[] roadIDs = new int[edges.size()];
 		int roadCount = 0;
-		for (RepastEdge<Node> edge : edges) {
+		for (RoadEdge<Node> edge : edges) {
 			int roadID = ContextCreator.getCityContext().getRoadIDFromEdge(edge);
 			if (roadID >= 0) roadIDs[roadCount++] = roadID;
 		}

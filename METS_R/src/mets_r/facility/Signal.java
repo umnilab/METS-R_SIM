@@ -3,6 +3,7 @@ package mets_r.facility;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import mets_r.ContextCreator;
 import mets_r.GlobalVariables;
@@ -20,6 +21,18 @@ public class Signal {
 	// e.g., 21s of green, 3s of yellow, 20s of red
 	// will be 21, 3, 20
     private volatile int nextUpdateTick;
+	// Only external edits invalidate the owner's schedule. A regular step
+	// immediately returns to the calendar for reinsertion at its new deadline.
+	private volatile AtomicBoolean calendarDirty;
+
+	void trackDeadlines(AtomicBoolean dirty) {
+		this.calendarDirty = dirty;
+	}
+
+	private void deadlineEdited() {
+		AtomicBoolean dirty = calendarDirty;
+		if (dirty != null) dirty.set(true);
+	}
     
     public Signal(int id, String groupID, List<Integer> phaseTime, int offsetTime) {
     	this.ID = id;
@@ -90,6 +103,7 @@ public class Signal {
 		
 		this.state = targetPhase;
 		this.nextUpdateTick = ContextCreator.getCurrentTick() + (phaseDuration - phaseTimeTick);
+		deadlineEdited();
 		return true;
 	}
 	
@@ -101,6 +115,7 @@ public class Signal {
 		// Recalculate nextUpdateTick based on current state
 		this.phaseTick = validated;
 		this.nextUpdateTick = ContextCreator.getCurrentTick() + validated.get(this.state);
+		deadlineEdited();
 		return true;
 	}
 	
@@ -126,6 +141,7 @@ public class Signal {
 		phaseOffsetTick = Math.floorMod(phaseOffsetTick, phaseDuration);
 		
 		this.nextUpdateTick = ContextCreator.getCurrentTick() + (phaseDuration - phaseOffsetTick);
+		deadlineEdited();
 		return true;
 	}
 	
@@ -149,6 +165,7 @@ public class Signal {
 		tickOffset = Math.floorMod(tickOffset, phaseDuration);
 		
 		this.nextUpdateTick = ContextCreator.getCurrentTick() + (phaseDuration - tickOffset);
+		deadlineEdited();
 		return true;
 	}
 	
@@ -161,6 +178,7 @@ public class Signal {
 		this.state = state;
 		this.nextUpdateTick = nextUpdateTick;
 		this.phaseTick = validated;
+		deadlineEdited();
 	}
 	
 	private synchronized void initialization(List<Integer> phaseTime, int offsetTime) {

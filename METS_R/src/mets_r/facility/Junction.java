@@ -3,7 +3,7 @@ package mets_r.facility;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Map;
-import com.vividsolutions.jts.geom.Coordinate;
+import org.locationtech.jts.geom.Coordinate;
 
 import mets_r.ContextCreator;
 

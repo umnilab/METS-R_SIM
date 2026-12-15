@@ -3,7 +3,7 @@ package mets_r.data.output;
 import java.util.ArrayList;
 import java.util.List;
 
-import com.vividsolutions.jts.geom.Coordinate;
+import org.locationtech.jts.geom.Coordinate;
 
 import mets_r.mobility.ElectricBus;
 

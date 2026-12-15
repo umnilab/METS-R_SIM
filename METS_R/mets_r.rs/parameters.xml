@@ -1,5 +1,0 @@
-<parameters>
-
-	<parameter name="randomSeed" displayName="Default Random Seed" type="int" defaultValue="__NULL__" />
-
-</parameters>

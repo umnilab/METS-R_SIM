@@ -1,7 +1,8 @@
 package mets_r.data.output;
 
 class LinkSnapshot {
-	final String id; // Unique ID of the road
+	final int segmentId; // Internal ID also distinguishes connectors with no dictionary entry.
+	final String id;
 	final float speed; //Current time mean speed (unit meters/second)
 	final int nVehicles; //  number of vehicles currently on the road, including the downstream junction
 	final float energy;
@@ -9,8 +10,9 @@ class LinkSnapshot {
 	final int parkingCapacity;
 	final int parkedNum;
 
-	LinkSnapshot(String id, double speed, int nVehicles, double energy, int flow,
+	LinkSnapshot(int segmentId, String id, double speed, int nVehicles, double energy, int flow,
 			int parkingCapacity, int parkedNum) {
+		this.segmentId = segmentId;
 		this.id = id;
 		this.speed = (float) speed;
 		this.nVehicles = nVehicles;

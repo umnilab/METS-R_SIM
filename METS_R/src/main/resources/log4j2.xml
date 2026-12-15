@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Configuration>
+  <Appenders>
+    <Console name="Console">
+      <PatternLayout pattern="%r %d{ISO8601} %-5p %m%n"/>
+    </Console>
+    <!-- METS-R_HPC extracts startup durations from the first column. -->
+    <File name="Simulation" fileName="logs/mets_r.log" append="true">
+      <PatternLayout pattern="%r %d{ISO8601} %-5p %m%n"/>
+    </File>
+  </Appenders>
+  <Loggers>
+    <Logger name="mets_r" level="${sys:metsr.logLevel:-info}"/>
+    <Root level="warn">
+      <AppenderRef ref="Console"/>
+      <AppenderRef ref="Simulation"/>
+    </Root>
+  </Loggers>
+</Configuration>

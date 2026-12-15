@@ -1,0 +1,153 @@
+{
+  "scenario": "NYC 120 minutes, 0.2 s ticks, seed 42, 4000 taxis, 40 buses, 8 workers, no private demand, Kafka, networking or output writers",
+  "runtime": "Windows x64, Temurin 25.0.5.1, -Xms1g -Xmx8g",
+  "units": {
+    "wall": "elapsed seconds",
+    "cpu": "process CPU seconds",
+    "peakMiB": "peak working set MiB"
+  },
+  "trials": [
+    {
+      "trial": "new-a",
+      "exitCode": 0,
+      "wall": 31.371609199999998,
+      "cpu": 126.765625,
+      "peakMiB": 4728.76,
+      "movementSeconds": 20.3075853,
+      "buildSeconds": 10.7070084,
+      "samplingSeconds": 1.5780502,
+      "totalSeconds": 31.0145934
+    },
+    {
+      "trial": "base-a",
+      "exitCode": 0,
+      "wall": 38.5691171,
+      "cpu": 156.15625,
+      "peakMiB": 3800.35,
+      "movementSeconds": 27.7304772,
+      "buildSeconds": 10.5141528,
+      "samplingSeconds": 1.5482432,
+      "totalSeconds": 38.2446297
+    },
+    {
+      "trial": "base-b",
+      "exitCode": 0,
+      "wall": 38.7695046,
+      "cpu": 143.515625,
+      "peakMiB": 5544.34,
+      "movementSeconds": 27.5533044,
+      "buildSeconds": 10.810278,
+      "samplingSeconds": 1.5068726,
+      "totalSeconds": 38.3635823
+    },
+    {
+      "trial": "new-b",
+      "exitCode": 0,
+      "wall": 31.2082499,
+      "cpu": 134.203125,
+      "peakMiB": 4713.58,
+      "movementSeconds": 20.0260717,
+      "buildSeconds": 10.8654296,
+      "samplingSeconds": 1.6044713,
+      "totalSeconds": 30.891501
+    },
+    {
+      "trial": "new-c",
+      "exitCode": 0,
+      "wall": 29.766106999999998,
+      "cpu": 127.90625,
+      "peakMiB": 4630.83,
+      "movementSeconds": 18.4216554,
+      "buildSeconds": 11.0213241,
+      "samplingSeconds": 1.3968625,
+      "totalSeconds": 29.4429792
+    },
+    {
+      "trial": "base-c",
+      "exitCode": 0,
+      "wall": 39.4657669,
+      "cpu": 142.4375,
+      "peakMiB": 4824.55,
+      "movementSeconds": 28.161426,
+      "buildSeconds": 10.9637911,
+      "samplingSeconds": 1.6233088,
+      "totalSeconds": 39.125217
+    },
+    {
+      "trial": "base-d",
+      "exitCode": 0,
+      "wall": 39.0843298,
+      "cpu": 154.640625,
+      "peakMiB": 4698.75,
+      "movementSeconds": 28.0844532,
+      "buildSeconds": 10.6611609,
+      "samplingSeconds": 1.5494939,
+      "totalSeconds": 38.7456138
+    },
+    {
+      "trial": "new-d",
+      "exitCode": 0,
+      "wall": 28.354855699999998,
+      "cpu": 119.359375,
+      "peakMiB": 3804.87,
+      "movementSeconds": 17.4533449,
+      "buildSeconds": 10.5958154,
+      "samplingSeconds": 1.295777,
+      "totalSeconds": 28.04916
+    },
+    {
+      "trial": "new-e",
+      "exitCode": 0,
+      "wall": 28.280425899999997,
+      "cpu": 119.765625,
+      "peakMiB": 4685.88,
+      "movementSeconds": 17.6963253,
+      "buildSeconds": 10.252044,
+      "samplingSeconds": 1.365146,
+      "totalSeconds": 27.9483689
+    },
+    {
+      "trial": "base-e",
+      "exitCode": 0,
+      "wall": 38.917400799999996,
+      "cpu": 151.453125,
+      "peakMiB": 4803.56,
+      "movementSeconds": 28.3164251,
+      "buildSeconds": 10.3225923,
+      "samplingSeconds": 1.5839095,
+      "totalSeconds": 38.6390171
+    }
+  ],
+  "matched": {
+    "logicalTick": 36000,
+    "lastSampleTick": 35999,
+    "stopTick": 36000,
+    "seed": 42,
+    "taxiCount": 4000,
+    "busCount": 40,
+    "timedLaneID": -1,
+    "observedPermissionChanges": 0,
+    "snapshotSaved": false,
+    "snapshotRestored": false,
+    "taxiServedRequests": 470,
+    "busServedRequests": 27,
+    "peakSpeedMps": 40.50267694996096,
+    "vehiclePeakP50Mps": 0.0,
+    "vehiclePeakP95Mps": 35.47412279551248,
+    "roadVehicleSamples": 8158922,
+    "overLimitSamples": 209005,
+    "roundaboutEdgeCount": 293,
+    "roundaboutCompletedEpisodes": 393,
+    "roundaboutUnfinishedEpisodes": 1,
+    "roundaboutTravelMeanSeconds": 37.19949174928301,
+    "roundaboutTravelP50Seconds": 25.200000762939453,
+    "roundaboutTravelP95Seconds": 100.4000015258789,
+    "roundaboutPeakSpeedMps": 20.766500161325506,
+    "roundaboutVehicleSamples": 73195,
+    "roundaboutStoppedSamples": 29820
+  },
+  "sha256": {
+    "roundabout-limits.csv": "a25126c6c5672e008ed7a94624cea572b47887356fa0b90dfd104eba2c25d90a",
+    "roundabout-traversals.csv": "957f6c4ab331de2d3b392e5007ecb0262cc80956fcd6fbc79943f2b3cbdeae4f"
+  }
+}

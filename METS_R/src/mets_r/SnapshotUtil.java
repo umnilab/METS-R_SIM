@@ -10,7 +10,7 @@ import java.util.zip.*;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.reflect.TypeToken;
-import com.vividsolutions.jts.geom.Coordinate;
+import org.locationtech.jts.geom.Coordinate;
 
 import mets_r.communication.BSMDataStream;
 import mets_r.data.input.BackgroundTraffic;
@@ -119,6 +119,11 @@ public class SnapshotUtil {
 		if (base64 == null || base64.isEmpty()) return new Random();
 		try (ByteArrayInputStream bais = new ByteArrayInputStream(Base64.getDecoder().decode(base64));
 			 ObjectInputStream ois = new ObjectInputStream(bais)) {
+			ois.setObjectInputFilter(info -> {
+				if (info.serialClass() == null) return ObjectInputFilter.Status.UNDECIDED;
+				return info.serialClass() == Random.class
+						? ObjectInputFilter.Status.ALLOWED : ObjectInputFilter.Status.REJECTED;
+			});
 			return (Random) ois.readObject();
 		} catch (IOException | ClassNotFoundException e) {
 			ContextCreator.logger.error("Failed to deserialize Random: " + e.getMessage());
@@ -1515,8 +1520,6 @@ public class SnapshotUtil {
 			v.setRandomRelocate(deserializeRandom((String) vs.get("randRelocate")));
 			v.setRandomCarFollow(deserializeRandom((String) vs.get("randCarFollow")));
 
-			// Register vehicle in context
-			vc.add(v);
 			restoredVehicleMap.put(vID, v);
 
 			// Register in appropriate maps
@@ -1716,7 +1719,6 @@ public class SnapshotUtil {
 			v.setRandomRelocate(deserializeRandom((String) vs.get("randRelocate")));
 			v.setRandomCarFollow(deserializeRandom((String) vs.get("randCarFollow")));
 
-			vc.add(v);
 			restoredVehicleMap.put(vID, v);
 
 			if (v instanceof ElectricTaxi) {

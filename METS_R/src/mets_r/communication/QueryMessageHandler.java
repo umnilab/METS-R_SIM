@@ -12,12 +12,12 @@ import java.util.Random;
 
 import org.geotools.geometry.jts.JTS;
 import org.json.simple.JSONObject;
-import repast.simphony.space.graph.RepastEdge;
-import org.opengis.referencing.operation.TransformException;
+import mets_r.routing.RoadEdge;
+import org.geotools.api.referencing.operation.TransformException;
 
 import com.google.gson.Gson;
 import com.google.gson.reflect.TypeToken;
-import com.vividsolutions.jts.geom.Coordinate;
+import org.locationtech.jts.geom.Coordinate;
 
 import mets_r.ContextCreator;
 import mets_r.GlobalVariables;
@@ -1875,7 +1875,7 @@ public class QueryMessageHandler extends MessageHandler {
 		if (node1 == null || node2 == null) {
 			return fallback;
 		}
-		RepastEdge<Node> edge = ContextCreator.getRoadNetwork().getEdge(node1, node2);
+		RoadEdge<Node> edge = ContextCreator.getRoadNetwork().getEdge(node1, node2);
 		return edge == null ? fallback : finiteDouble(edge.getWeight(), fallback);
 	}
 

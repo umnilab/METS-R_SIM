@@ -3,6 +3,8 @@ package mets_r.communication;
 import java.io.IOException;
 
 import org.eclipse.jetty.websocket.api.Session;
+import org.eclipse.jetty.websocket.api.Callback;
+import java.util.concurrent.CompletionException;
 
 public abstract class MessageSender {
 	protected int count; // Number of received messages
@@ -16,13 +18,17 @@ public abstract class MessageSender {
 			throw new IOException("Socket session is not open.");
 		}
 		synchronized (session) {
-			// Jetty's blocking RemoteEndpoint allows only one pending write per
+			// Serialize writes to allow only one pending write per
 			// session, while METS-R can send replies and step notifications from
 			// different threads.
 			if (!session.isOpen()) {
 				throw new IOException("Socket session is not open.");
 			}
-			session.getRemote().sendString(message);
+			try {
+				Callback.Completable.with(callback -> session.sendText(message, callback)).join();
+			} catch (CompletionException failure) {
+				throw new IOException("WebSocket write failed", failure.getCause());
+			}
 			count ++;
 		}
 	}

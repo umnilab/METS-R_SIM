@@ -1,11 +1,12 @@
 package mets_r.communication;
 
 import java.io.IOException;
-import java.net.InetAddress;
+import java.time.Duration;
+import org.eclipse.jetty.websocket.api.Callback;
 
 import org.eclipse.jetty.websocket.api.Session;
 import org.eclipse.jetty.websocket.api.annotations.OnWebSocketClose;
-import org.eclipse.jetty.websocket.api.annotations.OnWebSocketConnect;
+import org.eclipse.jetty.websocket.api.annotations.OnWebSocketOpen;
 import org.eclipse.jetty.websocket.api.annotations.OnWebSocketError;
 import org.eclipse.jetty.websocket.api.annotations.OnWebSocketMessage;
 import org.eclipse.jetty.websocket.api.annotations.WebSocket;
@@ -23,8 +24,7 @@ public class Connection {
 	private int id;
 	private static int COUNTER = 0;
 
-	private Session session;
-	private InetAddress ip;
+	private volatile Session session;
 	private QueryMessageHandler queryHandler;
 	private StepMessageSender stepSender;
 	private AnswerMessageSender answerSender;
@@ -39,10 +39,12 @@ public class Connection {
 
 	@OnWebSocketClose
 	public void onClose(int statusCode, String reason) {
-		ConnectionManager.activeSession = null;
+		synchronized (Connection.class) {
+			if (ContextCreator.connection == this) ContextCreator.connection = null;
+			this.session = null;
+		}
+		ContextCreator.connectionChanged();
 		ContextCreator.logger.info(statusCode + ": " + reason);
-		ContextCreator.connection = null;
-		this.session = null;
 	}
 
 	@OnWebSocketError
@@ -50,26 +52,25 @@ public class Connection {
 		ContextCreator.logger.info(this.id + "-ERR " + t.getMessage());
 	}
 
-	@OnWebSocketConnect
+	@OnWebSocketOpen
 	public void onConnect(Session session) {
 		if (session == null) return;
-		session.setIdleTimeout(0);
-
-		if (ConnectionManager.activeSession == null) {
-			ConnectionManager.activeSession = session;
-		} else {
-			session.close(4000, "Only one connection allowed");
-			return;
+		session.setIdleTimeout(Duration.ZERO);
+		synchronized (Connection.class) {
+			if (ContextCreator.connection != null) {
+				session.close(4000, "Only one connection allowed", Callback.NOOP);
+				return;
+			}
+			this.session = session;
+			ContextCreator.connection = this;
 		}
-
-		this.ip = session.getRemoteAddress().getAddress();
-		ContextCreator.logger.info("Connected to " + this.ip.toString() + ".");
-		this.session = session;
-		ContextCreator.connection = this;
+		ContextCreator.connectionChanged();
+		ContextCreator.logger.info("Connected to " + session.getRemoteSocketAddress());
 	}
 
 	@OnWebSocketMessage
 	public void onMessage(String message) {
+		if (session == null) return;
 		if (ContextCreator.logger.isDebugEnabled()) {
 			ContextCreator.logger.debug("Received message " + message);
 		}
@@ -105,6 +106,8 @@ public class Connection {
 				sendHandlerResponse(category, operation, answer);
 			} else if ("CTRL".equals(category)) {
 				String answer = ContextCreator.controlHandler.handleMessage(operation, jsonMsg);
+				// The simulation thread acknowledges shutdown after output is flushed.
+				if ("end".equals(operation)) return;
 				sendHandlerResponse(category, operation, answer);
 				if (answer != null && shouldSendStepAfterControl(operation, answer)) {
 					sendStepPayload(ContextCreator.getCurrentTick());
@@ -201,10 +204,14 @@ public class Connection {
 	}
 
 	public void sendStopMessage() {
+		Session current = session;
+		if (current == null || !current.isOpen()) return;
 		try {
-			answerSender.sendStopMessage(session);
-		} catch (IOException e) {
-			e.printStackTrace();
+			answerSender.sendStopMessage(current);
+			Callback.Completable.with(cb -> current.close(1000, "Simulation ended", cb))
+					.orTimeout(2, java.util.concurrent.TimeUnit.SECONDS).join();
+		} catch (IOException | java.util.concurrent.CompletionException e) {
+			ContextCreator.logger.warn("Connection closed while sending shutdown acknowledgement", e);
 		}
 	}
 }

@@ -2,3 +2,6 @@
 *.class
 *.DS_Store
 /build/
+/.mvn/java-home.txt
+__pycache__/
+/METS_R/data/IN

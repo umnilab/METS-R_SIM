@@ -1,4 +1,9 @@
 /bin/
+/target/
+/.classpath
+/.project
+/.settings/
+/.metadata/
 /agg_output/
 /trajectory_output/
 /logs/

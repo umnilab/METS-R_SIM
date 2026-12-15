@@ -1,0 +1,82 @@
+METS-R SIM third-party notices
+=============================
+
+METS-R SIM is developed by UMNILAB. See LICENSE for the scope of CC BY 4.0.
+The simulator uses separate, unmodified Java libraries. Their authors retain
+their copyrights. Each library is distributed under its own terms.
+
+How to find the notices
+-----------------------
+
+Run the Maven wrapper with clean verify. The distribution contains this file
+in METS_R/target/legal/ or /opt/metsr/legal/ in the Docker image.
+
+  dependencies.txt   Direct and transitive runtime artifacts, versions and
+                     license names from Maven metadata and reviewed overrides.
+  embedded/          License, notice and attribution files extracted from
+                     individual JARs, grouped by artifact and version.
+  licenses/          Supplemental copyright notices and license texts.
+  sources/           Source JARs for GeoTools, Eclipse EMF, Jakarta Annotations
+                     and JGraphT, plus the jgridshift-core source ZIP.
+
+The dependencies.txt inventory describes the actual build. A slash between
+license names lists declarations, which may apply to different parts of a
+library. Consult the individual notices for the applicable terms. Upstream
+notices may describe optional components absent from this distribution.
+Original notices remain in the JARs under lib/. The Temurin runtime in the
+container has its own notices under $JAVA_HOME/legal/.
+
+Component information
+---------------------
+
+Apache-licensed components include Apache Commons, Kafka, Log4j, XML Commons
+Resolver, API Guardian, Eclipse ImageN, EJML, Error Prone annotations, Gson,
+Jackson, Jakarta Inject, jheaps, json-simple, OpenCSV, LZ4 Java and Snappy
+Java. See licenses/Apache-2.0.txt, embedded/ and licenses/components/ for
+additional terms. This product includes software developed by the Apache
+Software Foundation (https://www.apache.org/).
+
+  XML Commons Resolver 1.2 has no license declaration in its published POM.
+  licenses/XML-Commons-Resolver-1.2-NOTICE.txt is NOTICE-resolver.txt from
+  https://archive.apache.org/dist/xml/commons/binaries/xml-commons-resolver-1.2.zip
+
+  Eclipse ImageN
+  https://github.com/eclipse-imagen/imagen/blob/0.9.4/LICENSE.md
+
+  Eclipse Jetty is available under Apache-2.0 or EPL-2.0. The Jetty notice
+  includes additional attributions, including UnixCrypt.
+  https://github.com/jetty/jetty.project/blob/jetty-12.1.16/NOTICE.txt
+  See licenses/Jetty-12.1.16-NOTICE.txt.
+
+  Each Eclipse EMF 2.15.0 POM lists EPL 1.0. The corresponding about.html
+  files in embedded/ identify EPL 2.0 and include additional terms. Both
+  EPL texts are in licenses/. The Jakarta Annotations notice and license
+  are under embedded/jakarta.annotation-api-1.3.4-jar/META-INF/.
+
+GeoTools, EPSG data, HSQLDB and coordinate transforms
+
+  See licenses/GeoTools-35.3-NOTICES.md for library sources and build files,
+  LGPL 2.1, the LGPL 3.0 or later portions of GeometrySmoother, and separate
+  EPSG, OGC, W3C, BSD and other notices. The International Association of
+  Oil & Gas Producers owns the EPSG Geodetic Parameter Dataset.
+
+  HSQLDB and Hypersonic SQL copyright notices and terms are in
+  embedded/hsqldb-2.7.4-jar/META-INF/hsqldb_lic.txt and hypersonic_lic.txt.
+
+  jgridshift-core 1.3 has no license declaration in the published POM.
+  See licenses/components/jgridshift-core-1.3.txt and licenses/LGPL-2.1.txt.
+  sources/jgridshift-core-1.3-sources.zip contains the four core Java sources,
+  the parent and core POMs and lgpl.txt, copied unchanged from
+  https://github.com/geosolutions-it/jgridshift/tree/dc0cc5768341a0f4c125cb6a0c5f0ac4a0ea1e15
+
+Additional notices
+
+  licenses/components/ includes GeographicLib, JGraphT, jheaps, JTS (including
+  the Eclipse Distribution License), RE2/J, LZ4 Java, Snappy Java, Zstandard
+  JNI, and the units libraries. See units-of-measurement.txt for Indriya,
+  SI Quantity, SI Units, Systems Common, Unit API and UOM Lib Common. SLF4J's
+  MIT terms are in the license supplied with slf4j-api.
+
+  The common Apache and Eclipse license texts are reproduced from
+  https://github.com/spdx/license-list-data/tree/main/text
+  under the identifiers Apache-2.0, EPL-1.0 and EPL-2.0.

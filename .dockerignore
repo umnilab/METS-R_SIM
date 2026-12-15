@@ -1,0 +1,4 @@
+**
+!METS_R/target/mets-r.jar
+!METS_R/target/lib/*.jar
+!METS_R/target/legal/**

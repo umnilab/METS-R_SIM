@@ -16,12 +16,12 @@ import java.util.Set;
 
 import org.geotools.geometry.jts.JTS;
 import org.json.simple.JSONObject;
-import org.opengis.referencing.operation.TransformException;
+import org.geotools.api.referencing.operation.TransformException;
 
 import com.google.gson.Gson;
 import com.google.gson.reflect.TypeToken;
-import com.vividsolutions.jts.geom.Coordinate;
-import com.vividsolutions.jts.geom.GeometryFactory;
+import org.locationtech.jts.geom.Coordinate;
+import org.locationtech.jts.geom.GeometryFactory;
 
 import mets_r.ContextCreator;
 import mets_r.GlobalVariables;
@@ -126,10 +126,10 @@ public class ControlMessageHandler extends MessageHandler {
 		// =============================================================
 		// Traffic signals
 		// =============================================================
-		messageHandlers.put("updateSignal", this::updateSignal);
-		messageHandlers.put("updateSignalTiming", this::updateSignalTiming);
-		messageHandlers.put("setSignalPhasePlan", this::setSignalPhasePlan);
-		messageHandlers.put("setSignalPhasePlanTicks", this::setSignalPhasePlanTicks);
+		messageHandlers.put("updateSignal", atBoundary(this::updateSignal));
+		messageHandlers.put("updateSignalTiming", atBoundary(this::updateSignalTiming));
+		messageHandlers.put("setSignalPhasePlan", atBoundary(this::setSignalPhasePlan));
+		messageHandlers.put("setSignalPhasePlanTicks", atBoundary(this::setSignalPhasePlanTicks));
 
 		// =============================================================
 		// Charging
@@ -174,14 +174,29 @@ public class ControlMessageHandler extends MessageHandler {
 		// =============================================================
 		// Dynamic infrastructure & fleet additions / removals
 		// =============================================================
-		messageHandlers.put("addZone", this::addZone);
-		messageHandlers.put("addRoads", this::addRoads);
-		messageHandlers.put("removeZone", this::removeZone);
-		messageHandlers.put("removeRoad", this::removeRoad);
-		messageHandlers.put("addChargingStation", this::addChargingStation);
-		messageHandlers.put("removeChargingStation", this::removeChargingStation);
+		messageHandlers.put("addZone", atBoundary(this::addZone));
+		messageHandlers.put("addRoads", atBoundary(this::addRoads));
+		messageHandlers.put("removeZone", atBoundary(this::removeZone));
+		messageHandlers.put("removeRoad", atBoundary(this::removeRoad));
+		messageHandlers.put("addChargingStation", atBoundary(this::addChargingStation));
+		messageHandlers.put("removeChargingStation", atBoundary(this::removeChargingStation));
 		messageHandlers.put("addTaxi", this::addTaxi);
 		messageHandlers.put("addBus", this::addBus);
+	}
+
+	// Change topology and signal deadlines between ticks, while road workers are idle.
+	private static CustomizableHandler atBoundary(CustomizableHandler handler) {
+		return message -> {
+			try {
+				return ContextCreator.runAtStepBoundary(() -> handler.handle(message));
+			} catch (Exception failure) {
+				ContextCreator.logger.error("Could not apply control at a tick boundary", failure);
+				HashMap<String, Object> response = new HashMap<>();
+				response.put("status", "error");
+				response.put("message", failure.getMessage());
+				return response;
+			}
+		};
 	}
 
 	public String handleMessage(String msgType, JSONObject jsonMsg) {
@@ -264,25 +279,14 @@ public class ControlMessageHandler extends MessageHandler {
 	// =============================================================
 
 	/**
-	* Reset the simulation back to its initial loaded state, cancelling
-	* every scheduled action and re-running the seed-and-load pipeline.
-	* Uses the deferred variant of reset to avoid leaking on-deck recurring
-	* actions that would otherwise fire on stale targets after the reset.
+	* Restore the initial state at a safe tick boundary.
 	*/
 	private HashMap<String, Object> resetSim(JSONObject jsonMsg) {
 		HashMap<String, Object> jsonAns = new HashMap<String, Object>();
 
 		try {
-			// Use the deferred variant so the scheduler has fully completed
-			// the current tick (every recurring action rescheduled into the
-			// main queue) before we attempt to remove them. This eliminates
-			// the on-deck-queue leak that previously left ~5 recurring
-			// actions per reset firing on stale targets, which both pinned
-			// per-run heap state and inflated trip-completion counts across
-			// successive resets.
 			ContextCreator.deferredReset();
 			jsonAns.put("status", "ok");
-			jsonAns.put("tick", ContextCreator.getCurrentTick());
 			jsonAns.put("tick", ContextCreator.getCurrentTick());
 		}
 		catch (Exception e) {
@@ -348,8 +352,7 @@ public class ControlMessageHandler extends MessageHandler {
 
 	/**
 	* Reload simulation state from a previously-saved zip archive,
-	* replacing the current run. Uses the deferred variant of load for
-	* the same on-deck-queue rationale as {@link #resetSim}.
+	* replacing the current run at a safe tick boundary.
 	*
 	* <p>Input DATA: {@code {"path": "<zip file path>", "reloadNetwork": false}}.
 	*/
@@ -371,15 +374,10 @@ public class ControlMessageHandler extends MessageHandler {
 					jsonAns.put("message", "Missing 'path' in DATA");
 					jsonAns.put("status", "error");
 				} else {
-					// Use the deferred variant so the scheduler has fully
-					// completed the current tick (every recurring action
-					// rescheduled into the main queue) before rebuildForLoad
-					// removes them. Same on-deck-queue rationale as reset.
 					jsonAns.put("path", zipPath);
 					jsonAns.put("reloadNetwork", reloadNetwork);
 					if (ContextCreator.deferredLoad(zipPath, reloadNetwork)) {
 						jsonAns.put("status", "ok");
-						jsonAns.put("tick", ContextCreator.getCurrentTick());
 						jsonAns.put("tick", ContextCreator.getCurrentTick());
 						jsonAns.put("fastLoad", SnapshotUtil.wasLastLoadFastRestore());
 					} else {
@@ -4932,9 +4930,7 @@ public class ControlMessageHandler extends MessageHandler {
 			// to the nearest real zone via spatial search.
 			if (metaZonePresent && !jsonData.isEmpty()) {
 				Zone metaZone = zoneContext.get(0);
-				if (GlobalVariables.MULTI_THREADING && ContextCreator.partitioner != null) {
-					ContextCreator.partitioner.removeZone(metaZone);
-				}
+				ContextCreator.unscheduleZone(metaZone);
 				zoneContext.remove(0);
 				ContextCreator.getVehicleContext().removeZoneMaps(0);
 				ContextCreator.getCityContext().refreshRoadZoneAssignment();
@@ -5288,8 +5284,8 @@ public class ControlMessageHandler extends MessageHandler {
 				ContextCreator.getCityContext().registerAddedRoad(road, upstreamRoads, downstreamRoads,
 						controlModeValueOrNull(p.upstreamControlMode),
 						controlModeValueOrNull(p.downstreamControlMode));
+				ContextCreator.roadTopologyChanged();
 				updateFacilitiesAfterRoadAddition(road);
-				ContextCreator.scheduleNewRoad(road);
 
 				record.put("internalRoadId", road.getID());
 				record.put("internalLaneIds", laneIDs);
@@ -5368,9 +5364,7 @@ public class ControlMessageHandler extends MessageHandler {
 				}
 
 				ContextCreator.getZoneContext().HUB_INDEXES.remove(Integer.valueOf(zoneId));
-				if (GlobalVariables.MULTI_THREADING && ContextCreator.partitioner != null) {
-					ContextCreator.partitioner.removeZone(zone);
-				}
+				ContextCreator.unscheduleZone(zone);
 				ContextCreator.getZoneContext().remove(zoneId);
 				ContextCreator.getVehicleContext().removeZoneMaps(zoneId);
 
@@ -5435,6 +5429,7 @@ public class ControlMessageHandler extends MessageHandler {
 				removeRoadLanes(road);
 				ContextCreator.getRoadContext().remove(road.getID());
 				ContextCreator.getRoadContext().rebuildConnectorTopology();
+				ContextCreator.roadTopologyChanged();
 				updateFacilitiesAfterRoadRemoval(road);
 				RouteContext.createRoute();
 
@@ -5492,9 +5487,7 @@ public class ControlMessageHandler extends MessageHandler {
 					continue;
 				}
 
-				if (GlobalVariables.MULTI_THREADING && ContextCreator.partitioner != null) {
-					ContextCreator.partitioner.removeChargingStation(cs);
-				}
+				ContextCreator.unscheduleChargingStation(cs);
 				ContextCreator.getChargingStationContext().remove(chargingStationId);
 				record.put("status", "ok");
 				jsonData.add(record);
@@ -6318,7 +6311,6 @@ public class ControlMessageHandler extends MessageHandler {
 				for (int i = 0; i < req.vehicleCount; i++) {
 					ElectricTaxi v = new ElectricTaxi(req.resolvedLength());
 					req.applyTo(v);
-					ContextCreator.getVehicleContext().add(v);
 					v.initializePlan(req.zoneId, departureRoadID, (int) ContextCreator.getCurrentTick());
 					v.getParked(zone);
 					v.setCurrentZone(req.zoneId);
@@ -6418,7 +6410,6 @@ public class ControlMessageHandler extends MessageHandler {
 					req.applyTo(b);
 					if (req.serviceType != null) b.setServiceType(ElectricBus.ServiceType.valueOf(req.serviceType));
 					b.addPlan(startZone.getID(), startZone.getClosestRoad(false), ContextCreator.getCurrentTick());
-					ContextCreator.getVehicleContext().add(b);
 					b.setCurrentCoord(startZone.getCoord());
 					b.addPlan(startZone.getID(), startZone.getClosestRoad(false), ContextCreator.getCurrentTick());
 					b.setNextPlan();

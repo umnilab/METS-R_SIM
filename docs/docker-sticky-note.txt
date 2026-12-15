@@ -1,0 +1,14 @@
+METS-R SIM | Automatic Docker deployment
+
+Merge to master in umnilab/METS-R_SIM. GitHub Actions tests Java 25/27 and HPC, then publishes to GHCR.
+Check Actions > Build and publish METS-R SIM > publish.
+
+Once, in METS-R_HPC with both repos side by side
+git apply ../METS-R_SIM/integration/METS-R_HPC/simulation_launch.patch
+Make the package public or log in to ghcr.io on each HPC host.
+
+In PowerShell before launching HPC
+$env:METSR_DOCKER_IMAGE = 'ghcr.io/umnilab/mets-r_sim:java25'
+
+New jobs pull the verified image unless docker_image overrides it.
+To pin or roll back, use the full image@sha256 digest from a previous Actions summary.

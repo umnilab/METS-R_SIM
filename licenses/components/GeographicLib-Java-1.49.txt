@@ -1,0 +1,56 @@
+GeographicLib-Java-1.49
+
+https://repo.maven.apache.org/maven2/net/sf/geographiclib/GeographicLib-Java/1.49/GeographicLib-Java-1.49-sources.jar
+
+Accumulator.java, Constants.java, GeodesicData.java, GeographicErr.java,
+Pair.java, PolygonResult.java
+Copyright (c) Charles Karney (2013) <charles@karney.com> and licensed
+under the MIT/X11 License.  For more information, see
+https://geographiclib.sourceforge.io/
+
+GeoMath.java, Geodesic.java, GeodesicLine.java, PolygonArea.java
+Copyright (c) Charles Karney (2013-2017) <charles@karney.com> and licensed
+under the MIT/X11 License.  For more information, see
+https://geographiclib.sourceforge.io/
+
+GnomonicData.java
+Copyright (c) BMW Car IT GmbH (2014-2016) <sebastian.mattheis@bmw-carit.de>
+and licensed under the MIT/X11 License. For more information, see
+https://geographiclib.sourceforge.io/
+
+Gnomonic.java
+Copyright (c) BMW Car IT GmbH (2014-2017) <sebastian.mattheis@bmw-carit.de>
+and licensed under the MIT/X11 License. For more information, see
+https://geographiclib.sourceforge.io/
+
+GeodesicMask.java
+Copyright (c) Charles Karney (2013-2014) <charles@karney.com> and licensed
+under the MIT/X11 License.  For more information, see
+https://geographiclib.sourceforge.io/
+
+https://github.com/geographiclib/geographiclib/blob/v1.49/LICENSE.txt
+
+The MIT License (MIT); this license applies to GeographicLib,
+versions 1.12 and later.
+
+Copyright (c) 2008-2017, Charles Karney
+
+Permission is hereby granted, free of charge, to any person
+obtaining a copy of this software and associated documentation
+files (the "Software"), to deal in the Software without
+restriction, including without limitation the rights to use, copy,
+modify, merge, publish, distribute, sublicense, and/or sell copies
+of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT.  IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
