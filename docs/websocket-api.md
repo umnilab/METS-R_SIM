@@ -32,9 +32,6 @@ Selectors and input aliases still work, including explicit distance threshold in
 ### Vehicle timing and distance
 
 Use `pos_ref` to choose the vehicle point represented by a pose or a distance.
-The `ready` and `capabilities` messages list supported values in
-`positionReferences`. Clients can check this list before sending a control
-to older servers that silently assume the front bumper.
 
 For a 4 m vehicle facing east on a level 100 m lane, with its front 10 m
 from the entrance, the same vehicle has the following three representations.
@@ -79,8 +76,7 @@ bumper. The second record overrides the request default.
 
 For dispatch and snapshot coordinates, include `"coordinates"` in `fields`.
 Unknown references and mismatched list sizes are errors. A snapshot request
-validates its references before advancing the clock. Existing records using
-`positionReference` are accepted. Responses use `pos_ref`.
+validates its references before advancing the clock. Responses use `pos_ref`.
 
 For a digital twin coordinate teleport, supply the target `bearing` in degrees
 clockwise from north or omit it to use the existing vehicle heading. Segment

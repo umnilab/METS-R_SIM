@@ -14,7 +14,7 @@ import mets_r.mobility.ElectricVehicle;
 
 public class MessageClass{
 	static class PositionOptions {
-		@SerializedName(value = "pos_ref", alternate = {"posRef", "positionReference", "position_reference"})
+		@SerializedName("pos_ref")
 		String posRef;
 	}
 

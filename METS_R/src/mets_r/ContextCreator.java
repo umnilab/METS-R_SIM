@@ -24,7 +24,6 @@ import mets_r.communication.Connection;
 import mets_r.communication.ConnectionManager;
 import mets_r.communication.ControlMessageHandler;
 import mets_r.communication.KafkaDataStreamProducer;
-import mets_r.communication.PositionReference;
 import mets_r.communication.StepMessageHandler;
 import mets_r.communication.SimulationEventJournal;
 import mets_r.data.input.BackgroundTraffic;
@@ -242,7 +241,6 @@ public class ContextCreator {
 				&& !GlobalVariables.ENABLE_METRICS_DISPLAY && !GlobalVariables.DEBUG_NETWORK
 				&& !logger.isDebugEnabled();
 		capabilities.put("headless", headless);
-		capabilities.put("positionReferences", PositionReference.WIRE_VALUES);
 		capabilities.put("networkEnabled", GlobalVariables.ENABLE_NETWORK);
 		capabilities.put("synchronized", GlobalVariables.SYNCHRONIZED);
 		capabilities.put("v2x", kafkaManager != null);

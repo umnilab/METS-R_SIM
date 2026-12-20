@@ -380,7 +380,7 @@ class VehiclePositionTest {
 		return data.get(0).getAsJsonObject();
 	}
 
-	private static final String PROJECT = ",\"positionReference\":\"frontBumper\",\"segmentResolution\":\"routeProjection\"";
+	private static final String PROJECT = ",\"pos_ref\":\"frontBumper\",\"segmentResolution\":\"routeProjection\"";
 
 	@SuppressWarnings("unchecked")
 	private static JsonObject message(boolean control, String operation, String data) {
@@ -421,11 +421,8 @@ class VehiclePositionTest {
 
 	@Test
 	@SuppressWarnings("unchecked")
-	void routeQueryHonorsTheAdvertisedReferencesWithoutChangingTheRoute() {
+	void routeQueryHonorsPositionReferencesWithoutChangingTheRoute() {
 		routedCar(connectTo(100).getRoad());
-		var capabilities = message(false, "capabilities", "{}");
-		assertEquals(JsonParser.parseString("[\"frontBumper\",\"center\",\"rearBumper\"]"),
-				capabilities.get("positionReferences"));
 		JSONObject request = new JSONObject();
 		request.put("pos_ref", "rearBumper");
 		request.put("data", """

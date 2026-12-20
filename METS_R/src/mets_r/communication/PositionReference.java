@@ -10,12 +10,8 @@ import org.locationtech.jts.geom.Coordinate;
 import mets_r.mobility.Vehicle;
 
 /** API reference point on a rigid vehicle. Simulation state always uses its front. */
-public enum PositionReference {
+enum PositionReference {
 	FRONT("frontBumper", 0.0), CENTER("center", 0.5), REAR("rearBumper", 1.0);
-
-	/** Negotiated at connection time so clients can reject unsupported references. */
-	public static final List<String> WIRE_VALUES = java.util.Arrays.stream(values())
-			.map(ref -> ref.name).toList();
 
 	final String name;
 	private final double fraction;
