@@ -418,7 +418,7 @@ public class ControlMessageHandler extends MessageHandler {
 		}
 		String[] advanceKeys = { "commandId", "startTick", "tickCount",
 				"taxiIds", "fields", "includeDetails", "futureSupplyThresholds",
-				"eventCursor", "timeoutMs" };
+				"eventCursor", "timeoutMs", "pos_ref" };
 		for (String key : advanceKeys) {
 			if (!data.containsKey(key) && jsonMsg.containsKey(key)) data.put(key, jsonMsg.get(key));
 		}
@@ -426,6 +426,12 @@ public class ControlMessageHandler extends MessageHandler {
 		String commandID = data.get("commandId") == null ? null : String.valueOf(data.get("commandId"));
 		if (commandID == null || commandID.trim().isEmpty()) {
 			return advanceError(null, "commandId is required");
+		}
+		List<PositionReference> references;
+		try {
+			references = PositionReference.batch(data, integerList(data.get("taxiIds")).size());
+		} catch (IllegalArgumentException ex) {
+			return advanceError(commandID, ex.getMessage());
 		}
 		if (!GlobalVariables.SYNCHRONIZED) {
 			return advanceError(commandID, "advanceAndSnapshot requires SYNCHRONIZED=true");
@@ -439,7 +445,8 @@ public class ControlMessageHandler extends MessageHandler {
 		String fingerprint = String.valueOf(startingTick) + '|' + numberOfTicks + '|'
 				+ String.valueOf(data.get("taxiIds")) + '|' + String.valueOf(requestedFields)
 				+ '|' + String.valueOf(data.get("includeDetails"))
-				+ '|' + String.valueOf(data.get("futureSupplyThresholds")) + '|' + eventCursor;
+				+ '|' + String.valueOf(data.get("futureSupplyThresholds")) + '|' + eventCursor
+				+ '|' + references;
 
 		synchronized (this.advanceCommandLock) {
 			long epoch = ContextCreator.getRunEpoch();
@@ -472,7 +479,7 @@ public class ControlMessageHandler extends MessageHandler {
 				return timeout;
 			}
 
-			HashMap<String, Object> response = buildAdvanceSnapshot(commandID, command, data, eventCursor);
+			HashMap<String, Object> response = buildAdvanceSnapshot(commandID, command, data, eventCursor, references);
 			command.response = response;
 			trimCompletedAdvanceCommands();
 			return new HashMap<String, Object>(response);
@@ -480,7 +487,7 @@ public class ControlMessageHandler extends MessageHandler {
 	}
 
 	private HashMap<String, Object> buildAdvanceSnapshot(String commandID, AdvanceCommandRecord command,
-			Map<String, Object> data, long eventCursor) {
+			Map<String, Object> data, long eventCursor, List<PositionReference> references) {
 		HashMap<String, Object> response = new HashMap<String, Object>();
 		response.put("status", "ok");
 		response.put("commandId", commandID);
@@ -499,7 +506,7 @@ public class ControlMessageHandler extends MessageHandler {
 			if (taxi == null) {
 				taxiRecord.put("status", "error");
 			} else {
-				addDispatchResponseFields(taxiRecord, taxi, fields);
+				addDispatchResponseFields(taxiRecord, taxi, fields, references.get(taxis.size()));
 				taxiRecord.put("status", "ok");
 			}
 			taxis.add(taxiRecord);
@@ -649,7 +656,7 @@ public class ControlMessageHandler extends MessageHandler {
 	}
 
 	private HashMap<String, Object> coSimTakeoverBlockedRecord(
-			String roadId, Road road, String detail, boolean retryable) {
+			String roadId, Road road, String detail, boolean retryable, PositionReference ref) {
 		HashMap<String, Object> record = new HashMap<String, Object>();
 		record.put("roadId", roadId);
 		record.put("status", "error");
@@ -673,7 +680,8 @@ public class ControlMessageHandler extends MessageHandler {
 					record.put("internalLaneId", lane.getID());
 					record.put("laneLength", lane.getLength());
 				}
-				record.put("distance", vehicle.getDistanceToNextJunction());
+				record.put("pos_ref", ref.name);
+				record.put("distance", vehicle.getDistanceToNextJunction() + ref.offset(vehicle));
 				break;
 			}
 			vehicle = vehicle.macroTrailing();
@@ -683,6 +691,14 @@ public class ControlMessageHandler extends MessageHandler {
 
 	private synchronized HashMap<String, Object> setCoSimRoad(JSONObject jsonMsg) {
 		HashMap<String, Object> jsonAns = new HashMap<String, Object>();
+		PositionReference ref;
+		try {
+			ref = PositionReference.of(jsonMsg, null);
+		} catch (IllegalArgumentException ex) {
+			jsonAns.put("status", "error");
+			jsonAns.put("message", ex.getMessage());
+			return jsonAns;
+		}
 		if(!jsonMsg.containsKey("data")) {
 			jsonAns.put("message", "No DATA field found in the control message");
 			jsonAns.put("status", "error");
@@ -707,14 +723,14 @@ public class ControlMessageHandler extends MessageHandler {
 										+ " cannot enter COSIM control yet: " + blockedReason;
 								ContextCreator.logger.debug(detail);
 								jsonData.add(coSimTakeoverBlockedRecord(
-										roadId, r, detail, retryable));
+										roadId, r, detail, retryable, ref));
 								continue;
 							}
 							r.setControlType(Road.COSIM);
 						}
 						if (r.getControlType() != Road.COSIM) {
 							String detail = "Road " + roadId + " did not accept COSIM control";
-							jsonData.add(coSimTakeoverBlockedRecord(roadId, r, detail, false));
+							jsonData.add(coSimTakeoverBlockedRecord(roadId, r, detail, false, ref));
 							continue;
 						}
 						// Publish bridge ownership only after the road accepts the takeover.
@@ -1063,13 +1079,21 @@ public class ControlMessageHandler extends MessageHandler {
 						continue;
 					}
 
-					// Assign trips
-					if (v == null) {
+					// A controlled origin was requested by ID. Refuse an impossible
+					// spawn before registration instead of silently changing its road.
+					boolean newVehicle = v == null;
+					if (newVehicle) {
 						v = new ElectricVehicle(Vehicle.EV,
 								Vehicle.NONE_OF_THE_ABOVE, vehIDVehTypeOrigDest.resolvedLength());
 						vehIDVehTypeOrigDest.applyTo(v);
-						ContextCreator.getVehicleContext().registerPrivateEV(vehicleId, v);
 					}
+					if (originRoad.getControlType() == Road.COSIM && !v.isOnRoad()
+							&& !v.hasPendingRecovery() && !v.hasViableDepartureLane(originRoad)) {
+						jsonData.add(coSimTeleportFailure(vehicleId, "NO_DEPARTURE_LANE",
+								"No usable lane on the controlled origin fits the vehicle"));
+						continue;
+					}
+					if (newVehicle) ContextCreator.getVehicleContext().registerPrivateEV(vehicleId, v);
 					v.initializePlan(originZoneID, originRoad.getID(), (int) ContextCreator.getCurrentTick());
 					v.addPlan(destZoneID, destRoad.getID(), (int) ContextCreator.getNextTick());
 					v.setNextPlan();
@@ -1105,15 +1129,15 @@ public class ControlMessageHandler extends MessageHandler {
 	 *
 	 * <ul>
 	 * <li>{@code {vehicleId, isPrivate, positionType:"coordinate", x, y,
-	 * z?, transformCoordinates?}} searches native roads and connectors.</li>
+	 * z?, bearing?, pos_ref?, transformCoordinates?}} searches native roads and connectors.</li>
 	 * <li>{@code {vehicleId, isPrivate, positionType:"segment", segmentId,
-	 * distanceToSegmentEnd, laneIndex?}} uses an exact physical road and lane.</li>
+	 * distanceToSegmentEnd, pos_ref?, laneIndex?}} uses an exact physical road and lane.</li>
 	 * <li>A connector segment uses {@code connectorPathId?} instead of
 	 * {@code laneIndex}; a single path, current path, or segment alias may infer it.</li>
 	 * </ul>
 	 *
-	 * The distance is measured upstream from the segment end and is clamped to its
-	 * lane/path. External observations are placed exactly without overlap checks.
+	 * The distance is measured upstream from the segment end. Convert to the
+	 * front before clamping and report both distances in the requested reference.
 	 */
 	private synchronized HashMap<String, Object> teleportDigitalTwinVeh(JSONObject jsonMsg) {
 		HashMap<String, Object> answer = new HashMap<String, Object>();
@@ -1167,6 +1191,8 @@ public class ControlMessageHandler extends MessageHandler {
 
 					String positionType = request.positionType.trim()
 							.toLowerCase(Locale.ROOT);
+					PositionReference ref = PositionReference.of(jsonMsg, request.posRef);
+					double offset = ref.offset(vehicle);
 					Road targetSegment;
 					Lane targetLane;
 					ConnectorRoad.ConnectorPath targetConnectorPath;
@@ -1193,6 +1219,9 @@ public class ControlMessageHandler extends MessageHandler {
 							JTS.transform(pose, pose,
 									SumoXML.getData(GlobalVariables.NETWORK_FILE).transform);
 						}
+						double bearing = request.bearing == null ? vehicle.getBearing() : request.bearing;
+						if (!Double.isFinite(bearing)) throw new IllegalArgumentException("bearing must be finite");
+						pose = ref.front(pose, bearing, vehicle.length(), vehicle.getBodySlope());
 						List<CoSimMapMatcher.Match> matches =
 								CoSimMapMatcher.nativeCandidates(vehicle, pose);
 						if (matches.isEmpty()) {
@@ -1213,7 +1242,7 @@ public class ControlMessageHandler extends MessageHandler {
 							throw new IllegalArgumentException(
 									"Segment mode requires segmentId and finite distanceToSegmentEnd");
 						}
-						if (request.x != null || request.y != null || request.z != null
+						if (request.x != null || request.y != null || request.z != null || request.bearing != null
 								|| request.transformCoordinates != null) {
 							throw new IllegalArgumentException(
 									"Segment mode cannot include coordinate fields");
@@ -1228,7 +1257,8 @@ public class ControlMessageHandler extends MessageHandler {
 							throw new IllegalArgumentException(
 									"Digital Twin teleport requires a native target segment");
 						}
-						requestedDistance = request.distanceToSegmentEnd.doubleValue();
+						// Convert before clamping. The rear can still be upstream of this lane.
+						requestedDistance = request.distanceToSegmentEnd.doubleValue() - offset;
 						targetConnectorPath = null;
 						if (targetSegment instanceof ConnectorRoad) {
 							if (request.laneIndex != null) {
@@ -1296,8 +1326,9 @@ public class ControlMessageHandler extends MessageHandler {
 						record.put("connectorPathId",
 								targetConnectorPath.getConnectorPathID());
 					}
-					record.put("requestedDistance", requestedDistance);
-					record.put("distanceToSegmentEnd", appliedDistance);
+					record.put("pos_ref", ref.name);
+					record.put("requestedDistance", requestedDistance + offset);
+					record.put("distanceToSegmentEnd", appliedDistance + offset);
 					record.put("distanceClamped",
 							Math.abs(requestedDistance - appliedDistance) > 1.0e-6);
 					record.put("controlMode", "native");
@@ -1333,12 +1364,12 @@ public class ControlMessageHandler extends MessageHandler {
 	* and, when applicable, connector lane pair are inferred from geometry.
 	*
 	* <p>Input DATA: list of {@code {vehicleId, x, y, z?, bearing, speed,
-	* transformCoordinates?, segmentId?,
+	* transformCoordinates?, pos_ref?, segmentId?,
 	* connectorPathId? (zero-based and connector-local),
 	* destinationRoadId}}, plus optional {@link MessageClass.VehicleCreationParameters}.
 	* {@code isPrivate} may be omitted or {@code true}; public fleet vehicles require
-	* their normal fleet initialization. The pose is the vehicle's front position
-	* and is rejected, rather than shifted, when its footprint overlaps a vehicle.
+	* their normal fleet initialization. Geometry and overlap checks use the front
+	* position after conversion from the supplied reference.
 	*/
 	private synchronized HashMap<String, Object> initializeCoSimVeh(JSONObject jsonMsg) {
 		HashMap<String, Object> jsonAns = new HashMap<String, Object>();
@@ -1361,6 +1392,13 @@ public class ControlMessageHandler extends MessageHandler {
 				if (request == null) {
 					jsonData.add(coSimTeleportFailure(-1, "INVALID_REQUEST",
 							"Initialization record must not be null"));
+					continue;
+				}
+				PositionReference ref;
+				try {
+					ref = PositionReference.of(jsonMsg, request.posRef);
+				} catch (IllegalArgumentException ex) {
+					jsonData.add(coSimTeleportFailure(request.vehicleId, "INVALID_REQUEST", ex.getMessage()));
 					continue;
 				}
 				if (Boolean.FALSE.equals(request.isPrivate)) {
@@ -1419,6 +1457,13 @@ public class ControlMessageHandler extends MessageHandler {
 						continue;
 					}
 				}
+				double vehicleLength = request.resolvedLength();
+				try {
+					pose = ref.front(pose, request.bearing, vehicleLength, 0.0);
+				} catch (IllegalArgumentException ex) {
+					jsonData.add(coSimTeleportFailure(request.vehicleId, "INVALID_POSE", ex.getMessage()));
+					continue;
+				}
 				String segmentHint = request.segmentId;
 				List<CoSimMapMatcher.Match> matches = CoSimMapMatcher.candidates(
 						null, pose, request.bearing.doubleValue(), segmentHint,
@@ -1428,7 +1473,6 @@ public class ControlMessageHandler extends MessageHandler {
 							"No controlled road, lane, or connector matches the authoritative pose"));
 					continue;
 				}
-				double vehicleLength = request.resolvedLength();
 				ElectricVehicle candidateVehicle = new ElectricVehicle(
 						Vehicle.EV, Vehicle.NONE_OF_THE_ABOVE, vehicleLength);
 				request.applyTo(candidateVehicle);
@@ -1474,6 +1518,7 @@ public class ControlMessageHandler extends MessageHandler {
 				record.put("status", "ok");
 				record.put("isPrivate", true);
 				record.put("segmentId", applied.segment.getOrigID());
+				record.put("pos_ref", ref.name);
 				record.put("segmentType", applied.isConnector() ? "connector" : "road");
 				if (segmentHint != null) record.put("observedSegmentId", segmentHint);
 				if (applied.isConnector()) {
@@ -1624,18 +1669,17 @@ public class ControlMessageHandler extends MessageHandler {
 	/**
 	 * Apply an authoritative co-simulation observation. Input DATA is an array of
 	 * {@code {vehicleId, isPrivate, x, y, z?, bearing, speed,
-	 * transformCoordinates?, segmentId?, laneIndex?, connectorPathId?}}.
+	 * transformCoordinates?, pos_ref?, segmentResolution?,
+	 * segmentId?, laneIndex?, connectorPathId?}}.
 	 *
-	 * <p>During COSIM, pose, bearing, and speed are trusted without map matching.
+	 * <p>By default pose, bearing, and speed are trusted without map matching.
 	 * Omitting {@code segmentId} retains the vehicle's current COSIM membership;
 	 * it never infers a road or releases control. An explicit COSIM segment updates
 	 * membership, retaining a lane/path on that segment or choosing the first when
 	 * no selector is supplied. Geometry is not an admission criterion.
 	 *
-	 * <p>Handoff to native simulation requires an explicit native {@code segmentId}.
-	 * Only this handoff projects onto the supplied segment to rebuild lane distance
-	 * and native route state. COSIM responses leave geometric distances/errors
-	 * unset because no geometry was inferred from the external pose.
+	 * <p>Alternatively, routeProjection projects the observed front bumper on
+	 * the assigned route and can release to a native road or connector.
 	 */
 	private synchronized HashMap<String, Object> teleportCoSimVeh(JSONObject jsonMsg) {
 		HashMap<String, Object> jsonAns = new HashMap<String, Object>();
@@ -1678,6 +1722,22 @@ public class ControlMessageHandler extends MessageHandler {
 					continue;
 				}
 				String segmentHint = firstNonBlank(request.segmentId, null);
+				String resolution = request.segmentResolution == null
+						? (segmentHint == null ? "retain" : "explicit") : request.segmentResolution;
+				boolean projectRoute = "routeProjection".equals(resolution);
+				PositionReference ref;
+				try {
+					ref = PositionReference.of(jsonMsg, request.posRef);
+				} catch (IllegalArgumentException ex) {
+					jsonData.add(coSimTeleportFailure(request.vehicleId, "INVALID_REQUEST", ex.getMessage()));
+					continue;
+				}
+				if (segmentHint == null ? !projectRoute && !"retain".equals(resolution)
+						: !"explicit".equals(resolution)) {
+					jsonData.add(coSimTeleportFailure(request.vehicleId, "INVALID_REQUEST",
+							"Use explicit with segmentId, or retain or routeProjection without segmentId"));
+					continue;
+				}
 				if (segmentHint == null
 						&& (request.laneIndex != null || request.connectorPathId != null)) {
 					jsonData.add(coSimTeleportFailure(request.vehicleId, "INVALID_REQUEST",
@@ -1709,6 +1769,12 @@ public class ControlMessageHandler extends MessageHandler {
 					jsonData.add(coSimTeleportFailure(request.vehicleId,
 							"COORDINATE_TRANSFORM_FAILED",
 							"Coordinate transform produced a non-finite pose"));
+					continue;
+				}
+				try {
+					pose = ref.front(pose, request.bearing, vehicle.length(), 0.0);
+				} catch (IllegalArgumentException ex) {
+					jsonData.add(coSimTeleportFailure(request.vehicleId, "INVALID_POSE", ex.getMessage()));
 					continue;
 				}
 				Road suppliedSegment = null;
@@ -1773,12 +1839,19 @@ public class ControlMessageHandler extends MessageHandler {
 						&& suppliedSegment.getControlType() != Road.COSIM;
 				if ((suppliedSegment == null || targetNative) && !currentlyCoSimOwned) {
 					jsonData.add(coSimTeleportFailure(request.vehicleId, "VEHICLE_NOT_COSIM",
-							"Pose-only updates and native handoff require a COSIM-owned vehicle; "
-							+ "native handoff must supply segmentId"));
+							"Pose-only updates, route projection and native handoff require a COSIM-owned vehicle"));
 					continue;
 				}
-				CoSimMapMatcher.Match nativePlacement = null;
-				if (targetNative) {
+				CoSimMapMatcher.Match placement = null;
+				if (projectRoute) {
+					placement = CoSimMapMatcher.onRoute(vehicle, pose, request.bearing);
+					if (placement != null) {
+						suppliedSegment = placement.segment;
+						selectedLane = placement.lane;
+						selectedPath = placement.connectorPath;
+						targetNative = suppliedSegment.getControlType() != Road.COSIM;
+					}
+				} else if (targetNative) {
 					List<CoSimMapMatcher.Match> matches = CoSimMapMatcher.candidatesOnSegment(
 							vehicle, pose, request.bearing.doubleValue(), suppliedSegment,
 							segmentHint, request.laneIndex, request.connectorPathId);
@@ -1788,9 +1861,9 @@ public class ControlMessageHandler extends MessageHandler {
 								"The native handoff segment has no usable lane or connector geometry"));
 						continue;
 					}
-					nativePlacement = matches.get(0);
-					selectedLane = nativePlacement.lane;
-					selectedPath = nativePlacement.connectorPath;
+					placement = matches.get(0);
+					selectedLane = placement.lane;
+					selectedPath = placement.connectorPath;
 				} else if (suppliedSegment != null && !(suppliedSegment instanceof ConnectorRoad)) {
 					selectedLane = request.laneIndex != null
 							? suppliedSegment.getLane(request.laneIndex.intValue())
@@ -1802,7 +1875,11 @@ public class ControlMessageHandler extends MessageHandler {
 					if (targetNative) {
 						releasedFromCoSim = vehicle.synchronizeNativeObservation(
 								suppliedSegment, selectedLane, selectedPath,
-								nativePlacement.downstreamDistance, request.bearing, request.speed);
+								placement.downstreamDistance, request.bearing, request.speed, projectRoute);
+					} else if (projectRoute) {
+						vehicle.synchronizeProjectedCoSimObservation(suppliedSegment, selectedLane, selectedPath,
+								pose, request.bearing, request.speed,
+								placement == null ? Double.NaN : placement.downstreamDistance);
 					} else {
 						vehicle.synchronizeAuthoritativeCoSimObservation(
 								suppliedSegment, selectedLane, selectedPath, pose,
@@ -1832,16 +1909,19 @@ public class ControlMessageHandler extends MessageHandler {
 				record.put("laneIndex", mirroredSegment instanceof ConnectorRoad
 						? null : mirroredSegment.getLaneIndex(vehicle.getLane()));
 				record.put("segmentAuthoritative", segmentHint != null);
-				record.put("segmentInferred", false);
-				record.put("segmentRetained", segmentHint == null);
-				record.put("laneInferred", targetNative && (nativePlacement.isConnector()
+				record.put("pos_ref", ref.name);
+				record.put("vehicleLength", vehicle.length());
+				record.put("segmentResolution", resolution);
+				record.put("segmentInferred", projectRoute && placement != null);
+				record.put("segmentRetained", suppliedSegment == null);
+				record.put("laneInferred", placement != null && (placement.isConnector()
 						? request.connectorPathId == null : request.laneIndex == null));
-				record.put("distanceToSegmentEnd", nativePlacement == null
-						? null : nativePlacement.downstreamDistance);
-				if (nativePlacement != null) {
-					record.put("lateralError", nativePlacement.lateralDistanceMeters);
-					record.put("headingError", nativePlacement.headingErrorDegrees);
-					record.put("endpointOvershoot", nativePlacement.endpointOvershootMeters);
+				record.put("distanceToSegmentEnd", placement == null
+						? null : placement.downstreamDistance + ref.offset(vehicle));
+				if (placement != null) {
+					record.put("lateralError", placement.lateralDistanceMeters);
+					record.put("headingError", placement.headingErrorDegrees);
+					record.put("endpointOvershoot", placement.endpointOvershootMeters);
 				}
 				record.put("controlMode", targetNative ? "native" : "cosim");
 				record.put("releasedFromCoSim", releasedFromCoSim);
@@ -2415,6 +2495,15 @@ public class ControlMessageHandler extends MessageHandler {
 				HashMap<String, Object> record = new HashMap<String, Object>();
 				record.put("vehicleId", entry.vehicleId);
 				record.put("requestId", entry.requestId);
+				PositionReference ref;
+				try {
+					ref = PositionReference.of(jsonMsg, entry.posRef);
+				} catch (IllegalArgumentException ex) {
+					record.put("status", "error");
+					record.put("message", ex.getMessage());
+					jsonData.add(record);
+					continue;
+				}
 
 				Vehicle publicVehicle = ContextCreator.getVehicleContext().getPublicVehicle(entry.vehicleId);
 				if (!(publicVehicle instanceof ElectricTaxi)) {
@@ -2509,7 +2598,7 @@ public class ControlMessageHandler extends MessageHandler {
 					record.put("parkingReservationReleased", true);
 				}
 				record.put("status", "ok");
-				addDispatchResponseFields(record, veh, responseFields);
+				addDispatchResponseFields(record, veh, responseFields, ref);
 				jsonData.add(record);
 			}
 
@@ -2571,10 +2660,11 @@ public class ControlMessageHandler extends MessageHandler {
 	}
 
 	private void addDispatchResponseFields(HashMap<String, Object> record, ElectricTaxi taxi,
-			Set<String> fields) {
+			Set<String> fields, PositionReference ref) {
 		if (wantsField(fields, "state")) record.put("state", taxi.getState());
 		if (wantsField(fields, "coordinates")) {
-			Coordinate coordinate = taxi.getCurrentCoord();
+			record.put("pos_ref", ref.name);
+			Coordinate coordinate = ref.coordinate(taxi);
 			if (coordinate != null) {
 				record.put("x", coordinate.x);
 				record.put("y", coordinate.y);
@@ -5113,6 +5203,11 @@ public class ControlMessageHandler extends MessageHandler {
 							road.removeVehicleFromNewQueue(vehicle.getEarliestEntryTick(), vehicle);
 							record.put("status", "ok");
 							addConnectorState(record, vehicle);
+						} else if (!vehicle.hasViableDepartureLane(road)) {
+							record.put("status", "error");
+							record.put("errorCode", "NO_DEPARTURE_LANE");
+							record.put("retryable", false);
+							record.put("message", "No usable departure lane fits this vehicle");
 						} else {
 							record.put("status", "error");
 							record.put("errorCode", "ENTRY_BLOCKED");

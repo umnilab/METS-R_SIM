@@ -16,7 +16,6 @@ import mets_r.ContextCreator;
 import mets_r.GlobalVariables;
 import mets_r.mobility.Vehicle;
 
-import org.geotools.referencing.GeodeticCalculator;
 
 /**
  * 
@@ -196,14 +195,12 @@ public class Lane {
 			}
 			double[] cumulative = new double[coordinates.size()];
 			double total = 0.0;
-			GeodeticCalculator calculator =
-					new GeodeticCalculator(ContextCreator.getLaneGeography().getCRS());
+			// Use the same 3D distances as vehicle motion, including on changing grades.
+			CityContext city = ContextCreator.getCityContext();
 			for (int i = 1; i < coordinates.size(); i++) {
 				Coordinate start = coordinates.get(i - 1);
 				Coordinate end = coordinates.get(i);
-				calculator.setStartingGeographicPoint(start.x, start.y);
-				calculator.setDestinationGeographicPoint(end.x, end.y);
-				double segmentLength = calculator.getOrthodromicDistance();
+				double segmentLength = city.getDistance(start, end);
 				if (!Double.isFinite(segmentLength) || segmentLength < 0.0) segmentLength = 0.0;
 				total += segmentLength;
 				cumulative[i] = total;
@@ -460,7 +457,7 @@ public class Lane {
 			dlane = ContextCreator.getLaneContext().get(downStreamLanes.get(i));
 			pv = dlane.lastVehicle_;
 			if (pv != null) {
-				dis = dlane.getLength() - (pv.getDistanceToNextJunction() + pv.length());
+				dis = dlane.getLength() - pv.getRearDistanceToNextJunction();
 				if (dis < mindis) {
 					mindis = dis;
 					last = pv;

@@ -6,6 +6,12 @@ Keep the scenario files and configuration in the same run directory.
 
 ## Network and facilities
 
+Use the bundled CARLA `.net.xml` files directly. To translate a new OpenDRIVE or
+OpenStreetMap source, run `python -m utils.map_converter map.xodr` or
+`python -m utils.map_converter map.osm` from the
+[METS-R_HPC checkout](https://github.com/umnilab/METS-R_HPC/tree/master/utils/map_converter).
+Review the conversion summary and set `NETWORK_FILE` to the resulting `map.net.xml`.
+
 - `NETWORK_FILE` points to the SUMO `.net.xml` network and takes precedence over the road and lane shapefile settings.
   When changing a network or its zones, start with a fresh run directory and omit any old neighboring graph cache
   such as `nyc.json` beside `nyc.net.xml`.
@@ -55,6 +61,12 @@ such as `agg_output/4000_40/`. Use the CSV headers for exact field names.
 A short run may produce only a header for events that have yet to occur.
 
 ## Trajectory recordings
+
+Vehicle coordinates during driving track the **front bumper midpoint**.
+To draw a centered vehicle symbol, offset the recorded point backward by half
+the vehicle length along its bearing. Use a metric projection or a geodetic
+offset for geographic coordinates. Lane distances use the network's logical
+length, which can differ from the measured length of the centerline.
 
 Set `ENABLE_DATA_COLLECTION = true` and `ENABLE_TRAJECTORY_BINARY_WRITE = true` for binary output.
 By default a timestamped subdirectory of `trajectory_output/` contains `manifest.json` and binary chunks.

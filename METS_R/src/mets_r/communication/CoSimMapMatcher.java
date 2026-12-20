@@ -98,6 +98,108 @@ final class CoSimMapMatcher {
 				connectorPath, pose, bearing, true, true, vehicle);
 	}
 
+	/** Match a front bumper only along the assigned route. A native connector
+	 * entry keeps [source, target, ...], whereas an explicit entry can have
+	 * [connector, target, ...]. Normalize the occupied segment before walking. */
+	static Match onRoute(Vehicle vehicle, Coordinate pose, double bearing) {
+		Road current = vehicle.getRoad();
+		if (current == null || !finitePose(pose) || !Double.isFinite(bearing)) return null;
+		List<Road> route = vehicle.getRoadPathSnapshot();
+		if (route.isEmpty()) {
+			route.add(current);
+			if (vehicle.getNextRoad() != null) route.add(vehicle.getNextRoad());
+		} else if (current instanceof ConnectorRoad
+				&& route.get(0) == ((ConnectorRoad) current).getSourceRoad()) {
+			route.set(0, current);
+		}
+		if (route.get(0) != current) return null;
+
+		// Include the next crossing even on a sparse observation. Look farther
+		// only for short links within the observed displacement, never through
+		// unrelated junction branches or around an entire route loop.
+		double budget = ContextCreator.getCityContext().getDistance(
+				vehicle.getCurrentCoord(), pose) + lateralToleranceMeters();
+		LinkedHashSet<Road> segments = new LinkedHashSet<>();
+		segments.add(current);
+		for (int i = 1; i < route.size() && budget >= 0; i++) {
+			Road source = route.get(i - 1), target = route.get(i);
+			if (source instanceof ConnectorRoad) {
+				if (((ConnectorRoad) source).getTargetRoad() != target) break;
+			} else {
+				ConnectorRoad connector = ContextCreator.getRoadContext().getConnector(source, target);
+				if (connector != null) {
+					if (!segments.add(connector)) break;
+					budget -= connector.getLength();
+				} else if (!source.getDownStreamRoads().contains(target.getID())) break;
+			}
+			if (!segments.add(target)) break;
+			budget -= target.getLength();
+		}
+
+		Match best = null;
+		double margin = Math.max(0.0, GlobalVariables.COSIM_SEGMENT_HYSTERESIS);
+		Set<Lane> reachable = new HashSet<>();
+		if (!(current instanceof ConnectorRoad)) {
+			int index = current.getLaneIndex(vehicle.getLane());
+			if (index < 0) return null;
+			// A lane change can put the next observation on either neighbour.
+			for (int i = Math.max(0, index - 1); i <= Math.min(index + 1, current.getNumberOfLanes() - 1); i++) {
+				reachable.add(current.getLane(i));
+			}
+		}
+		for (Road segment : segments) {
+			ConnectorRoad.ConnectorPath pinned = segment == current
+					? vehicle.getCurrentConnectorPath() : null;
+			Set<Lane> eligible = new HashSet<>();
+			if (segment instanceof ConnectorRoad) {
+				ConnectorRoad connector = (ConnectorRoad) segment;
+				Set<Lane> exits = new HashSet<>();
+				for (ConnectorRoad.ConnectorPath path : connector.getPaths()) {
+					if (segment == current ? path != pinned : !reachable.contains(path.getSourceLane())) continue;
+					if (path.getTargetLane() == null || connector.getLane(path) == null) continue;
+					eligible.add(connector.getLane(path));
+					exits.add(path.getTargetLane());
+				}
+				reachable = exits;
+			} else {
+				for (Lane lane : reachable) {
+					if (lane.getRoad() == segment) eligible.add(lane);
+					else for (Lane candidate : segment.getLanes()) {
+						if (lane.getDownStreamLanes().contains(candidate.getID())) eligible.add(candidate);
+					}
+				}
+				reachable = eligible;
+			}
+			if (eligible.isEmpty()) break;
+			// No generic continuity bonus here. Its several-metre penalty
+			// would delay a release or hide a short connector completely.
+			List<Match> matches = collectCandidates(Collections.singleton(segment), segment,
+					null, pinned, pose, bearing, false, true, null);
+			Match match = null;
+			for (Match candidate : matches) {
+				if (eligible.contains(candidate.matchedLane())) {
+					match = candidate;
+					break;
+				}
+			}
+			if (match == null) continue;
+			if (segment != current) {
+				Lane lane = match.matchedLane();
+				double progress = lane.getLength() - match.downstreamDistance;
+				// A clamped upstream projection isn't evidence of entry.
+				if (progress <= SCORE_EPSILON) continue;
+				if (best != null && progress <= Math.min(margin, lane.getLength() * 0.25)) continue;
+			}
+			if (best == null || match.score < best.score - SCORE_EPSILON
+					|| best.downstreamDistance <= SCORE_EPSILON
+						&& match.endpointOvershootMeters < best.endpointOvershootMeters) {
+				best = match;
+			}
+			if (best.downstreamDistance > margin) break;
+		}
+		return best;
+	}
+
 	/** Match a coordinate-only Digital Twin observation against native segments. */
 	static List<Match> nativeCandidates(Vehicle vehicle, Coordinate pose) {
 		if (!finitePose(pose)) return Collections.emptyList();
@@ -370,6 +472,10 @@ final class CoSimMapMatcher {
 
 		boolean isConnector() {
 			return this.segment instanceof ConnectorRoad;
+		}
+
+		Lane matchedLane() {
+			return isConnector() ? ((ConnectorRoad) segment).getLane(connectorPath) : lane;
 		}
 
 		int laneSortKey() {

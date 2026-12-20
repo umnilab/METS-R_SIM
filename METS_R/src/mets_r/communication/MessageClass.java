@@ -6,14 +6,20 @@ import java.util.Collection;
 import java.util.List;
 
 import com.google.gson.Gson;
+import com.google.gson.annotations.SerializedName;
 import com.google.gson.reflect.TypeToken;
 
 import mets_r.GlobalVariables;
 import mets_r.mobility.ElectricVehicle;
 
 public class MessageClass{
+	static class PositionOptions {
+		@SerializedName(value = "pos_ref", alternate = {"posRef", "positionReference", "position_reference"})
+		String posRef;
+	}
+
 	/** Optional creation-only parameters, shared by private EV and fleet requests. */
-	static class VehicleCreationParameters {
+	static class VehicleCreationParameters extends PositionOptions {
 		Double vehicleLength; // m
 		Double vehicleMass; // unladen kg
 		Double batteryCapacity; // kWh
@@ -50,7 +56,7 @@ public class MessageClass{
 		}
 	}
 
-	class VehIDVehType {
+	class VehIDVehType extends PositionOptions {
 	int vehicleId;
 	boolean isPrivate;
 
@@ -73,7 +79,7 @@ public class MessageClass{
 	}
 	}
 
-	class VehIDVehTypeTran {
+	class VehIDVehTypeTran extends PositionOptions {
 	int vehicleId;
 	boolean isPrivate;
 	boolean transformCoordinates;
@@ -132,7 +138,8 @@ public class MessageClass{
 	}
 	}
 
-	class CoSimTeleportRequest {
+	class CoSimTeleportRequest extends PositionOptions {
+	String segmentResolution;
 	Integer vehicleId;
 	Boolean isPrivate;
 	Boolean transformCoordinates;
@@ -173,7 +180,8 @@ public class MessageClass{
 	}
 	}
 
-	class DigitalTwinTeleportRequest {
+	class DigitalTwinTeleportRequest extends PositionOptions {
+	Double bearing;
 	Integer vehicleId;
 	Boolean isPrivate;
 	String positionType;
@@ -233,7 +241,7 @@ public class MessageClass{
 
     // For dispatchTaxi / dispTaxiBwRoads: pair an available taxi with an
     // already-pending request (added via addTaxiRequests or addTaxiReqBwRoads).
-    class VehIDReqID{
+    class VehIDReqID extends PositionOptions {
 	int vehicleId;
 	int requestId;
 		Integer originZoneId;

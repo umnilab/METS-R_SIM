@@ -428,6 +428,8 @@ public class GlobalVariables {
 	public static float NO_LANECHANGING_LENGTH = Float.valueOf(loadConfig("NO_LANECHANGING_LENGTH")); // meters
 	public static float LANE_WIDTH = Float.valueOf(loadConfig("LANE_WIDTH"));
 	public static double LANE_CHANGE_LATERAL_SPEED = loadDoubleConfig("LANE_CHANGE_LATERAL_SPEED", 1.0);
+	// Metres of forward progress past an ambiguous COSIM segment boundary.
+	public static double COSIM_SEGMENT_HYSTERESIS = loadDoubleConfig("COSIM_SEGMENT_HYSTERESIS", 0.05);
 	public static double LANE_CHANGE_MIN_DURATION = loadDoubleConfig("LANE_CHANGE_MIN_DURATION", 1.0);
 	public static float LANE_CHANGING_PROB_PART1 = Float.valueOf(loadConfig("LANE_CHANGING_PROB_PART1"));
 	public static float LANE_CHANGING_PROB_PART2 = Float.valueOf(loadConfig("LANE_CHANGING_PROB_PART2"));

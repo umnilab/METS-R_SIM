@@ -10,6 +10,7 @@ public class AnswerMessageSender extends MessageSender{
 	public void sendReadyMessage(Session session) throws IOException{
 		HashMap<String, Object> jsonObj = new HashMap<String, Object>();
 		jsonObj.put("messageType", "ready");
+		jsonObj.put("positionReferences", PositionReference.WIRE_VALUES);
 		jsonObj.put("status", "ok");
 		String message = JSONObject.toJSONString(jsonObj);
 		super.sendMessage(session, message);

@@ -662,6 +662,15 @@ public class CityContext extends ModelContext<Object> {
 		}
 		return horizontalDist;
 	}
+
+	/** Offset a geographic coordinate horizontally in meters, preserving its elevation. */
+	public Coordinate offsetCoordinate(Coordinate origin, double bearingDegrees, double meters) {
+		GeodeticCalculator calculator = this.distanceCalculators.get();
+		calculator.setStartingGeographicPoint(origin.x, origin.y);
+		calculator.setDirection(Math.IEEEremainder(bearingDegrees, 360.0), meters);
+		var point = calculator.getDestinationGeographicPoint();
+		return new Coordinate(point.getX(), point.getY(), origin.z);
+	}
 	
 	public void buildRoadNetwork() {
 		Geography<Junction> junctionGeography = ContextCreator.getJunctionGeography();

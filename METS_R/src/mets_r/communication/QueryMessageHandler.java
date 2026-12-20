@@ -272,6 +272,13 @@ public class QueryMessageHandler extends MessageHandler {
 			// Process the query one by one
 			for(VehIDVehTypeTran record: vehIDVehTypeTrans) {
 				int id = record.vehicleId;
+				PositionReference ref;
+				try {
+					ref = PositionReference.of(jsonMsg, record.posRef);
+				} catch (IllegalArgumentException ex) {
+					jsonData.add(positionError(id, ex));
+					continue;
+				}
 				Vehicle vehicle;
 				if(record.isPrivate) {
 					vehicle = ContextCreator.getVehicleContext().getPrivateVehicle(id);
@@ -281,7 +288,7 @@ public class QueryMessageHandler extends MessageHandler {
 				}
 				if(vehicle != null) {
 					HashMap<String, Object> record2 = new HashMap<String, Object>();
-					Coordinate coord = coordinateForQuery(vehicle.getCurrentCoord(), record.transformCoordinates);
+					Coordinate coord = coordinateForQuery(ref.coordinate(vehicle), record.transformCoordinates);
 					record2.put("vehicleId", bridgeVehicleID(vehicle));
 					record2.put("vehicleClass", vehicle.getVehicleClass());
 					record2.put("state", vehicle.getState());
@@ -291,8 +298,8 @@ public class QueryMessageHandler extends MessageHandler {
 					record2.put("bearing", vehicle.getBearing());
 					record2.put("acceleration", vehicle.currentAcc());
 					record2.put("speed", vehicle.currentSpeed());
-					addVehicleCoordinateFields(record2, vehicle, record.transformCoordinates);
-					addVehicleRoadFields(record2, vehicle);
+					addVehicleCoordinateFields(record2, vehicle, record.transformCoordinates, ref);
+					addVehicleRoadFields(record2, vehicle, ref);
 					record2.put("originZoneId", vehicle.getOriginID());
 					record2.put("destinationZoneId", vehicle.getDestID());
 					if (vehicle instanceof ElectricVehicle) {
@@ -471,6 +478,12 @@ public class QueryMessageHandler extends MessageHandler {
 	*/
 	public  HashMap<String, Object> getCoSimVehicle(JSONObject jsonMsg) {
 		HashMap<String, Object> jsonObj = new HashMap<String, Object>();
+		PositionReference ref;
+		try {
+			ref = PositionReference.of(jsonMsg, null);
+		} catch (IllegalArgumentException ex) {
+			return positionError(null, ex);
+		}
 
 		LinkedHashMap<Integer, Vehicle> vehiclesByID =
 				new LinkedHashMap<Integer, Vehicle>();
@@ -495,7 +508,7 @@ public class QueryMessageHandler extends MessageHandler {
 
 		ArrayList<Object> jsonData = new ArrayList<Object>(vehiclesByID.size());
 		for (Vehicle vehicle : vehiclesByID.values()) {
-			appendBridgeVehicleRecord(jsonData, vehicle);
+			appendBridgeVehicleRecord(jsonData, vehicle, ref);
 		}
 
 		jsonObj.put("data", jsonData);
@@ -515,6 +528,12 @@ public class QueryMessageHandler extends MessageHandler {
 	 */
 	public HashMap<String, Object> queryBoundaryVeh(JSONObject jsonMsg) {
 		HashMap<String, Object> jsonObj = new HashMap<String, Object>();
+		PositionReference ref;
+		try {
+			ref = PositionReference.of(jsonMsg, null);
+		} catch (IllegalArgumentException ex) {
+			return positionError(null, ex);
+		}
 		Double boundaryDist = parseDouble(jsonMsg.get("boundaryDist"));
 		if (boundaryDist == null || !Double.isFinite(boundaryDist) || boundaryDist < 0.0) {
 			jsonObj.put("status", "error");
@@ -546,7 +565,7 @@ public class QueryMessageHandler extends MessageHandler {
 					if (Double.isFinite(distanceToEnd) && distanceToEnd >= 0.0
 							&& Double.isFinite(distanceFromEntry) && distanceFromEntry >= 0.0
 							&& distanceFromEntry < boundaryDist) {
-						appendBridgeVehicleRecord(jsonData, vehicle);
+						appendBridgeVehicleRecord(jsonData, vehicle, ref);
 					}
 				}
 				vehicle = nextVehicle;
@@ -571,7 +590,7 @@ public class QueryMessageHandler extends MessageHandler {
 		return jsonObj;
 	}
 
-	private void appendBridgeVehicleRecord(ArrayList<Object> jsonData, Vehicle vehicle) {
+	private void appendBridgeVehicleRecord(ArrayList<Object> jsonData, Vehicle vehicle, PositionReference ref) {
 		if (vehicle == null) return;
 		int bridgeVehicleID;
 		boolean privateVehicle;
@@ -587,8 +606,8 @@ public class QueryMessageHandler extends MessageHandler {
 		HashMap<String, Object> record = new HashMap<String, Object>();
 		record.put("vehicleId", bridgeVehicleID);
 		record.put("isPrivate", privateVehicle);
-		record.put("coordinateTrail", vehicle.getRecentCoordMap(6, true));
-		addVehicleRoadFields(record, vehicle);
+		record.put("coordinateTrail", vehicle.getRecentCoordMap(6, true, ref.offset(vehicle)));
+		addVehicleRoadFields(record, vehicle, ref);
 		jsonData.add(record);
 	}
 
@@ -615,7 +634,9 @@ public class QueryMessageHandler extends MessageHandler {
 		Collection<Integer> IDs = gson.fromJson(jsonMsg.get("data").toString(), collectionType.getType());
 		ArrayList<Object> jsonData = new ArrayList<Object>();
 
+		var references = PositionReference.batch(jsonMsg, IDs.size()).iterator();
 		for(int id: IDs) {
+			PositionReference ref = references.next();
 			ElectricBus bus = ContextCreator.getVehicleContext().getBus(id);
 				if(bus != null) {
 					HashMap<String, Object> record2 = new HashMap<String, Object>();
@@ -629,11 +650,11 @@ public class QueryMessageHandler extends MessageHandler {
 					record2.put("stopZoneCount", bus.getBusStops().size());
 					record2.put("currentStopIndex", bus.getCurrentStop());
 					record2.put("passengerCount", bus.getPassNum());
-					Coordinate currCoord = bus.getCurrentCoord();
+					Coordinate currCoord = ref.coordinate(bus);
 					record2.put("x", currCoord.x);
 					record2.put("y", currCoord.y);
 					record2.put("z", currCoord.z);
-					addVehicleCoordinateFields(record2, bus, false);
+					addVehicleCoordinateFields(record2, bus, false, ref);
 					record2.put("bearing", bus.getBearing());
 					record2.put("speed", bus.currentSpeed());
 					record2.put("battery", bus.getBatteryLevel());
@@ -644,7 +665,7 @@ public class QueryMessageHandler extends MessageHandler {
 					record2.put("pickupPassengers", bus.getPickupPassengers());
 					record2.put("dropoffRequests", bus.getDropoffRequests());
 					record2.put("dropoffPassengers", bus.getDropoffPassengers());
-					addVehicleRoadFields(record2, bus);
+					addVehicleRoadFields(record2, bus, ref);
 					jsonData.add(record2);
 				}
 				else {
@@ -653,6 +674,9 @@ public class QueryMessageHandler extends MessageHandler {
 		}
 			jsonObj.put("data", jsonData);
 			return jsonObj;
+		}
+		catch (PositionReference.Invalid ex) {
+			return positionError(null, ex);
 		}
 		catch (Exception e) {
 		// Log error and return KO in case of exception
@@ -687,19 +711,21 @@ public class QueryMessageHandler extends MessageHandler {
 		Collection<Integer> IDs = gson.fromJson(jsonMsg.get("data").toString(), collectionType.getType());
 		ArrayList<Object> jsonData = new ArrayList<Object>();
 
+		var references = PositionReference.batch(jsonMsg, IDs.size()).iterator();
 		for(int id: IDs) {
+			PositionReference ref = references.next();
 			ElectricTaxi taxi = ContextCreator.getVehicleContext().getTaxi(id);
 				if (taxi != null) {
 					HashMap<String, Object> record2 = new HashMap<String, Object>();
 					record2.put("taxiId", taxi.getID());
 					record2.put("state", taxi.getState());
-					Coordinate currCoord = taxi.getCurrentCoord();
+					Coordinate currCoord = ref.coordinate(taxi);
 					record2.put("x", currCoord.x);
 					record2.put("y", currCoord.y);
 					record2.put("z", currCoord.z);
 					record2.put("originZoneId", taxi.getOriginID());
 					record2.put("destinationZoneId", taxi.getDestID());
-					addVehicleCoordinateFields(record2, taxi, false);
+					addVehicleCoordinateFields(record2, taxi, false, ref);
 					record2.put("bearing", taxi.getBearing());
 					record2.put("speed", taxi.currentSpeed());
 					record2.put("battery", taxi.getBatteryLevel());
@@ -714,13 +740,16 @@ public class QueryMessageHandler extends MessageHandler {
 					record2.put("toBoardRequestIds", requestIDs(taxi.getToBoardRequests()));
 					record2.put("onBoardRequestIds", requestIDs(taxi.getOnBoardRequests()));
 					addRemainingDistanceFields(record2, taxi);
-					addVehicleRoadFields(record2, taxi);
+					addVehicleRoadFields(record2, taxi, ref);
 					jsonData.add(record2);
 				}
 				else jsonData.add(errorRecord("taxiId", id));
 		}
 			jsonObj.put("data", jsonData);
 			return jsonObj;
+		}
+		catch (PositionReference.Invalid ex) {
+			return positionError(null, ex);
 		}
 		catch (Exception e) {
 		// Log error and return KO in case of exception
@@ -753,7 +782,18 @@ public class QueryMessageHandler extends MessageHandler {
 				: Math.max(0.0, vehicle.getDistToTravelIncludingConnectors());
 	}
 
-	private void addVehicleRoadFields(HashMap<String, Object> record, Vehicle vehicle) {
+	private HashMap<String, Object> positionError(Integer id, IllegalArgumentException ex) {
+		HashMap<String, Object> error = new HashMap<>();
+		if (id != null) error.put("vehicleId", id);
+		error.put("status", "error");
+		error.put("errorCode", "INVALID_POSITION_REFERENCE");
+		error.put("message", ex.getMessage());
+		return error;
+	}
+
+	private void addVehicleRoadFields(HashMap<String, Object> record, Vehicle vehicle, PositionReference ref) {
+		record.put("pos_ref", ref.name);
+		record.put("vehicleLength", vehicle.length());
 		addEntryFields(record, vehicle);
 		record.put("onRoad", vehicle.isOnRoad());
 		record.put("onConnector", vehicle.isOnConnector());
@@ -780,7 +820,7 @@ public class QueryMessageHandler extends MessageHandler {
 			double connectorTravelTimeRemaining =
 					vehicle.getEstimatedConnectorTravelTimeRemaining();
 			if (shouldEmitConnectorDistance(true, connectorDistanceRemaining)) {
-				record.put("distanceToSegmentEnd", connectorDistanceRemaining);
+				record.put("distanceToSegmentEnd", connectorDistanceRemaining + ref.offset(vehicle));
 			}
 			if (Double.isFinite(connectorTravelTimeRemaining)) {
 				record.put("connectorTravelTimeRemaining",
@@ -802,7 +842,7 @@ public class QueryMessageHandler extends MessageHandler {
 					: currentRoad.getLaneIndex(currentLane);
 			record.put("laneIndex", laneIndex);
 			if (laneIndex >= 0) {
-				record.put("distanceToSegmentEnd", vehicle.getDistanceToNextJunction());
+				record.put("distanceToSegmentEnd", vehicle.getDistanceToNextJunction() + ref.offset(vehicle));
 			}
 			return;
 		}
@@ -933,8 +973,8 @@ public class QueryMessageHandler extends MessageHandler {
     }
 
     private void addVehicleCoordinateFields(HashMap<String, Object> record, Vehicle vehicle,
-            boolean transformCoordinates) {
-        Coordinate prevCoord = coordinateForQuery(vehicle.getpreviousEpochCoord(), transformCoordinates);
+            boolean transformCoordinates, PositionReference ref) {
+        Coordinate prevCoord = coordinateForQuery(vehicle.previousCoordBehindFront(ref.offset(vehicle)), transformCoordinates);
         Coordinate originCoord = null;
         Coordinate destCoord = null;
 
@@ -1207,6 +1247,13 @@ public class QueryMessageHandler extends MessageHandler {
 			ArrayList<Object> jsonData = new ArrayList<Object>();
 			for (VehIDVehType request : requests) {
 				int requestedID = request.vehicleId;
+				PositionReference ref;
+				try {
+					ref = PositionReference.of(jsonMsg, request.posRef);
+				} catch (IllegalArgumentException ex) {
+					jsonData.add(positionError(requestedID, ex));
+					continue;
+				}
 				Vehicle vehicle = request.isPrivate
 						? ContextCreator.getVehicleContext().getPrivateVehicle(requestedID)
 						: ContextCreator.getVehicleContext().getPublicVehicle(requestedID);
@@ -1227,7 +1274,7 @@ public class QueryMessageHandler extends MessageHandler {
 				record.put("state", vehicle.getState());
 				record.put("originZoneId", vehicle.getOriginID());
 				record.put("destinationZoneId", vehicle.getDestID());
-				addVehicleRoadFields(record, vehicle);
+				addVehicleRoadFields(record, vehicle, ref);
 
 				List<Road> route = vehicle.getRoadPathSnapshot();
 				if (route.isEmpty()) {
@@ -3475,6 +3522,7 @@ public class QueryMessageHandler extends MessageHandler {
 	public HashMap<String, Object> getAvailableTaxis(JSONObject jsonMsg) {
 		HashMap<String, Object> jsonObj = new HashMap<String, Object>();
 		try {
+			PositionReference ref = PositionReference.of(jsonMsg, null);
 			Collection<Zone> zonesToCheck;
 			if (!jsonMsg.containsKey("data")) {
 				zonesToCheck = ContextCreator.getZoneContext().getAll();
@@ -3504,7 +3552,9 @@ public class QueryMessageHandler extends MessageHandler {
 					addEntryFields(rec, t);
 					rec.put("zoneId", z.getID());
 					rec.put("state", t.getState());
-					Coordinate c = t.getCurrentCoord();
+					rec.put("pos_ref", ref.name);
+					rec.put("vehicleLength", t.length());
+					Coordinate c = ref.coordinate(t);
 					if (c != null) {
 						rec.put("x", c.x);
 						rec.put("y", c.y);
@@ -3519,6 +3569,9 @@ public class QueryMessageHandler extends MessageHandler {
 			jsonObj.put("data", jsonData);
 			jsonObj.put("status", "ok");
 			return jsonObj;
+		}
+		catch (PositionReference.Invalid ex) {
+			return positionError(null, ex);
 		}
 		catch (Exception e) {
 			ContextCreator.logger.error("Error processing getAvailableTaxis: " + e.toString());
@@ -3542,6 +3595,7 @@ public class QueryMessageHandler extends MessageHandler {
 	public HashMap<String, Object> getAlmostFinishedTaxis(JSONObject jsonMsg) {
 		HashMap<String, Object> jsonObj = new HashMap<String, Object>();
 		try {
+			PositionReference ref = PositionReference.of(jsonMsg, null);
 			double thresholdMeters = DEFAULT_ALMOST_FINISHED_TAXI_MILES * MILE_IN_METERS;
 			Integer zoneFilter = null;
 			if (jsonMsg.containsKey("data")) {
@@ -3625,7 +3679,9 @@ public class QueryMessageHandler extends MessageHandler {
 					rec.put("requestDestinationZoneId", lastRequest.getDestZone());
 					rec.put("requestPassengerCount", lastRequest.getNumPeople());
 				}
-				Coordinate c = t.getCurrentCoord();
+				rec.put("pos_ref", ref.name);
+				rec.put("vehicleLength", t.length());
+				Coordinate c = ref.coordinate(t);
 				if (c != null) {
 					rec.put("x", c.x);
 					rec.put("y", c.y);
@@ -3639,6 +3695,9 @@ public class QueryMessageHandler extends MessageHandler {
 			jsonObj.put("distanceThreshold", thresholdMeters);
 			jsonObj.put("status", "ok");
 			return jsonObj;
+		}
+		catch (PositionReference.Invalid ex) {
+			return positionError(null, ex);
 		}
 		catch (Exception e) {
 			ContextCreator.logger.error("Error processing getAlmostFinishedTaxis: " + e.toString());

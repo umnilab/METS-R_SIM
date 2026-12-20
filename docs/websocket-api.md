@@ -31,6 +31,113 @@ Selectors and input aliases still work, including explicit distance threshold in
 
 ### Vehicle timing and distance
 
+Use `pos_ref` to choose the vehicle point represented by a pose or a distance.
+The `ready` and `capabilities` messages list supported values in
+`positionReferences`. Clients can check this list before sending a control
+to older servers that silently assume the front bumper.
+
+For a 4 m vehicle facing east on a level 100 m lane, with its front 10 m
+from the entrance, the same vehicle has the following three representations.
+
+| `pos_ref` | Local x from entrance | `distanceToSegmentEnd` |
+| --- | ---: | ---: |
+| `frontBumper` (default) | 10 m | 90 m |
+| `center` | 8 m | 92 m |
+| `rearBumper` | 6 m | 94 m |
+
+The server uses the vehicle's actual length and bearing. Native poses include
+the current grade. External poses supply a bearing and base elevation, so
+their offsets are horizontal. The server converts coordinates in metres
+before returning WGS84 or projected coordinates. Previous poses use the
+heading saved with that pose. Trail waypoints use the current vehicle heading.
+
+The front bumper determines road, connector and lane membership. Distances
+refer to that segment's downstream end and can exceed its length while the
+body spans a boundary. Route metrics, trip endpoints, map geometry, traffic
+counts and the `boundaryDist` filter keep their original meanings.
+
+| Operation | Where to send `pos_ref` |
+| --- | --- |
+| `vehicle`, `vehicleRoute`, `initializeCoSimVeh`, `teleportCoSimVeh`, `teleportDigitalTwinVeh`, `dispatchTaxi` | On each vehicle record or once at the top level as a default |
+| `taxi`, `bus` | Top level, as a single string or one entry per ID in order |
+| `coSimVehicle`, `boundaryVehicle`, `availableTaxis`, `almostFinishedTaxis`, `setCoSimRoad` diagnostics | One string at the top level |
+| `advanceAndSnapshot` | In `data`, as a single string or one entry per `taxiIds` element |
+
+For example, this request returns vehicle 42's center and vehicle 43's rear
+bumper. The second record overrides the request default.
+
+```json
+{
+  "messageType": "vehicle",
+  "pos_ref": "center",
+  "data": [
+    {"vehicleId": 42, "isPrivate": true},
+    {"vehicleId": 43, "isPrivate": true, "pos_ref": "rearBumper"}
+  ]
+}
+```
+
+For dispatch and snapshot coordinates, include `"coordinates"` in `fields`.
+Unknown references and mismatched list sizes are errors. A snapshot request
+validates its references before advancing the clock. Existing records using
+`positionReference` are accepted. Responses use `pos_ref`.
+
+For a digital twin coordinate teleport, supply the target `bearing` in degrees
+clockwise from north or omit it to use the existing vehicle heading. Segment
+teleports convert the requested distance to the front **before** clamping it
+to the lane. Both `requestedDistance` and `distanceToSegmentEnd` in the reply
+use the requested reference.
+
+When a queue releases a vehicle onto a physical road, its front starts one vehicle
+length into the lane. A 5 m car entering a 100 m lane has 95 m remaining.
+During a crossing, the front enters the next segment at its upstream boundary.
+Native queued departures still require 1.2 vehicle lengths of entrance clearance.
+A controlled physical origin must fit at least the vehicle itself. An explicit
+controlled trip request with no suitable lane returns `NO_DEPARTURE_LANE`.
+These checks apply to new departures. Through traffic can span several segments.
+
+### CARLA observations and control handoff
+
+Driving vehicle queries report the selected `pos_ref` and the vehicle's
+length in metres (`vehicleLength`).
+Both `initializeCoSimVeh` and `teleportCoSimVeh` convert the supplied point
+to the front before checking overlaps, projecting or transferring control.
+The CARLA bridge already computes the front from the actor's bounding box,
+so it sends `frontBumper`. A client sending the body center directly should
+use `center` and leave the offset to METS-R.
+
+For a CARLA update in projected metres, send a record like this one.
+
+```json
+{
+  "vehicleId": 42, "isPrivate": true, "transformCoordinates": true,
+  "x": 103.6, "y": 27.8, "z": 0, "bearing": 90, "speed": 7,
+  "pos_ref": "frontBumper", "segmentResolution": "routeProjection"
+}
+```
+
+| `segmentResolution` | Segment selection | Result |
+| --- | --- | --- |
+| `routeProjection` | Omit segment and lane/path selectors | Project onto the current lane or its neighbours and connected paths along the assigned route. A native match transfers control. |
+| `explicit` | Supply `segmentId`, optionally `laneIndex` or `connectorPathId` | The supplied segment is authoritative. A native segment transfers control. |
+| `retain` | Omit selectors | Keep the existing controlled membership and update the pose only. |
+
+Omitting the mode selects `explicit` with a segment ID and `retain` otherwise.
+These legacy modes discard the assigned route during controlled updates and
+can leave stale lane distances. Use `routeProjection` from the first update
+for vehicles following METS-R routes.
+
+In projected mode, CARLA controls the observed pose and speed. METS-R maintains
+the lane distance and remaining route. The forward boundary margin defaults
+to 0.05 m (`COSIM_SEGMENT_HYSTERESIS` in Data.properties) and is capped at
+one quarter of the receiving lane length. A missed match returns
+`segmentRetained: true`, preserves the last membership and distance, and
+accepts the new pose. A matched record includes `segmentInferred: true`,
+`distanceToSegmentEnd` and projection diagnostics. Stop sending updates when
+`releasedFromCoSim` is true. Native motion resumes at the projected position.
+
+### Vehicle query field changes
+
 - Replace `recoveryReadyTick`, `recoveryWaitSeconds` and `earliestEntryTick` with
   `entryWaitSeconds` in vehicle state, availability, pickup and vehicle-specific route queries.
   This is the remaining planned or recovery delay in seconds. `recoveryRoadId` appears during recovery.
