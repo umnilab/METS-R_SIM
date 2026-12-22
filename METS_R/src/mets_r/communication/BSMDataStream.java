@@ -24,7 +24,12 @@ public class BSMDataStream {
 	/** Default 1-sigma GPS position error in meters (typical consumer-grade GNSS). */
 	public static final double DEFAULT_COORDINATE_RANDOMNESS = 2.0;
 
-	public static Random RANDOM = new Random(GlobalVariables.RandomGenerator.nextInt());
+	// Class loading (including the first snapshot) must never consume a vehicle seed.
+	public static Random RANDOM = newNoiseRandom();
+
+	public static Random newNoiseRandom() {
+		return new Random(GlobalVariables.RANDOM_SEED ^ 0x42534dL); // "BSM"
+	}
 
 	public int vid;
 	public int utc_fix_mode;

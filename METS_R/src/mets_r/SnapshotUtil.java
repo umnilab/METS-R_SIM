@@ -1072,6 +1072,9 @@ public class SnapshotUtil {
 			cs.updateCapacity();
 		}
 
+		// The previous run's active roads and travel-time observations must not
+		// leak into tick zero. Serial routing uses these indexes too.
+		ContextCreator.getRoadContext().rebuildActiveRoadsFromState();
 		GlobalVariables.RandomGenerator = deserializeRandom(globalRandomStr);
 		BSMDataStream.setRandom(deserializeRandom(bsmRandomStr));
 		setAgentIDCounter(savedAgentID);

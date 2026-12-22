@@ -50,10 +50,12 @@ public class BusSchedule {
 	private ConcurrentHashMap<Integer, Integer> ongoingSchedules;
 	
 	// For generating bus routes
-	public static Random rand_route_only = new Random(GlobalVariables.RandomGenerator.nextInt());
+	public static Random rand_route_only;
 	public static int route_num = 0;
 
 	public BusSchedule() {
+		// Reserve the same route seed on every build, independent of class loading.
+		rand_route_only = new Random(GlobalVariables.RandomGenerator.nextInt());
 		routeIDs = new ArrayList<Integer>();
 		routeID2RouteName = new HashMap<Integer, String>();
 		routeName2RouteID = new HashMap<String, Integer>();

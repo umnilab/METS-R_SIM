@@ -298,6 +298,8 @@ public class ContextCreator {
 	/* Functions */
 	// Initializing simulation agents
 	public static void buildSubContexts() {
+		// Reserve IDs for the initial fleet before recording the next available ID.
+		agentID = 0;
 		mets_r.facility.LaneAccessControl.reset();
 		// Initialize facilities
 		cityContext = new CityContext();
@@ -320,18 +322,19 @@ public class ContextCreator {
 		cityContext.modifyRoadNetwork(); // This initializes data for path calculation, DO NOT remove it
 
 		initializePartitions();
+		if (GlobalVariables.MULTI_THREADING && GlobalVariables.ACTIVE_ROAD_STEPPING) {
+			getRoadContext().rebuildActiveRoadsFromState();
+		}
 	}
 
 	private static void initializePartitions() {
-		if (!GlobalVariables.MULTI_THREADING) return;
-		partitioner.first_run();
-		if (GlobalVariables.ACTIVE_ROAD_STEPPING) getRoadContext().rebuildActiveRoadsFromState();
-
+		if (GlobalVariables.MULTI_THREADING) partitioner.first_run();
 	}
 
 	// The offset remains part of the snapshot schema. Only the simulation
 	// thread advances physicalTick, and controls can rebase it at a boundary.
-	private static volatile int physicalTick = -1;
+	private static final int PRE_START_TICK = -1;
+	private static volatile int physicalTick = PRE_START_TICK;
 	public static volatile int initTick = 0;
 	private static volatile TickSchedule schedule;
 	private static volatile boolean stopRequested;
@@ -403,7 +406,6 @@ public class ContextCreator {
 		buildSubContexts();
 		logger.info("Scheduling events");
 		schedule = new TickSchedule();
-		agentID = 0;
 		initialSnapshot = SnapshotUtil.captureToMemory();
 		readyPending = GlobalVariables.SYNCHRONIZED;
 		if (manager != null && !readyPending) manager.startServer();
@@ -599,9 +601,7 @@ public class ContextCreator {
 		coSimRoads.clear();
 		rebaseClock(0, true);
 
-		GlobalVariables.RandomGenerator = new java.util.Random(GlobalVariables.RANDOM_SEED);
-		BusSchedule.rand_route_only = new Random(GlobalVariables.RandomGenerator.nextInt());
-		BSMDataStream.setRandom(new Random(GlobalVariables.RandomGenerator.nextInt()));
+		GlobalVariables.RandomGenerator = new Random(GlobalVariables.RANDOM_SEED);
 		BusSchedule.route_num = 0;
 
 		recreateAggregateLogger();
@@ -656,13 +656,11 @@ public class ContextCreator {
 		// 1788 -> 2102 at tick=0 over successive resets even with zero fleet).
 		SumoXML.data = null;
 
-		// Reload variables
-		rebaseClock(0, true);
+		// Construct roads, signals and plans at the same logical time as build().
+		rebaseClock(PRE_START_TICK, false);
 
-		agentID = 0;
-		GlobalVariables.RandomGenerator = new java.util.Random(GlobalVariables.RANDOM_SEED);
-		BusSchedule.rand_route_only = new Random(GlobalVariables.RandomGenerator.nextInt());
-		BSMDataStream.RANDOM = new Random(GlobalVariables.RandomGenerator.nextInt());
+		GlobalVariables.RandomGenerator = new Random(GlobalVariables.RANDOM_SEED);
+		BSMDataStream.setRandom(BSMDataStream.newNoiseRandom());
 		BusSchedule.route_num = 0;
 
 		recreateAggregateLogger();
@@ -675,8 +673,9 @@ public class ContextCreator {
 		}
 		resetScheduledProfiling();
 
-		// Regenerate the sub-contexts
+		// Only expose tick zero after the pre-start state is ready.
 		buildSubContexts();
+		rebaseClock(0, true);
 
 		// Post-reset integrity check: verify the new road network is truly fresh.
 		// If any road still reports a non-zero vehicle count immediately after
@@ -764,7 +763,6 @@ public class ContextCreator {
 		recreateAggregateLogger();
 		background_traffic = new BackgroundTraffic();
 		travel_demand = new TravelDemand();
-		BusSchedule.rand_route_only = new Random(GlobalVariables.RandomGenerator.nextInt());
 		BusSchedule.route_num = 0;
 		bus_schedule = new BusSchedule();
 		for (Zone z : getZoneContext().getAll()) {
@@ -826,7 +824,6 @@ public class ContextCreator {
 		recreateAggregateLogger();
 		background_traffic = new BackgroundTraffic();
 		travel_demand = new TravelDemand();
-		BusSchedule.rand_route_only = new Random(GlobalVariables.RandomGenerator.nextInt());
 		BusSchedule.route_num = 0;
 		bus_schedule = new BusSchedule();
 		partitioner = new MetisPartition(GlobalVariables.N_Partition);

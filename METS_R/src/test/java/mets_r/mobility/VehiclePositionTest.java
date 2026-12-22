@@ -26,6 +26,10 @@ import org.locationtech.jts.geom.Coordinate;
 
 import mets_r.ContextCreator;
 import mets_r.GlobalVariables;
+import mets_r.SnapshotUtil;
+import mets_r.communication.BSMDataStream;
+import mets_r.facility.ChargingStationContext;
+import mets_r.facility.SignalContext;
 import mets_r.data.input.SumoXML;
 import mets_r.facility.CityContext;
 import mets_r.facility.ConnectorRoad;
@@ -840,6 +844,39 @@ class VehiclePositionTest {
 			GlobalVariables.ZONES_CSV = csv;
 		}
 		ContextCreator.getCityContext().addSubContext(new VehicleContext(true));
+	}
+
+	@Test
+	void connectingAndRestoringReplayTheSameFirstDriver() {
+		installVehicleContext();
+		String shape = GlobalVariables.CHARGER_SHAPEFILE, csv = GlobalVariables.CHARGER_CSV;
+		var background = ContextCreator.background_traffic;
+		String expected = SnapshotUtil.serializeRandom(GlobalVariables.RandomGenerator);
+		Random noise = BSMDataStream.getRandom();
+		try {
+			GlobalVariables.CHARGER_SHAPEFILE = GlobalVariables.CHARGER_CSV = "";
+			ContextCreator.getCityContext().addSubContext(new ChargingStationContext());
+			ContextCreator.getCityContext().addSubContext(new SignalContext());
+			var baseline = SnapshotUtil.captureToMemory();
+			assertEquals(expected, SnapshotUtil.serializeRandom(GlobalVariables.RandomGenerator));
+			// Startup connects after taking the baseline. Reset keeps the same socket.
+			new QueryMessageHandler();
+			assertEquals(expected, SnapshotUtil.serializeRandom(GlobalVariables.RandomGenerator));
+			Vehicle first = new Vehicle(Vehicle.GV, 0, 5);
+			ContextCreator.getRoadContext().markRoadActive(road);
+			SnapshotUtil.restoreToCurrentContexts(baseline);
+			assertEquals(0, ContextCreator.getRoadContext().getActiveRoadCount());
+			assertTrue(ContextCreator.getRoadContext().getTravelTimeEstimatorRoadsSnapshot().isEmpty());
+			Vehicle replay = new Vehicle(Vehicle.GV, 0, 5);
+			assertEquals(first.getID(), replay.getID());
+			assertEquals(SnapshotUtil.serializeRandom(first.getRandomCarFollow()),
+					SnapshotUtil.serializeRandom(replay.getRandomCarFollow()));
+		} finally {
+			GlobalVariables.CHARGER_SHAPEFILE = shape;
+			GlobalVariables.CHARGER_CSV = csv;
+			ContextCreator.background_traffic = background;
+			BSMDataStream.setRandom(noise);
+		}
 	}
 
 	private Vehicle routedCar(Road target) {

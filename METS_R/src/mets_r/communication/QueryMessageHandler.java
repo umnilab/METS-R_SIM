@@ -44,7 +44,9 @@ import mets_r.communication.MessageClass.*;
 public class QueryMessageHandler extends MessageHandler {
 	private static final double MILE_IN_METERS = 1609.344;
 	private static final double DEFAULT_ALMOST_FINISHED_TAXI_MILES = 5.0;
-	private Random rand_route = new Random(GlobalVariables.RandomGenerator.nextInt());
+	private Random routeRandom;
+	private long routeEpoch = -1;
+
 	private HashMap<String, Integer> roadIndexByOrigIDCache = null;
 	private int roadIndexCacheRoadCount = -1;
 	private Object roadIndexCacheRoadContext = null;
@@ -60,6 +62,17 @@ public class QueryMessageHandler extends MessageHandler {
 	private static long cachedRoutingTopologyVersion = Long.MIN_VALUE;
 	private static List<RoutingTopologyEntry> cachedRoutingTopology =
 			Collections.emptyList();
+
+	// Opening a socket must not consume a vehicle seed. A socket can survive
+	// reset, so restart its independent route choices with the simulation.
+	private Random routeRandom() {
+		long epoch = ContextCreator.getRunEpoch();
+		if (routeEpoch != epoch) {
+			routeRandom = new Random(GlobalVariables.RANDOM_SEED ^ 0x524f555445L); // "ROUTE"
+			routeEpoch = epoch;
+		}
+		return routeRandom;
+	}
 
 	public QueryMessageHandler() {
 		messageHandlers.put("tick", this::getTick);
@@ -2788,7 +2801,7 @@ public class QueryMessageHandler extends MessageHandler {
 
 				if(orig!=null && dest!=null) {
 				// Get the list of road ID (route)
-					List<Road> roadList = RouteContext.shortestPathRoute(orig, dest, this.rand_route,
+					List<Road> roadList = RouteContext.shortestPathRoute(orig, dest, routeRandom(),
 							originCoordDestCoordTransform.resolvedAccessCategory());
 					if(roadList != null) {
 						HashMap<String, Object> record2 = new HashMap<String, Object>();
@@ -2852,7 +2865,7 @@ public class QueryMessageHandler extends MessageHandler {
 				Road destRoad = ContextCreator.getCityContext().findRoadWithOrigID(origRoadDestRoad.destinationRoadId);
 				if(origRoad!=null && destRoad!=null) {
 				// Get the list of road ID (route)
-					List<Road> roadList = RouteContext.shortestPathRoute(origRoad, destRoad, this.rand_route,
+					List<Road> roadList = RouteContext.shortestPathRoute(origRoad, destRoad, routeRandom(),
 							queryVehicle == null ? origRoadDestRoad.resolvedAccessCategory() : queryVehicle.getAccessCategory(),
 							queryVehicle != null && queryVehicle.canLeaveRestrictedOrigin());
 					if(roadList != null) {
