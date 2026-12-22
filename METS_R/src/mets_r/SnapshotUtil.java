@@ -205,6 +205,7 @@ public class SnapshotUtil {
 		m.put("vehicleSensorType", v.getVehicleSensorType());
 		m.put("vehicleState", v.getState());
 		m.put("length", v.length());
+		v.saveDrivingState(m);
 		m.put("coordX", v.getCurrentCoord().x);
 		m.put("coordY", v.getCurrentCoord().y);
 		m.put("coordZ", v.getCurrentCoord().z);
@@ -1056,6 +1057,7 @@ public class SnapshotUtil {
 		restoreRoadEnteringQueues(snapshot.roadSnapshots, restoredVehicleMap);
 		restoreLaneChangeStates(snapshot.vehicleSnapshots, restoredVehicleMap);
 		restoreConnectorStates(snapshot.vehicleSnapshots, restoredVehicleMap);
+		restoreDrivingStates(snapshot.vehicleSnapshots, restoredVehicleMap);
 		ContextCreator.getVehicleContext().rebuildPendingTaxiRequestIndex();
 
 		for (ChargingStation cs : ContextCreator.getChargingStationContext().getAll()) {
@@ -1635,6 +1637,7 @@ public class SnapshotUtil {
 		restoreRoadEnteringQueues(roadSnapshots, restoredVehicleMap);
 		restoreLaneChangeStates(vehicleSnapshots, restoredVehicleMap);
 		restoreConnectorStates(vehicleSnapshots, restoredVehicleMap);
+		restoreDrivingStates(vehicleSnapshots, restoredVehicleMap);
 
 		// 12. Restore charging station queues (now that vehicles are created)
 		for (ChargingStation cs : ContextCreator.getChargingStationContext().getAll()) {
@@ -1966,6 +1969,16 @@ public class SnapshotUtil {
 							? toDouble(vs.get("laneChangeLateralDistanceMeters")) : 0.0);
 		}
 	}
+
+	private static void restoreDrivingStates(ArrayList<HashMap<String, Object>> records,
+			HashMap<Integer, Vehicle> vehicles) {
+		if (records == null) return;
+		for (HashMap<String, Object> state : records) {
+			Vehicle vehicle = vehicles.get(toInt(state.get("id")));
+			if (vehicle != null) vehicle.restoreDrivingState(state);
+		}
+	}
+
 	private static void restoreConnectorStates(
 			ArrayList<HashMap<String, Object>> vehicleSnapshots,
 			HashMap<Integer, Vehicle> restoredVehicleMap) {

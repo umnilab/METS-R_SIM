@@ -12,6 +12,11 @@ sh ./mvnw clean verify
 
 On Windows use `.\mvnw.cmd clean verify` in PowerShell.
 
+VS Code and Eclipse use `METS_R/build/m2e/` for automatic builds so they can run
+while Maven writes to `METS_R/target/`. If an existing workspace still uses
+`target/classes` and Maven reports missing `.class` files during `testCompile`,
+run **Java: Reload Projects** in VS Code or **Maven > Update Project** in Eclipse.
+
 | Area | Source |
 | --- | --- |
 | Initialization, tick boundaries and shutdown | [ContextCreator](https://github.com/umnilab/METS-R_SIM/blob/master/METS_R/src/mets_r/ContextCreator.java) |

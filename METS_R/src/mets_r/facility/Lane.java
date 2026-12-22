@@ -409,6 +409,35 @@ public class Lane {
 		return firstVehicle_;
 	}
 
+	// The owning worker publishes once at the end of part 1. The existing
+	// part 1/2 handoff makes this visible until every worker finishes moving.
+	private Vehicle.FollowingLeader entrance;
+	private int entranceTick;
+	private long entranceEpoch;
+
+	void publishEntrance(Iterable<Vehicle> reservations, int tick, long epoch) {
+		Vehicle occupant = lastVehicle_;
+		double rear = occupant == null ? Double.NEGATIVE_INFINITY : occupant.getRearDistanceToNextJunction();
+		if (reservations != null) {
+			for (Vehicle candidate : reservations) {
+				double reservedRear = candidate.getLaneChangeReservedDistance(this) + candidate.length();
+				if (reservedRear > rear) {
+					occupant = candidate;
+					rear = reservedRear;
+				}
+			}
+		}
+		entrance = occupant == null ? null : occupant.followingLeader(length - rear);
+		entranceTick = tick;
+		entranceEpoch = epoch;
+	}
+
+	public Vehicle.FollowingLeader publishedEntrance() {
+		// Inactive roads can skip entire ticks. Loads and resets can reuse a tick number.
+		return entranceTick == ContextCreator.getCurrentTick() && entranceEpoch == ContextCreator.getRunEpoch()
+				? entrance : null;
+	}
+
 	public Vehicle lastVehicle() {
 		return lastVehicle_;
 	}

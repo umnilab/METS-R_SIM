@@ -273,4 +273,16 @@
       </plugin>
     </plugins>
   </build>
+  <profiles>
+    <!-- Keep Eclipse and VS Code auto-builds out of Maven's target during clean verify. -->
+    <profile>
+      <id>m2e</id>
+      <activation>
+        <property><name>m2e.version</name></property>
+      </activation>
+      <build>
+        <directory>build/m2e</directory>
+      </build>
+    </profile>
+  </profiles>
 </project>

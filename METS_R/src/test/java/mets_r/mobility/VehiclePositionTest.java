@@ -18,6 +18,8 @@ import mets_r.facility.ZoneContext;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.locationtech.jts.geom.Coordinate;
@@ -30,6 +32,7 @@ import mets_r.facility.ConnectorRoad;
 import mets_r.facility.Junction;
 import mets_r.facility.JunctionContext;
 import mets_r.facility.Lane;
+import mets_r.facility.LaneAccessControl;
 import mets_r.facility.LaneContext;
 import mets_r.facility.Road;
 import mets_r.facility.RoadContext;
@@ -46,6 +49,7 @@ class VehiclePositionTest {
 	private final SumoXML sumo = SumoXML.data;
 	private final CityContext city = ContextCreator.cityContext;
 	private final int initTick = ContextCreator.initTick;
+	private final String followingModel = GlobalVariables.CAR_FOLLOWING_MODEL;
 	private final float step = GlobalVariables.SIMULATION_STEP_SIZE;
 	private Field contextField, agentField;
 	private Object previousContext;
@@ -84,6 +88,7 @@ class VehiclePositionTest {
 		contextField.set(null, previousContext);
 		agentField.setInt(null, previousAgent);
 		ContextCreator.initTick = initTick;
+		GlobalVariables.CAR_FOLLOWING_MODEL = followingModel;
 		GlobalVariables.SIMULATION_STEP_SIZE = step;
 		GlobalVariables.RandomGenerator = random;
 		GlobalVariables.NETWORK_FILE = network;
@@ -283,6 +288,13 @@ class VehiclePositionTest {
 	}
 
 	private Lane connectTo(int length) {
+		Lane receiving = makeDownstreamRoad(length);
+		ContextCreator.getRoadContext().rebuildConnectorTopology();
+		return receiving;
+	}
+
+	// Finish adding every source/target lane pair before the connector is cached.
+	private Lane makeDownstreamRoad(int length) {
 		Road target = new Road(20, length);
 		ContextCreator.getRoadContext().put(target.getID(), target);
 		Lane receiving = addLane(target, 201, 102, 0, length);
@@ -295,8 +307,481 @@ class VehiclePositionTest {
 		road.setDownStreamJunction(junction.getID());
 		target.setUpStreamJunction(junction.getID());
 		road.addDownStreamRoad(target.getID());
-		ContextCreator.getRoadContext().rebuildConnectorTopology();
 		return receiving;
+	}
+
+	private Vehicle approaching(Lane source, Road target, double remaining) {
+		Vehicle car = new Vehicle(Vehicle.GV, 0, 5);
+		road.teleportVehicle(car, source, remaining);
+		car.setRoadPath(new ArrayList<>(List.of(road, target)));
+		car.setNextRoadDirectly(target);
+		return car;
+	}
+
+	@Test
+	void followsThroughEmptyConnectorUsingItsLengthAndTheLeadersRearBumper() {
+		Lane receiving = connectTo(100);
+		Road next = receiving.getRoad();
+		Vehicle car = approaching(lane, next, 12);
+		assertNull(car.vehicleAhead());
+		Vehicle bus = new Vehicle(Vehicle.EBUS, 0, 12);
+		next.teleportVehicle(bus, receiving, 80);
+		ConnectorRoad via = ContextCreator.getRoadContext().getConnector(road, next);
+		double length = via.getPathLength(via.getPath(lane, receiving));
+		assertTrue(length > 0);
+		assertSame(bus, car.vehicleAhead());
+		assertEquals(12 + length + 20 - 12, car.gapDistance(bus), EPS);
+		assertNull(car.getNextLane(), "preview must not change the route-prepared lane");
+		Vehicle local = approaching(lane, next, 4);
+		assertSame(local, car.vehicleAhead());
+		assertEquals(3, car.gapDistance(local), EPS);
+	}
+
+	@Test
+	void followsConnectorOccupantBeforeReceivingLaneAndAcrossTheHandoff() {
+		Lane receiving = connectTo(100);
+		Road next = receiving.getRoad();
+		Vehicle first = new Vehicle(Vehicle.GV, 0, 5);
+		next.teleportVehicle(first, receiving, 75);
+		Vehicle middle = approaching(lane, next, 0);
+		assertTrue(middle.executeRoadTransition(receiving, next));
+		Vehicle car = approaching(lane, next, 15);
+		assertSame(middle, car.vehicleAhead());
+		assertEquals(10, car.gapDistance(middle), EPS);
+		assertSame(first, middle.vehicleAhead());
+		double length = middle.getLane().getLength();
+		assertEquals(length + 20, middle.gapDistance(first), EPS);
+		middle.updateCoordByDx(10);
+		assertTrue(middle.changeRoad());
+		assertSame(middle, car.vehicleAhead());
+		assertEquals(10 + length, car.gapDistance(middle), EPS);
+	}
+
+	@Test
+	void previewsOnlyTheSelectedLaneAndHonorsItsReservations() {
+		Lane receiving = connectTo(100);
+		Road next = receiving.getRoad();
+		Lane parallel = addLane(next, 202, 102, 3.5, 100);
+		Vehicle car = approaching(lane, next, 12);
+		Vehicle adjacent = new Vehicle(Vehicle.GV, 0, 5);
+		next.teleportVehicle(adjacent, parallel, 87);
+		assertNull(car.vehicleAhead());
+		assertTrue(adjacent.changeLane(receiving));
+		assertSame(adjacent, car.vehicleAhead());
+		ConnectorRoad via = ContextCreator.getRoadContext().getConnector(road, next);
+		assertEquals(12 + via.getPathLength(via.getPath(lane, receiving)) + 13 - 5,
+				car.gapDistance(adjacent), EPS);
+	}
+
+	@Test
+	void emptyOrStaleRouteDoesNotFollowAnUnrelatedSuccessor() {
+		Lane receiving = connectTo(100);
+		Road next = receiving.getRoad();
+		Vehicle lead = new Vehicle(Vehicle.GV, 0, 5);
+		next.teleportVehicle(lead, receiving, 85);
+		Vehicle car = approaching(lane, next, 7);
+		car.setNextRoadDirectly(null);
+		assertNull(car.vehicleAhead());
+		car.setNextRoadDirectly(next);
+		car.setRoadPath(new ArrayList<>(List.of(road, new Road(30, 100))));
+		assertNull(car.vehicleAhead());
+	}
+
+	private record ParallelLanes(Lane adjacent, Lane straight, Lane otherStraight) {}
+
+	private ParallelLanes parallelLanes() {
+		Lane straight = makeDownstreamRoad(100);
+		Lane adjacent = addLane(road, 102, 0, 3.5, 100);
+		Lane otherStraight = addLane(straight.getRoad(), 202, 102, 3.5, 100);
+		adjacent.getDownStreamLanes().clear();
+		adjacent.addDownStreamLane(otherStraight.getID());
+		ContextCreator.getRoadContext().rebuildConnectorTopology();
+		return new ParallelLanes(adjacent, straight, otherStraight);
+	}
+
+	private void finishManeuver(Vehicle car, Lane expected) {
+		assertTrue(car.isLaneChanging());
+		for (int i = 0; i < 100 && car.isLaneChanging(); i++) car.move();
+		assertFalse(car.isLaneChanging());
+		assertSame(expected, car.getLane());
+	}
+
+	@Test
+	void midManeuverRouteRefreshDoesNotForceAReturnToTheOldLane() {
+		installVehicleContext();
+		ParallelLanes pair = parallelLanes();
+		Road next = pair.straight().getRoad();
+		Vehicle car = approaching(lane, next, 60);
+		car.assignNextLane();
+		assertTrue(car.changeLane(pair.adjacent()));
+		car.move();
+		assertTrue(car.isLaneChanging());
+		List<Road> route = new ArrayList<>(List.of(road, next));
+		assertTrue(car.updateRoute(route));
+		assertSame(pair.straight(), car.getNextLane());
+		finishManeuver(car, pair.adjacent());
+		assertSame(pair.otherStraight(), car.getNextLane());
+		assertTrue(car.isInCorrectLane());
+		assertSame(next, car.getNextRoad());
+		assertSame(route, car.getRoadPath());
+		assertEquals(60, car.getDistanceToNextJunction(), EPS);
+	}
+
+	@Test
+	void restoredManeuverAlsoRechecksThePreparedLaneAtCompletion() {
+		ParallelLanes pair = parallelLanes();
+		Vehicle car = approaching(pair.adjacent(), pair.straight().getRoad(), 18);
+		car.assignNextLane();
+		assertSame(pair.otherStraight(), car.getNextLane());
+		assertTrue(car.restoreLaneChangeManeuver(lane, 3.5, 4, 3.5));
+		finishManeuver(car, lane);
+		assertSame(pair.straight(), car.getNextLane());
+	}
+
+	@Test
+	void completedLaneChangeKeepsAnEarlierTurnPreparation() {
+		ParallelLanes pair = parallelLanes();
+		Road next = pair.straight().getRoad();
+		Road turn = new Road(30, 100);
+		ContextCreator.getRoadContext().put(turn.getID(), turn);
+		Lane exit = addLane(turn, 301, 204, 0, 100);
+		next.addDownStreamRoad(turn.getID());
+		pair.straight().addDownStreamLane(exit.getID());
+		Vehicle car = approaching(lane, next, 60);
+		car.setRoadPath(new ArrayList<>(List.of(road, next, turn)));
+		car.assignNextLane();
+		assertTrue(car.changeLane(pair.adjacent()));
+		finishManeuver(car, pair.adjacent());
+		assertSame(pair.straight(), car.getNextLane(), "only this lane feeds the following turn directly");
+		assertFalse(car.isInCorrectLane());
+		assertEquals(List.of(road, next, turn), car.getRoadPath());
+	}
+
+	@Test
+	void completedLaneChangeDoesNotSelectARestrictedSuccessor() {
+		ParallelLanes pair = parallelLanes();
+		Vehicle car = approaching(lane, pair.straight().getRoad(), 60);
+		car.assignNextLane();
+		assertTrue(car.changeLane(pair.adjacent()));
+		try {
+			LaneAccessControl.configure(pair.otherStraight().getID(), LaneAccessControl.BUS, List.of(), 0);
+			finishManeuver(car, pair.adjacent());
+			assertSame(pair.straight(), car.getNextLane());
+			assertFalse(car.isInCorrectLane());
+		} finally {
+			LaneAccessControl.reset();
+		}
+	}
+
+	@ParameterizedTest
+	@CsvSource({"true", "false"})
+	void accelerationUsesReservationsFromEitherRoadOrder(boolean sourceFirst) {
+		installVehicleContext();
+		GlobalVariables.SIMULATION_STEP_SIZE = 0.2f;
+		GlobalVariables.CAR_FOLLOWING_MODEL = "WIEDEMANN99";
+		Lane target = connectTo(100);
+		Road down = target.getRoad();
+		Lane other = addLane(down, 202, 102, 3.5, 100);
+		Vehicle car = approaching(lane, down, 7);
+		car.setState(Vehicle.PRIVATE_TRIP);
+		car.assignNextLane();
+		car.setDesiredSpeed(20);
+		car.setSpeed(7);
+		car.setAccRate(0);
+		Vehicle front = new Vehicle(Vehicle.GV, 0, 6) {
+			@Override public void calcLaneChangingState(int tick) {
+				changeLane(target);
+			}
+		};
+		down.teleportVehicle(front, other, 99);
+		front.setState(Vehicle.PRIVATE_TRIP);
+		front.setDesiredSpeed(20);
+		front.setSpeed(0);
+
+		if (sourceFirst) road.stepPart1();
+		down.stepPart1();
+		if (!sourceFirst) road.stepPart1();
+		assertTrue(front.isLaneChanging());
+		road.stepPart2();
+		assertEquals(-4.0, car.currentAcc(), EPS);
+	}
+
+	@ParameterizedTest
+	@CsvSource({"0.2,true", "0.5,true", "0.2,false", "0.5,false"})
+	void clampUsesPublishedRearEvenAfterDownstreamMoves(float dt, boolean merging) {
+		installVehicleContext();
+		GlobalVariables.SIMULATION_STEP_SIZE = dt;
+		Lane target = connectTo(100);
+		Road down = target.getRoad();
+		Vehicle car = approaching(lane, down, 4);
+		assertTrue(car.assertNextLaneForCoSimInitialization(down, target));
+		Vehicle front = new Vehicle(Vehicle.GV, 0, 6);
+		down.teleportVehicle(front, merging ? addLane(down, 202, 102, 3.5, 100) : target, 99);
+		if (merging) assertTrue(front.restoreLaneChangeManeuver(target, 4 - dt / 2, 4, 3.5));
+		front.setState(Vehicle.PRIVATE_TRIP);
+		car.setState(Vehicle.PRIVATE_TRIP);
+		car.setSpeed(7);
+		front.setSpeed(merging ? 0 : 2);
+		assertTrue(car.controlVehicleAcc(0));
+		assertTrue(front.controlVehicleAcc(0));
+
+		road.stepPart1();
+		down.stepPart1();
+		double space = car.gapDistance(front);
+		assertTrue(space > 0 && space < 7 * dt);
+		Vehicle.FollowingLeader frozen = target.publishedEntrance();
+		assertEquals(-5, frozen.gap(), EPS);
+		down.stepPart2();
+		assertFalse(front.isLaneChanging());
+		assertSame(target, front.getLane());
+		assertSame(frozen, target.publishedEntrance());
+		road.stepPart2();
+		assertEquals(space, 4 - car.getDistanceToNextJunction(), EPS);
+		assertTrue(4 - car.getDistanceToNextJunction() <= space + EPS);
+
+		ContextCreator.initTick--;
+		assertNull(target.publishedEntrance());
+	}
+
+	@ParameterizedTest
+	@CsvSource({"true", "false"})
+	void checkpointKeepsLaneChoiceOriginAcrossAnActiveManeuver(boolean external) {
+		installVehicleContext();
+		ParallelLanes pair = parallelLanes();
+		Road next = pair.straight().getRoad();
+		Vehicle car = approaching(lane, next, 60);
+		car.assignNextLane();
+		assertTrue(car.restoreLaneChangeManeuver(pair.adjacent(), 3.5, 4, 3.5));
+		if (external) assertTrue(car.assertNextLaneForCoSimInitialization(next, pair.straight()));
+		var state = mets_r.SnapshotUtil.snapshotVehicle(car);
+		assertEquals(!external, state.get("nextLaneFromRoute"));
+		if (external) car.assignNextLane();
+		else assertTrue(car.assertNextLaneForCoSimInitialization(next, pair.straight()));
+		car.restoreDrivingState(state);
+		finishManeuver(car, pair.adjacent());
+		assertSame(external ? pair.straight() : pair.otherStraight(), car.getNextLane());
+	}
+
+	@Test
+	void driverValuesAndUnconsumedControlSurviveCheckpoint() {
+		installVehicleContext();
+		Lane target = connectTo(100);
+		Vehicle car = approaching(lane, target.getRoad(), 60);
+		car.assignNextLane();
+		car.setState(Vehicle.PRIVATE_TRIP);
+		car.setSpeed(0);
+		assertTrue(car.controlVehicleAcc(0.5));
+		var saved = mets_r.SnapshotUtil.snapshotVehicle(car);
+		var changed = new java.util.HashMap<>(saved);
+		for (String key : List.of("wiedemann74Ax", "wiedemann74Z", "wiedemann99Z", "wiedemannOscillationSign")) {
+			double value = ((Number) saved.get(key)).doubleValue();
+			changed.put(key, key.equals("wiedemannOscillationSign") ? -value : value + 0.25);
+		}
+		changed.put("hasAccelerationPlan", false);
+		changed.put("accDecided", false);
+		car.restoreDrivingState(changed);
+		assertTrue(car.controlVehicleAcc(1.0));
+		car.restoreDrivingState(saved);
+		car.restoreDrivingState(java.util.Map.of()); // Legacy files omit the optional fields.
+		var actual = new java.util.HashMap<String, Object>();
+		car.saveDrivingState(actual);
+		assertTrue(saved.entrySet().containsAll(actual.entrySet()));
+		assertFalse(car.controlVehicleAcc(1.0));
+		car.calcAccState();
+		car.move();
+		assertEquals(0.5 * GlobalVariables.SIMULATION_STEP_SIZE, car.currentSpeed(), EPS);
+		assertTrue(car.controlVehicleAcc(1.0));
+	}
+
+	@Test
+	void completingAManeuverDoesNotReplaceAnExternallyAssertedTarget() {
+		ParallelLanes pair = parallelLanes();
+		Road next = pair.straight().getRoad();
+		Vehicle car = approaching(lane, next, 60);
+		car.assignNextLane();
+		assertTrue(car.assertNextLaneForCoSimInitialization(next, pair.straight()));
+		assertTrue(car.restoreLaneChangeManeuver(pair.adjacent(), 3.5, 4, 3.5));
+		finishManeuver(car, pair.adjacent());
+		assertSame(pair.straight(), car.getNextLane());
+	}
+
+	@Test
+	void comparesDownstreamGapsOnBothLanesDuringAManeuver() {
+		Lane currentExit = makeDownstreamRoad(100);
+		Road next = currentExit.getRoad();
+		Lane parallel = addLane(road, 102, 0, 3.5, 100);
+		Lane otherExit = addLane(next, 202, 102, 3.5, 100);
+		parallel.getDownStreamLanes().clear();
+		parallel.addDownStreamLane(otherExit.getID());
+		ContextCreator.getRoadContext().rebuildConnectorTopology();
+		Vehicle car = approaching(lane, next, 24);
+		Vehicle far = new Vehicle(Vehicle.GV, 0, 5);
+		Vehicle near = new Vehicle(Vehicle.GV, 0, 5);
+		next.teleportVehicle(far, currentExit, 55);
+		next.teleportVehicle(near, otherExit, 90);
+		assertTrue(car.assertNextLaneForCoSimInitialization(next, currentExit));
+		assertSame(far, car.vehicleAhead());
+		assertTrue(car.restoreLaneChangeManeuver(parallel, 1, 4, 3.5));
+		assertSame(near, car.vehicleAhead());
+		ConnectorRoad via = ContextCreator.getRoadContext().getConnector(road, next);
+		assertEquals(24 + via.getPathLength(via.getPath(parallel, otherExit)) + 10 - 5,
+				car.gapDistance(near), EPS);
+		assertSame(currentExit, car.getNextLane());
+	}
+
+	@Test
+	void followsThePreferredSuccessorUnlessAccessIsRestricted() {
+		Lane first = makeDownstreamRoad(100);
+		Road next = first.getRoad();
+		Lane preferred = addLane(next, 202, 102, 3.5, 100);
+		lane.addDownStreamLane(preferred.getID());
+		ContextCreator.getRoadContext().rebuildConnectorTopology();
+		Vehicle car = approaching(lane, next, 20);
+		Vehicle closer = new Vehicle(Vehicle.GV, 0, 5);
+		Vehicle farther = new Vehicle(Vehicle.GV, 0, 5);
+		next.teleportVehicle(closer, first, 90);
+		next.teleportVehicle(farther, preferred, 70);
+		assertTrue(car.assertNextLaneForCoSimInitialization(next, preferred));
+		assertSame(farther, car.vehicleAhead());
+		try {
+			Lane closed = LaneAccessControl.configure(preferred.getID(), LaneAccessControl.BUS, List.of(), 0);
+			assertSame(closer, car.vehicleAhead());
+			assertSame(closed, car.getNextLane());
+		} finally {
+			LaneAccessControl.reset();
+		}
+	}
+
+	@Test
+	void overlappingRearBumperClampsGapWithoutBypassingExitClearance() {
+		Lane receiving = connectTo(100);
+		Road next = receiving.getRoad();
+		Vehicle car = approaching(lane, next, 0);
+		assertTrue(car.executeRoadTransition(receiving, next));
+		car.updateCoordByDx(10);
+		Vehicle leader = new Vehicle(Vehicle.GV, 0, 5);
+		next.teleportVehicle(leader, receiving, 99);
+		assertSame(leader, car.vehicleAhead());
+		assertEquals(0, car.gapDistance(leader), EPS);
+		assertFalse(car.changeRoad());
+		assertInstanceOf(ConnectorRoad.class, car.getRoad());
+	}
+
+	@Test
+	void frontMayExitWithLessThanOneVehicleLengthFree() {
+		Lane receiving = connectTo(100);
+		Road next = receiving.getRoad();
+		Vehicle car = approaching(lane, next, 0);
+		assertTrue(car.executeRoadTransition(receiving, next));
+		car.updateCoordByDx(10);
+		next.teleportVehicle(new Vehicle(Vehicle.GV, 0, 5), receiving, 94);
+		assertTrue(car.changeRoad());
+		assertSame(receiving, car.getLane());
+		assertEquals(100, car.getDistanceToNextJunction(), EPS);
+		assertEquals(1, car.gapDistance(car.vehicleAhead()), EPS);
+	}
+
+	@Test
+	void transferRechecksReservedRearEvenWhenPhysicalLaneIsEmpty() {
+		Lane receiving = connectTo(100);
+		Road next = receiving.getRoad();
+		Lane parallel = addLane(next, 202, 102, 3.5, 100);
+		Vehicle car = approaching(lane, next, 0);
+		assertTrue(car.executeRoadTransition(receiving, next));
+		car.updateCoordByDx(10);
+		Vehicle leader = new Vehicle(Vehicle.GV, 0, 5);
+		next.teleportVehicle(leader, parallel, 99);
+		assertTrue(leader.changeLane(receiving));
+		assertNull(receiving.lastVehicle());
+		assertFalse(car.changeRoad());
+		assertInstanceOf(ConnectorRoad.class, car.getRoad());
+	}
+
+	@Test
+	void brakingBeforeShortConnectorRespectsProtrudingRearAndStopsAtContact() {
+		Lane receiving = connectTo(100);
+		Road next = receiving.getRoad();
+		Vehicle car = approaching(lane, next, 4);
+		assertTrue(car.assertNextLaneForCoSimInitialization(next, receiving));
+		Vehicle leader = new Vehicle(Vehicle.GV, 0, 6);
+		next.teleportVehicle(leader, receiving, 99);
+		double available = car.gapDistance(leader);
+		assertTrue(available > 0.9 && available < 1.1);
+		car.setSpeed(7);
+		car.move();
+		assertSame(lane, car.getLane());
+		assertEquals(4 - available, car.getDistanceToNextJunction(), EPS);
+		assertEquals(0, car.currentSpeed(), EPS);
+		car.move();
+		assertEquals(4 - available, car.getDistanceToNextJunction(), EPS);
+		assertEquals(0, car.currentSpeed(), EPS);
+	}
+
+	@Test
+	void longConnectorAdmitsAtContactButRejectsOverlap() {
+		Lane receiving = makeDownstreamRoad(100);
+		Road next = receiving.getRoad();
+		receiving.setCoords(new Coordinate[] { at(120, 0), at(220, 0) });
+		next.setCoords(receiving.getCoords());
+		ContextCreator.getJunctionContext().get(1).setCoord(at(110, 0));
+		ContextCreator.getRoadContext().rebuildConnectorTopology();
+		Vehicle leader = approaching(lane, next, 0);
+		assertTrue(leader.executeRoadTransition(receiving, next));
+		assertTrue(leader.getLane().getLength() > 19);
+		Vehicle car = approaching(lane, next, 0);
+		leader.updateCoordByDx(4);
+		assertFalse(car.executeRoadTransition(receiving, next));
+		leader.updateCoordByDx(1);
+		assertTrue(car.executeRoadTransition(receiving, next));
+		assertSame(leader.getLane(), car.getLane());
+		assertEquals(0, car.gapDistance(leader), EPS);
+	}
+
+	@Test
+	void shortConnectorStillRequiresExclusiveAdmission() {
+		Lane receiving = connectTo(100);
+		Road next = receiving.getRoad();
+		Vehicle leader = new Vehicle(Vehicle.GV, 0, 1);
+		road.teleportVehicle(leader, lane, 0);
+		leader.setRoadPath(new ArrayList<>(List.of(road, next)));
+		leader.setNextRoadDirectly(next);
+		assertTrue(leader.executeRoadTransition(receiving, next));
+		leader.updateCoordByDx(1.5);
+		Vehicle car = approaching(lane, next, 0);
+		assertTrue(car.entranceGap(leader.getLane()) > 0);
+		assertFalse(car.executeRoadTransition(receiving, next));
+	}
+
+	@Test
+	void shortReceivingLaneDoesNotHideTheNextVehiclesRear() {
+		Lane receiving = makeDownstreamRoad(2);
+		Road next = receiving.getRoad();
+		Road end = new Road(30, 100);
+		ContextCreator.getRoadContext().put(end.getID(), end);
+		Lane last = addLane(end, 301, 106, 0, 100);
+		end.setCoords(last.getCoords());
+		receiving.getDownStreamLanes().clear();
+		receiving.addDownStreamLane(301);
+		Junction junction = new Junction(2);
+		junction.setCoord(at(105, 0));
+		junction.addUpStreamRoad(next.getID());
+		junction.addDownStreamRoad(end.getID());
+		ContextCreator.getJunctionContext().put(2, junction);
+		next.setDownStreamJunction(2);
+		next.addDownStreamRoad(end.getID());
+		end.setUpStreamJunction(2);
+		ContextCreator.getRoadContext().rebuildConnectorTopology();
+		Vehicle car = approaching(lane, next, 0);
+		car.setRoadPath(new ArrayList<>(List.of(road, next, end)));
+		assertTrue(car.executeRoadTransition(receiving, next));
+		car.updateCoordByDx(10);
+		Vehicle bus = new Vehicle(Vehicle.EBUS, 0, 12);
+		end.teleportVehicle(bus, last, 99);
+		assertFalse(car.changeRoad());
+		assertInstanceOf(ConnectorRoad.class, car.getRoad());
+		bus.updateCoordByDx(8);
+		assertTrue(car.changeRoad());
+		assertSame(receiving, car.getLane());
 	}
 
 	@Test
@@ -646,5 +1131,87 @@ class VehiclePositionTest {
 		assertTrue(observe(103, 0, PROJECT).get("releasedFromCoSim").getAsBoolean());
 		assertSame(target, car.getRoad());
 		assertX(103, car.getCurrentCoord());
+	}
+
+	private Vehicle w99Car(double remaining, double speed) {
+		GlobalVariables.CAR_FOLLOWING_MODEL = "WIEDEMANN99";
+		GlobalVariables.SIMULATION_STEP_SIZE = 0.2f;
+		Vehicle car = new Vehicle(Vehicle.GV, 0, 5.5);
+		road.teleportVehicle(car, lane, remaining);
+		car.setState(Vehicle.PRIVATE_TRIP);
+		car.setDesiredSpeed(20);
+		car.setSpeed(speed);
+		car.setAccRate(0);
+		return car;
+	}
+
+	@ParameterizedTest
+	@CsvSource({"1.5, -1", "1.501, -1", "2.833333, -1", "5.37, -1", "5.37, 1", "6.0, -1"})
+	void w99SettlesBehindStoppedLeaderWithoutCycling(double gap, int sign) throws Exception {
+		Vehicle leader = w99Car(30, 0);
+		Vehicle car = w99Car(35.5 + gap, 0);
+		Field direction = Vehicle.class.getDeclaredField("wiedemannOscillationSign_");
+		direction.setAccessible(true);
+		direction.setDouble(car, sign);
+		assertSame(leader, car.vehicleAhead());
+		int starts = 0;
+		for (int tick = 0; tick < 100; tick++) {
+			boolean stopped = car.currentSpeed() <= EPS;
+			car.calcAccState();
+			car.move();
+			if (stopped && car.currentSpeed() > EPS) starts++;
+			double remaining = car.getDistanceToNextJunction() - leader.getRearDistanceToNextJunction();
+			assertTrue(remaining >= GlobalVariables.WIEDEMANN99_CC0 - EPS);
+		}
+		assertEquals(gap > GlobalVariables.WIEDEMANN99_CC0 ? 1 : 0, starts);
+		assertEquals(GlobalVariables.WIEDEMANN99_CC0, car.gapDistance(leader), 0.001);
+		assertEquals(0, car.currentSpeed(), 0.001);
+	}
+
+	@Test
+	void w99RespectsZeroDesiredSpeedAtRest() {
+		Vehicle leader = w99Car(30, 0);
+		Vehicle car = w99Car(39, 0);
+		car.setDesiredSpeed(0);
+		assertEquals(0, car.calcCarFollowingRate(leader), EPS);
+	}
+
+	@ParameterizedTest
+	@CsvSource({"0.05, -1", "0.95, 1"})
+	void w99AtMatchedSpeedOpensSmallGapsAndClosesLargeOnes(double fraction, int direction) {
+		double speed = 5;
+		double gap = GlobalVariables.WIEDEMANN99_CC0 + speed * GlobalVariables.WIEDEMANN99_CC1
+				+ fraction * GlobalVariables.WIEDEMANN99_CC2;
+		Vehicle leader = w99Car(30, speed);
+		Vehicle car = w99Car(35.5 + gap, speed);
+		assertTrue(direction * car.calcCarFollowingRate(leader) > 0);
+	}
+
+	@Test
+	void w99QueueFollowsAndStopsAfterTheLeaderBrakes() {
+		Vehicle[] cars = new Vehicle[6];
+		for (int i = 0; i < cars.length; i++) cars[i] = w99Car(60 + 7 * i, 0);
+		int[] starts = new int[cars.length];
+		for (int tick = 1; tick <= 300; tick++) {
+			double t = tick / 5.0;
+			double speed = Math.max(0, Math.min(5, Math.min(t - 5, 20 - t)));
+			for (int i = 1; i < cars.length; i++) cars[i].calcAccState();
+			double dx = 0.5 * (cars[0].currentSpeed() + speed) * GlobalVariables.SIMULATION_STEP_SIZE;
+			if (dx > 0) cars[0].updateCoordByDx(dx);
+			cars[0].setSpeed(speed);
+			for (int i = 1; i < cars.length; i++) {
+				Vehicle car = cars[i];
+				boolean stopped = car.currentSpeed() <= EPS;
+				car.move();
+				if (stopped && car.currentSpeed() > EPS) starts[i]++;
+				assertTrue(car.getDistanceToNextJunction() >= cars[i-1].getRearDistanceToNextJunction() - EPS);
+				if (t <= 5) assertEquals(0, starts[i]);
+				if (t >= 10) assertEquals(1, starts[i]);
+			}
+		}
+		for (int i = 1; i < cars.length; i++) {
+			assertEquals(0, cars[i].currentSpeed(), 0.001);
+			assertEquals(GlobalVariables.WIEDEMANN99_CC0, cars[i].gapDistance(cars[i-1]), 0.001);
+		}
 	}
 }

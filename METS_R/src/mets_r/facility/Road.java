@@ -326,8 +326,7 @@ public class Road {
 		}
 
 		/* Vehicle decision uses three-phase approach to avoid stale acceleration after lane changes */
-		if(!(this.getControlType() == Road.COSIM)) {
-			if (this.firstVehicle_ == null) return;
+		if (getControlType() != Road.COSIM && firstVehicle_ != null) {
 
 			boolean usesLaneChangeAdvice = "LC2013".equals(GlobalVariables.LANE_CHANGING_MODEL);
 			if (usesLaneChangeAdvice) {
@@ -382,7 +381,34 @@ public class Road {
 				}
 			}
 			vehicleBuffer.clear();
+		}
 
+		// Publish the receiving lane's rear and kinematics together. This worker
+		// owns both lists here, including reservations made during this tick.
+		long epoch = ContextCreator.getRunEpoch();
+		for (Lane lane : lanes) {
+			TreeMap<Integer, Vehicle> reserved = laneChangeReservations.get(lane.getID());
+			lane.publishEntrance(reserved == null ? null : reserved.values(), tickcount, epoch);
+		}
+	}
+
+	// Accessed only by this road's vehicles during their owning worker's turn.
+	private boolean realizingMovement;
+
+	public boolean isRealizingMovement() {
+		return realizingMovement;
+	}
+
+	public void stepPart2() {
+		if (ContextCreator.getRoadContext().get(this.getID()) != this
+				|| getControlType() == Road.COSIM || firstVehicle_ == null) return;
+
+		// After the existing handoff, every road has finished lane changes.
+		// Plan the whole local list before moving anyone. Adjacent roads may
+		// already be moving, so all cross-road decisions use published values.
+		realizingMovement = true;
+		try {
+			Vehicle currentVehicle;
 			// Phase 3: acceleration decisions (now with correct leading vehicles)
 			currentVehicle = this.firstVehicle();
 			while (currentVehicle != null) {
@@ -394,24 +420,15 @@ public class Road {
 				try {
 					currentVehicle.calcAccState();
 				} catch (Throwable ex) {
-					ContextCreator.logger.error("Road.stepPart1 acceleration failed road=" + this.ID
+					ContextCreator.logger.error("Road.stepPart2 acceleration failed road=" + this.ID
 							+ " vehicle=" + currentVehicle.getID(), ex);
 					currentVehicle.ensureAccelerationPlan(0.0);
 				}
 				currentVehicle = nextVehicle;
 			}
-		}
-	}
 
-	// Realization step
-	public void stepPart2() {
-		if (ContextCreator.getRoadContext().get(this.getID()) != this) return;
-
-		/* Vehicle movement */
-		if(!(this.getControlType() == Road.COSIM)) {
-			Vehicle currentVehicle = this.firstVehicle();
-			
-			// happened during time t to t + 1, conducting vehicle movements
+			// Realize the plans for this tick in local list order.
+			currentVehicle = this.firstVehicle();
 			while (currentVehicle != null) {
 				Vehicle nextVehicle = currentVehicle.macroTrailing();
 				if (currentVehicle.isDormantOnRoad()) {
@@ -428,9 +445,11 @@ public class Road {
 				}
 				currentVehicle = nextVehicle;
 			}
+		} finally {
+			realizingMovement = false;
 		}
 	}
-	
+
 	/**
 	 * Teleport vehicle for trace-based replay
 	 * 

@@ -105,7 +105,7 @@ public class Connection {
 				String answer = ContextCreator.stepHandler.handleMessage("step", jsonMsg);
 				sendHandlerResponse(category, operation, answer);
 			} else if ("CTRL".equals(category)) {
-				String answer = ContextCreator.controlHandler.handleMessage(operation, jsonMsg);
+				String answer = handleControl(operation, jsonMsg);
 				// The simulation thread acknowledges shutdown after output is flushed.
 				if ("end".equals(operation)) return;
 				sendHandlerResponse(category, operation, answer);
@@ -113,7 +113,7 @@ public class Connection {
 					sendStepPayload(ContextCreator.getCurrentTick());
 				}
 			} else {
-				String answer = this.queryHandler.handleMessage(operation, jsonMsg);
+				String answer = handleQuery(operation, jsonMsg);
 				sendHandlerResponse(category, operation, answer);
 			}
 		} catch (Exception e) {
@@ -126,6 +126,31 @@ public class Connection {
 		} catch (Throwable t) {
 			ContextCreator.logger.error("FATAL JVM ERROR: " + t.toString(), t);
 		}
+	}
+
+	// Only the WebSocket thread needs to cross into the scheduler. Build the
+	// entire response at a stable tick and do socket I/O after releasing it.
+	private String handleQuery(String operation, JSONObject request) throws Exception {
+		return switch (operation) {
+			// Clock/status must stay available during a step. Traffic and lane
+			// access already queue their own boundary tasks.
+			case "tick", "stepStatus", "capabilities", "trafficState", "getLaneAccess" ->
+					queryHandler.handleMessage(operation, request);
+			default -> ContextCreator.runAtStepBoundary(() -> queryHandler.handleMessage(operation, request));
+		};
+	}
+
+	private String handleControl(String operation, JSONObject request) throws Exception {
+		return switch (operation) {
+			// Lifecycle commands manage the clock. Infrastructure and signal
+			// handlers already use the gate. Never enqueue a nested wait.
+			case "end", "reset", "save", "load", "advanceAndSnapshot", "setAccessControlledLane",
+					"updateSignal", "updateSignalTiming", "setSignalPhasePlan", "setSignalPhasePlanTicks",
+					"addZone", "addRoads", "removeZone", "removeRoad", "addChargingStation", "removeChargingStation" ->
+					ContextCreator.controlHandler.handleMessage(operation, request);
+			default -> ContextCreator.runAtStepBoundary(
+					() -> ContextCreator.controlHandler.handleMessage(operation, request));
+		};
 	}
 
 	private String[] resolveTarget(String requestedType) {
@@ -208,10 +233,19 @@ public class Connection {
 		if (current == null || !current.isOpen()) return;
 		try {
 			answerSender.sendStopMessage(current);
+		} catch (IOException e) {
+			ContextCreator.logger.warn("Could not send shutdown acknowledgement", e);
+			return;
+		}
+		// The client can close as soon as it receives the acknowledgement.
+		if (!current.isOpen()) return;
+		try {
 			Callback.Completable.with(cb -> current.close(1000, "Simulation ended", cb))
 					.orTimeout(2, java.util.concurrent.TimeUnit.SECONDS).join();
-		} catch (IOException | java.util.concurrent.CompletionException e) {
-			ContextCreator.logger.warn("Connection closed while sending shutdown acknowledgement", e);
+		} catch (java.util.concurrent.CompletionException e) {
+			if (!(e.getCause() instanceof java.nio.channels.ClosedChannelException)) {
+				ContextCreator.logger.warn("Could not close WebSocket after shutdown acknowledgement", e);
+			}
 		}
 	}
 }
