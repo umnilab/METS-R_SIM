@@ -53,7 +53,7 @@ class VehiclePositionTest {
 	private final SumoXML sumo = SumoXML.data;
 	private final CityContext city = ContextCreator.cityContext;
 	private final int initTick = ContextCreator.initTick;
-	private final String followingModel = GlobalVariables.CAR_FOLLOWING_MODEL;
+	private final mets_r.behavior.CarFollowingBehavior followingModel = mets_r.behavior.Behaviors.carFollowing;
 	private final float step = GlobalVariables.SIMULATION_STEP_SIZE;
 	private Field contextField, agentField;
 	private Object previousContext;
@@ -92,7 +92,7 @@ class VehiclePositionTest {
 		contextField.set(null, previousContext);
 		agentField.setInt(null, previousAgent);
 		ContextCreator.initTick = initTick;
-		GlobalVariables.CAR_FOLLOWING_MODEL = followingModel;
+		mets_r.behavior.Behaviors.carFollowing = followingModel;
 		GlobalVariables.SIMULATION_STEP_SIZE = step;
 		GlobalVariables.RandomGenerator = random;
 		GlobalVariables.NETWORK_FILE = network;
@@ -482,7 +482,7 @@ class VehiclePositionTest {
 	void accelerationUsesReservationsFromEitherRoadOrder(boolean sourceFirst) {
 		installVehicleContext();
 		GlobalVariables.SIMULATION_STEP_SIZE = 0.2f;
-		GlobalVariables.CAR_FOLLOWING_MODEL = "WIEDEMANN99";
+		mets_r.behavior.Behaviors.carFollowing = mets_r.behavior.Behaviors.carFollowing("WIEDEMANN99");
 		Lane target = connectTo(100);
 		Road down = target.getRoad();
 		Lane other = addLane(down, 202, 102, 3.5, 100);
@@ -1171,7 +1171,7 @@ class VehiclePositionTest {
 	}
 
 	private Vehicle w99Car(double remaining, double speed) {
-		GlobalVariables.CAR_FOLLOWING_MODEL = "WIEDEMANN99";
+		mets_r.behavior.Behaviors.carFollowing = mets_r.behavior.Behaviors.carFollowing("WIEDEMANN99");
 		GlobalVariables.SIMULATION_STEP_SIZE = 0.2f;
 		Vehicle car = new Vehicle(Vehicle.GV, 0, 5.5);
 		road.teleportVehicle(car, lane, remaining);

@@ -2,6 +2,9 @@ package mets_r.mobility;
 
 import org.locationtech.jts.geom.Coordinate;
 
+import mets_r.behavior.Behaviors;
+import mets_r.behavior.carfollowing.FollowingMath;
+import mets_r.behavior.carfollowing.KraussCarFollowing;
 import mets_r.ContextCreator;
 import mets_r.GlobalVariables;
 import mets_r.data.input.SumoXML;
@@ -140,7 +143,7 @@ public class Vehicle {
 	private static final int RECOVERY_LOOP_LOOKAHEAD_ROADS = 4;
 	private static final double STOP_LINE_WAIT_DISTANCE_METERS = 1.0;
 	/* Constants */
-	private static final double GRAVITY = 9.81; // m/sÂ², used for grade resistance
+	public static final double GRAVITY = 9.81; // m/sÂ², used for grade resistance
 	
 	/* Private variables that are not visible to descendant classes */
 	private Road destRoad_;
@@ -2541,7 +2544,7 @@ public class Vehicle {
 			 */
 			if (!this.nosingFlag && !this.yieldingFlag) {
 				aZ = this.road != null && this.road.isRealizingMovement()
-						? followingRate(stepLeader()) : calcCarFollowingRate(vehicleAhead());
+						? Behaviors.carFollowing.acceleration(this, stepLeader()) : calcCarFollowingRate(vehicleAhead());
 			} else if (this.nosingFlag) {
 				aZ = this.nosing();
 			} else if (this.yieldingFlag) {
@@ -2555,7 +2558,7 @@ public class Vehicle {
 		if (aZ < acc)
 			acc = aZ; // car-following rate
 
-		double effMaxDec = effectiveModelMaxDeceleration();
+		double effMaxDec = Behaviors.carFollowing.maxDeceleration(this);
 		if (acc < effMaxDec) {
 			acc = effMaxDec;
 		}
@@ -2620,7 +2623,7 @@ public class Vehicle {
 		}
 		if (!Double.isFinite(limit)) return requested;
 		double bound = (limit - this.currentSpeed_) / GlobalVariables.SIMULATION_STEP_SIZE;
-		return Math.min(requested, Math.max(effectiveModelMaxDeceleration(), bound));
+		return Math.min(requested, Math.max(Behaviors.carFollowing.maxDeceleration(this), bound));
 	}
 	
 	/**
@@ -2683,7 +2686,8 @@ public class Vehicle {
 	 * @return acc Vehicle acceleration
 	 */
 	public double calcCarFollowingRate(Vehicle front) {
-		return followingRate(front == null ? null : front.followingLeader(gapDistance(front)));
+		return Behaviors.carFollowing.acceleration(this,
+				front == null ? null : front.followingLeader(gapDistance(front)));
 	}
 
 	/** Kinematics by value so a worker never dereferences another road's moving vehicle.
@@ -2698,300 +2702,12 @@ public class Vehicle {
 		return new FollowingLeader(gap, currentSpeed_, accRate_, Math.max(0.1, -effectiveNormalDeceleration()));
 	}
 
-	private double followingRate(FollowingLeader front) {
-		String model = GlobalVariables.CAR_FOLLOWING_MODEL;
-		if ("KRAUSS".equals(model)) {
-			return calcKraussCarFollowingRate(front);
-		}
-		if ("IDM".equals(model)) {
-			return calcIdmCarFollowingRate(front);
-		}
-		if ("WIEDEMANN74".equals(model) || "WIEDEMANN_74".equals(model) || "W74".equals(model)) {
-			return calcWiedemann74CarFollowingRate(front);
-		}
-		if ("WIEDEMANN99".equals(model) || "WIEDEMANN_99".equals(model) || "W99".equals(model)) {
-			return calcWiedemann99CarFollowingRate(front);
-		}
-		return calcHermanCarFollowingRate(front);
-	}
-
-	private double calcHermanCarFollowingRate(FollowingLeader front) {
-		// If there is no front vehicle the car will be in free flow regime and have max
-		// acceleration if not reaching the
-		// desired speed
-		double acc;
-		double space = front == null ? Double.MAX_VALUE : front.gap();
-		double speed = currentSpeed_ == 0f ? 0.00001f : currentSpeed_;
-		double headway = 2.0f * space / (speed + currentSpeed_); // time headway
-		double hupper, hlower;
-
-		double AlphaDec = GlobalVariables.ALPHA_DEC;
-		double BetaDec = GlobalVariables.BETA_DEC;
-		double GammaDec = GlobalVariables.GAMMA_DEC;
-
-		double AlphaAcc = GlobalVariables.ALPHA_ACC;
-		double BetaAcc = GlobalVariables.BETA_ACC;
-		double GammaAcc = GlobalVariables.GAMMA_ACC;
-
-		hupper = GlobalVariables.H_UPPER;
-		hlower = GlobalVariables.H_LOWER;
-
-		double effNormalDec = effectiveNormalDeceleration();
-		
-		// There will be three regimes emergency/free-flow/car-following regime
-		// depending on headway
-		// Emergency regime
-		if (headway < hlower) {
-			double dv = currentSpeed_ - front.speed();
-			if (dv < 0.0f) { // the leader is decelerating
-				acc = front.acceleration() + 0.25f * effNormalDec;
-			} else {
-				if(space <= 0) {
-					space = 0.01f;
-				}
-				acc = front.acceleration() - 0.5f * dv * dv / space;
-			}
-			acc = Math.min(effNormalDec, acc);
-		}
-		// Free-flow regime
-		else if (headway > hupper) { // desired speed model will do
-			acc = calcFreeFlowRate();
-		}
-		// We are using Herman model
-		else {
-			double dv = front.speed() - currentSpeed_;
-			if (dv < 0) {
-				acc = dv * AlphaDec *  Math.pow(currentSpeed_, BetaDec) /  (Math.pow(space, GammaDec));
-			} else if (dv > 0) {
-				acc = dv * AlphaAcc *  Math.pow(currentSpeed_, BetaAcc) /  (Math.pow(space, GammaAcc));
-			} else { // uniform speed
-				acc = 0.0f;
-			}
-		}
-		return acc;
-	}
-
-	private double calcKraussCarFollowingRate(FollowingLeader front) {
-		if (front == null) {
-			return calcFreeFlowRate();
-		}
-
-		double step = GlobalVariables.SIMULATION_STEP_SIZE;
-		double tau = kraussHeadwayTime();
-		double decel = kraussDecelMagnitude();
-		double emergencyDecel = kraussEmergencyDecelMagnitude();
-		double rawGap = front.gap();
-		double leaderSpeed = Math.max(0.0, front.speed());
-		double leaderApparentDecel = positiveOr(GlobalVariables.KRAUSS_APPARENT_DECEL, front.deceleration());
-		double safeSpeed = safeFollowSpeed(rawGap, leaderSpeed, leaderApparentDecel,
-				decel, tau, GlobalVariables.KRAUSS_MIN_GAP);
-
-		double freeFlowSpeed = Math.max(0.0, currentSpeed_ + calcFreeFlowRate() * step);
-		double maxNextSpeed = Math.max(0.0, currentSpeed_ + this.maxAcceleration() * step);
-		double minNextSpeed = Math.max(0.0, currentSpeed_ - emergencyDecel * step);
-		double targetSpeed = Math.min(Math.min(Math.min(freeFlowSpeed, maxNextSpeed), safeSpeed),
-				Math.max(0.0, desiredSpeed_));
-		if (GlobalVariables.KRAUSS_SIGMA > 0) {
-			double imperfection = GlobalVariables.KRAUSS_SIGMA * maxAcceleration_ * rand_car_follow_only.nextDouble() * step;
-			targetSpeed = Math.max(0.0, targetSpeed - imperfection);
-		}
-		targetSpeed = Math.max(minNextSpeed, targetSpeed);
-
-		double acc = (targetSpeed - currentSpeed_) / step;
-		return clampAcceleration(acc);
-	}
-
-	private double calcIdmCarFollowingRate(FollowingLeader front) {
-		double step = Math.max(GlobalVariables.SIMULATION_STEP_SIZE, 1e-6);
-		double desiredSpeed = Math.max(0.0, desiredSpeed_);
-		if (desiredSpeed <= 1e-6) {
-			return clampAcceleration(-idmDecelMagnitude());
-		}
-
-		double leaderSpeed = front == null ? desiredSpeed : Math.max(0.0, front.speed());
-		double gap = front == null ? 1.0e6 : front.gap();
-		double idmSpeed = idmNextSpeed(gap, currentSpeed_, leaderSpeed, desiredSpeed, front != null);
-		double freeFlowSpeed = Math.max(0.0, currentSpeed_ + calcFreeFlowRate() * step);
-		double targetSpeed = Math.min(Math.min(idmSpeed, freeFlowSpeed), desiredSpeed);
-		double acc = (Math.max(0.0, targetSpeed) - currentSpeed_) / step;
-
-		return clampAcceleration(acc);
-	}
-
-	private double idmNextSpeed(double gap, double egoSpeed, double leaderSpeed,
-			double desiredSpeed, boolean hasLeader) {
-		double step = Math.max(GlobalVariables.SIMULATION_STEP_SIZE, 1e-6);
-		int iterations = Math.max(1, (int) (step / positiveOr(GlobalVariables.IDM_STEPPING, 0.25) + 0.5));
-		double dt = step / iterations;
-		double newSpeed = Math.max(0.0, egoSpeed);
-		double remainingGap = hasLeader ? Math.max(0.0, gap) : 1.0e6;
-
-		for (int i = 0; i < iterations; i++) {
-			double acc = idmAcceleration(newSpeed, leaderSpeed, remainingGap, desiredSpeed, hasLeader);
-			newSpeed = Math.max(0.0, newSpeed + acc * dt);
-			if (hasLeader) {
-				remainingGap -= Math.max(0.0, (newSpeed - leaderSpeed) * dt);
-			}
-		}
-		return newSpeed;
-	}
-
-	private double idmAcceleration(double speed, double leaderSpeed, double gap,
-			double desiredSpeed, boolean hasLeader) {
-		double speedRatio = Math.max(0.0, speed) / Math.max(1e-6, desiredSpeed);
-		double delta = Math.max(0.0, GlobalVariables.IDM_DELTA);
-		double interaction = 0.0;
-		if (hasLeader) {
-			double desiredGap = idmDesiredGap(speed, leaderSpeed);
-			double effectiveGap = Math.max(1e-6, gap);
-			interaction = desiredGap * desiredGap / (effectiveGap * effectiveGap);
-		}
-		return maxAcceleration_ * (1.0 - Math.pow(speedRatio, delta) - interaction)
-				- GRAVITY * currentLaneSlope_;
-	}
-
-	private double idmDesiredGap(double speed, double leaderSpeed) {
-		double twoSqrtAccelDecel = 2.0 * Math.sqrt(Math.max(0.1, maxAcceleration_)
-				* idmDecelMagnitude());
-		double closingSpeed = Math.max(0.0, speed) - Math.max(0.0, leaderSpeed);
-		double dynamicGap = speed * Math.max(0.0, GlobalVariables.IDM_TAU)
-				+ speed * closingSpeed / twoSqrtAccelDecel;
-		return Math.max(0.0, GlobalVariables.IDM_MIN_GAP) + Math.max(0.0, dynamicGap);
-	}
-
-	private double idmDecelMagnitude() {
-		return positiveOr(GlobalVariables.IDM_DECEL, Math.max(0.1, -effectiveNormalDeceleration()));
-	}
-
-	private double calcWiedemann74CarFollowingRate(FollowingLeader front) {
-		if (front == null) {
-			return applyWiedemannJerkLimit(calcFreeFlowRate());
-		}
-
-		double gap = front.gap();
-		double closingSpeed = currentSpeed_ - front.speed();
-		double tau = Math.max(GlobalVariables.SIMULATION_STEP_SIZE, GlobalVariables.WIEDEMANN74_TAU);
-		double desiredGap = wiedemann74DesiredDistance();
-		double upperFollowingGap = desiredGap * Math.max(1.0,
-				GlobalVariables.WIEDEMANN74_FOLLOWING_DISTANCE_FACTOR);
-		double leaderSpeed = Math.max(0.0, front.speed());
-		double leaderApparentDecel = front.deceleration();
-		double normalDecel = Math.max(0.1, -effectiveNormalDeceleration());
-		double emergencyDecel = wiedemannEmergencyDecelMagnitude();
-		double safeSpeed = safeFollowSpeed(gap, leaderSpeed, leaderApparentDecel,
-				normalDecel, tau, wiedemann74Ax_);
-		double requiredDecel = requiredFollowerDecel(gap, currentSpeed_, leaderSpeed,
-				leaderApparentDecel, tau, wiedemann74Ax_);
-
-		if (gap <= Math.max(0.1, wiedemann74Ax_) || requiredDecel > emergencyDecel) {
-			return clampAcceleration(-Math.min(requiredDecel, emergencyDecel));
-		}
-
-		if (closingSpeed > 0.0) {
-			double timeToDesiredGap = (gap - desiredGap) / Math.max(0.1, closingSpeed);
-			if (gap <= desiredGap || timeToDesiredGap <= tau) {
-				double targetSpeed = Math.min(leaderSpeed, safeSpeed);
-				return applyWiedemannJerkLimit(accelerationToSpeed(targetSpeed, tau));
-			}
-		}
-
-		if (gap <= upperFollowingGap) {
-			double ratio = (gap - desiredGap) / Math.max(0.1, upperFollowingGap - desiredGap);
-			ratio = Math.max(0.0, Math.min(1.0, ratio));
-			double targetSpeed = leaderSpeed + ratio * (Math.min(desiredSpeed_, this.road.getSpeedLimit()) - leaderSpeed);
-			targetSpeed = Math.min(targetSpeed, safeSpeed);
-			return applyWiedemannJerkLimit(accelerationToSpeed(targetSpeed, tau));
-		}
-
-		if (closingSpeed > 0.0 && gap <= upperFollowingGap + closingSpeed * tau) {
-			double targetSpeed = Math.min(safeSpeed, leaderSpeed + (gap - upperFollowingGap) / tau);
-			return applyWiedemannJerkLimit(accelerationToSpeed(targetSpeed, tau));
-		}
-
-		if (currentSpeed_ < desiredSpeed_) {
-			return applyWiedemannJerkLimit(calcFreeFlowRate());
-		}
-		return applyWiedemannJerkLimit(accelerationToSpeed(Math.min(desiredSpeed_, safeSpeed), tau));
-	}
-
-	private double calcWiedemann99CarFollowingRate(FollowingLeader front) {
-		if (front == null) {
-			return applyWiedemannJerkLimit(wiedemann99FreeAcceleration());
-		}
-
-		double gap = front.gap();
-		double leaderSpeed = Math.max(0.0, front.speed());
-		double relativeSpeed = leaderSpeed - currentSpeed_;
-		double closingSpeed = Math.max(0.0, -relativeSpeed);
-		double tau = Math.max(GlobalVariables.SIMULATION_STEP_SIZE, GlobalVariables.WIEDEMANN99_CC1);
-		double desiredGap = wiedemann99DesiredSafetyDistance();
-		double upperFollowingGap = desiredGap + GlobalVariables.WIEDEMANN99_CC2;
-		double leaderApparentDecel = front.deceleration();
-		double normalDecel = Math.max(0.1, -effectiveNormalDeceleration());
-		double emergencyDecel = wiedemannEmergencyDecelMagnitude();
-		double safeSpeed = safeFollowSpeed(gap, leaderSpeed, leaderApparentDecel,
-				normalDecel, tau, GlobalVariables.WIEDEMANN99_CC0);
-		double requiredDecel = requiredFollowerDecel(gap, currentSpeed_, leaderSpeed,
-				leaderApparentDecel, tau, GlobalVariables.WIEDEMANN99_CC0);
-
-		if (gap <= Math.max(0.1, GlobalVariables.WIEDEMANN99_CC0) || requiredDecel > emergencyDecel) {
-			return clampAcceleration(-Math.min(requiredDecel, emergencyDecel));
-		}
-
-		double oscillation = Math.max(0.0, GlobalVariables.WIEDEMANN99_CC7);
-		double responseTime = Math.max(1.0, 1.0 / Math.max(0.01, GlobalVariables.WIEDEMANN99_CC6));
-		// In the braking half-cycle the steady speed would be vLeader - CC7 * responseTime.
-		// Restrict this exception to low speeds even for long response times (small CC6).
-		boolean slowLeader = leaderSpeed <= Math.min(oscillation * responseTime,
-				Math.max(0.0, GlobalVariables.WIEDEMANN99_CC5));
-		double brakeEntryTime = Math.max(0.0, -GlobalVariables.WIEDEMANN99_CC3);
-		if (closingSpeed > 0.0 && gap > upperFollowingGap
-				&& (gap - upperFollowingGap) / Math.max(0.1, closingSpeed) <= brakeEntryTime) {
-			// At low speeds, targeting the outer edge can leave the follower stopped
-			// just outside the oscillation band. Approach at most at the safe speed.
-			double approachGap = slowLeader ? desiredGap : upperFollowingGap;
-			double targetSpeed = leaderSpeed + (gap - approachGap) / Math.max(tau, 0.1);
-			double acc = accelerationToSpeed(Math.min(safeSpeed, targetSpeed), tau);
-			return applyWiedemannJerkLimit(slowLeader ? Math.min(acc, wiedemann99FreeAcceleration()) : acc);
-		}
-
-		if (gap <= desiredGap || requiredDecel > normalDecel) {
-			return applyWiedemannJerkLimit(accelerationToSpeed(Math.min(leaderSpeed, safeSpeed), tau));
-		}
-
-		if (gap <= upperFollowingGap) {
-			double gapOffset = Math.max(0.0, gap - desiredGap);
-			double distanceImpact = GlobalVariables.WIEDEMANN99_CC6 * gapOffset * gapOffset;
-			double lowerSpeedThreshold = GlobalVariables.WIEDEMANN99_CC4 - distanceImpact;
-			double upperSpeedThreshold = GlobalVariables.WIEDEMANN99_CC5 + distanceImpact;
-			double acc;
-			if (slowLeader) {
-				// A stopped queue needs a stable approach to the desired gap.
-				// Match the leader speed and close the excess spacing over one headway.
-				wiedemannOscillationSign_ = 1.0;
-				acc = relativeSpeed / tau + gapOffset / (tau * tau);
-				acc = Math.min(acc, wiedemann99FreeAcceleration());
-			} else if (relativeSpeed < lowerSpeedThreshold) {
-				acc = accelerationToSpeed(Math.min(leaderSpeed, safeSpeed), tau);
-				wiedemannOscillationSign_ = -1.0;
-			} else if (relativeSpeed > upperSpeedThreshold) {
-				acc = Math.min(wiedemann99FreeAcceleration(), oscillation);
-				wiedemannOscillationSign_ = 1.0;
-			} else {
-				if (gap <= desiredGap + 0.1 * Math.max(0.1, GlobalVariables.WIEDEMANN99_CC2)) {
-					wiedemannOscillationSign_ = -1.0;
-				} else if (gap >= desiredGap + 0.9 * Math.max(0.1, GlobalVariables.WIEDEMANN99_CC2)) {
-					wiedemannOscillationSign_ = 1.0;
-				}
-				acc = wiedemannOscillationSign_ * oscillation;
-				acc += relativeSpeed / responseTime;
-			}
-			return applyWiedemannJerkLimit(Math.min(acc, accelerationToSpeed(safeSpeed, tau)));
-		}
-
-		return applyWiedemannJerkLimit(Math.min(wiedemann99FreeAcceleration(),
-				accelerationToSpeed(safeSpeed, tau)));
-	}
+	public double baseMaxAcceleration() { return maxAcceleration_; }
+	public double wiedemann74Ax() { return wiedemann74Ax_; }
+	public double wiedemann74Z() { return wiedemann74Z_; }
+	public double wiedemann99Z() { return wiedemann99Z_; }
+	public double wiedemannOscillationSign() { return wiedemannOscillationSign_; }
+	public void setWiedemannOscillationSign(double sign) { wiedemannOscillationSign_ = sign; }
 
 	/** Preserve sampled driver parameters as well as choices already made at a paused tick. */
 	public void saveDrivingState(Map<String, Object> state) {
@@ -3042,51 +2758,6 @@ public class Vehicle {
 		this.wiedemannOscillationSign_ = rand_car_follow_only.nextBoolean() ? 1.0 : -1.0;
 	}
 
-	private double wiedemann74DesiredDistance() {
-		double speed = Math.sqrt(Math.max(0.1, currentSpeed_));
-		double bx = GlobalVariables.WIEDEMANN74_BX_ADD
-				+ GlobalVariables.WIEDEMANN74_BX_MULT * this.wiedemann74Z_;
-		return Math.max(0.1, this.wiedemann74Ax_ + bx * speed);
-	}
-
-	private double wiedemann99DesiredSafetyDistance() {
-		return Math.max(0.1, GlobalVariables.WIEDEMANN99_CC0
-				+ GlobalVariables.WIEDEMANN99_CC1 * Math.max(0.0, currentSpeed_));
-	}
-
-	private double wiedemann99FreeAcceleration() {
-		double step = Math.max(GlobalVariables.SIMULATION_STEP_SIZE, 0.1);
-		if (currentSpeed_ >= desiredSpeed_) {
-			return calcFreeFlowRate();
-		}
-		double v80 = 80.0 / 3.6;
-		double ratio = Math.min(1.0, Math.max(0.0, currentSpeed_) / v80);
-		double acc = GlobalVariables.WIEDEMANN99_CC8
-				+ (GlobalVariables.WIEDEMANN99_CC9 - GlobalVariables.WIEDEMANN99_CC8) * ratio
-				+ this.wiedemann99Z_;
-		double desiredBound = (desiredSpeed_ - currentSpeed_) / step;
-		return clampAcceleration(Math.min(Math.min(acc, maxAcceleration()), desiredBound));
-	}
-
-	private double wiedemannEmergencyDecelMagnitude() {
-		return Math.max(0.1, -effectiveMaxDeceleration());
-	}
-
-	private double accelerationToSpeed(double targetSpeed, double horizon) {
-		double dt = Math.max(GlobalVariables.SIMULATION_STEP_SIZE, horizon);
-		return clampAcceleration((Math.max(0.0, targetSpeed) - currentSpeed_) / dt);
-	}
-
-	private double applyWiedemannJerkLimit(double acc) {
-		if (GlobalVariables.WIEDEMANN_JERK_LIMIT <= 0.0 || Double.isNaN(acc)) {
-			return clampAcceleration(acc);
-		}
-		double maxDelta = GlobalVariables.WIEDEMANN_JERK_LIMIT
-				* Math.max(GlobalVariables.SIMULATION_STEP_SIZE, 0.1);
-		double limited = Math.max(accRate_ - maxDelta, Math.min(accRate_ + maxDelta, acc));
-		return clampAcceleration(limited);
-	}
-
 	private double clippedGaussian(double mean, double std, double min, double max) {
 		if (std <= 0.0) {
 			return Math.max(min, Math.min(max, mean));
@@ -3095,77 +2766,14 @@ public class Vehicle {
 		return Math.max(min, Math.min(max, value));
 	}
 
-	private double kraussHeadwayTime() {
-		double actionStep = Math.max(GlobalVariables.SIMULATION_STEP_SIZE,
-				positiveOr(GlobalVariables.KRAUSS_ACTION_STEP_LENGTH, GlobalVariables.SIMULATION_STEP_SIZE));
-		return Math.max(actionStep, positiveOr(GlobalVariables.KRAUSS_TAU, actionStep));
-	}
-
-	private double kraussDecelMagnitude() {
-		return positiveOr(GlobalVariables.KRAUSS_DECEL, Math.max(0.1, -effectiveNormalDeceleration()));
-	}
-
-	private double kraussEmergencyDecelMagnitude() {
-		return positiveOr(GlobalVariables.KRAUSS_EMERGENCY_DECEL,
-				Math.max(kraussDecelMagnitude(), Math.max(0.1, -effectiveMaxDeceleration())));
-	}
-
 	private double apparentDecelMagnitude(Vehicle veh) {
 		if (veh == null) {
-			return positiveOr(GlobalVariables.KRAUSS_APPARENT_DECEL, kraussDecelMagnitude());
+			return FollowingMath.positiveOr(GlobalVariables.KRAUSS_APPARENT_DECEL, KraussCarFollowing.kraussDecelMagnitude(this));
 		}
-		return positiveOr(GlobalVariables.KRAUSS_APPARENT_DECEL,
+		return FollowingMath.positiveOr(GlobalVariables.KRAUSS_APPARENT_DECEL,
 				Math.max(0.1, -veh.effectiveNormalDeceleration()));
 	}
 
-	private double safeFollowSpeed(double gap, double leaderSpeed, double leaderApparentDecel,
-			double followerDecel, double tau, double minGap) {
-		if (Double.isInfinite(gap) || gap == Double.MAX_VALUE) {
-			return Math.max(0.0, desiredSpeed_);
-		}
-		double availableGap = Math.max(0.0, gap - Math.max(0.0, minGap));
-		double leaderStoppingDistance = leaderSpeed * leaderSpeed
-				/ (2.0 * Math.max(0.1, leaderApparentDecel));
-		double brakeTerm = Math.max(0.1, followerDecel) * tau;
-		double radicand = brakeTerm * brakeTerm
-				+ 2.0 * Math.max(0.1, followerDecel) * (availableGap + leaderStoppingDistance);
-		return Math.max(0.0, -brakeTerm + Math.sqrt(Math.max(0.0, radicand)));
-	}
-
-	private double secureGap(double followerSpeed, double leaderSpeed, double followerDecel,
-			double leaderApparentDecel, double tau, double minGap) {
-		double followerStoppingDistance = followerSpeed * tau
-				+ followerSpeed * followerSpeed / (2.0 * Math.max(0.1, followerDecel));
-		double leaderStoppingDistance = leaderSpeed * leaderSpeed
-				/ (2.0 * Math.max(0.1, leaderApparentDecel));
-		return Math.max(minGap, minGap + followerStoppingDistance - leaderStoppingDistance);
-	}
-
-	private double requiredFollowerDecel(double gap, double followerSpeed, double leaderSpeed,
-			double leaderApparentDecel, double tau, double minGap) {
-		double usable = gap - Math.max(0.0, minGap) - followerSpeed * tau
-				+ leaderSpeed * leaderSpeed / (2.0 * Math.max(0.1, leaderApparentDecel));
-		if (usable <= 0.0) {
-			return Double.POSITIVE_INFINITY;
-		}
-		return followerSpeed * followerSpeed / (2.0 * usable);
-	}
-
-	private double clampAcceleration(double acc) {
-		if (Double.isNaN(acc)) return 0.0;
-		return Math.max(effectiveModelMaxDeceleration(), Math.min(maxAcceleration_, acc));
-	}
-
-	private double effectiveModelMaxDeceleration() {
-		if ("KRAUSS".equals(GlobalVariables.CAR_FOLLOWING_MODEL)) {
-			return -kraussEmergencyDecelMagnitude();
-		}
-		return effectiveMaxDeceleration();
-	}
-
-	private double positiveOr(double value, double fallback) {
-		return value > 0.0 ? value : fallback;
-	}
 	
 	/**
 	 * Follow the first occupant on the actual lane, or along its continuation if
@@ -3573,16 +3181,16 @@ public class Vehicle {
 		if (this.lcBlockedTicks_ > 0) {
 			assertive *= 1.0 + Math.min(0.5, 0.05 * this.lcBlockedTicks_);
 		}
-		double tau = Math.max(kraussHeadwayTime(), GlobalVariables.LC2013_HEADWAY_TIME);
+		double tau = Math.max(KraussCarFollowing.kraussHeadwayTime(), GlobalVariables.LC2013_HEADWAY_TIME);
 		double minGap = Math.max(GlobalVariables.KRAUSS_MIN_GAP, GlobalVariables.LC2013_MIN_GAP_LAT);
-		double egoDecel = kraussDecelMagnitude();
+		double egoDecel = KraussCarFollowing.kraussDecelMagnitude(this);
 
 		if (leadVehicle != null) {
 			double leaderApparentDecel = apparentDecelMagnitude(leadVehicle);
-			double requiredLeadGap = secureGap(currentSpeed_, leadVehicle.currentSpeed_, egoDecel,
+			double requiredLeadGap = FollowingMath.secureGap(currentSpeed_, leadVehicle.currentSpeed_, egoDecel,
 					leaderApparentDecel, tau, minGap) / assertive;
 			if (leadGap < requiredLeadGap) {
-				double safeSpeed = safeFollowSpeed(leadGap, leadVehicle.currentSpeed_,
+				double safeSpeed = FollowingMath.safeFollowSpeed(desiredSpeed_, leadGap, leadVehicle.currentSpeed_,
 						leaderApparentDecel, egoDecel, tau, minGap);
 				safety.egoAdvice = (safeSpeed - currentSpeed_) / Math.max(GlobalVariables.SIMULATION_STEP_SIZE, 0.1);
 				safety.accepted = false;
@@ -3591,12 +3199,12 @@ public class Vehicle {
 		}
 
 		if (lagVehicle != null) {
-			double lagDecel = lagVehicle.kraussDecelMagnitude();
+			double lagDecel = KraussCarFollowing.kraussDecelMagnitude(lagVehicle);
 			double egoApparentDecel = apparentDecelMagnitude(this);
-			double requiredLagGap = secureGap(lagVehicle.currentSpeed_, currentSpeed_, lagDecel,
+			double requiredLagGap = FollowingMath.secureGap(lagVehicle.currentSpeed_, currentSpeed_, lagDecel,
 					egoApparentDecel, tau, minGap) / assertive;
 			if (lagGap < requiredLagGap) {
-				double requiredLagDecel = requiredFollowerDecel(lagGap, lagVehicle.currentSpeed_,
+				double requiredLagDecel = FollowingMath.requiredFollowerDecel(lagGap, lagVehicle.currentSpeed_,
 						currentSpeed_, egoApparentDecel, tau, minGap);
 				double cooperativeDecel = Math.max(0.0, GlobalVariables.LC2013_COOPERATIVE_PARAM)
 						* Math.max(GlobalVariables.LC2013_SAFE_DECEL, lagDecel);
@@ -3640,8 +3248,8 @@ public class Vehicle {
 		double gap = Math.max(0.0, projectedDistance - leaderDistance - leadVehicle.length());
 		double lookaheadTime = Math.max(GlobalVariables.SIMULATION_STEP_SIZE,
 				GlobalVariables.LC2013_SPEED_GAIN_LOOKAHEAD);
-		double safeSpeed = safeFollowSpeed(gap, leadVehicle.currentSpeed_, apparentDecelMagnitude(leadVehicle),
-				kraussDecelMagnitude(), Math.max(kraussHeadwayTime(), lookaheadTime),
+		double safeSpeed = FollowingMath.safeFollowSpeed(desiredSpeed_, gap, leadVehicle.currentSpeed_, apparentDecelMagnitude(leadVehicle),
+				KraussCarFollowing.kraussDecelMagnitude(this), Math.max(KraussCarFollowing.kraussHeadwayTime(), lookaheadTime),
 				GlobalVariables.KRAUSS_MIN_GAP);
 		return Math.min(laneDesiredSpeed, safeSpeed);
 	}
@@ -4991,7 +4599,7 @@ public class Vehicle {
 	 * More negative uphill (gravity assists braking); less negative downhill (gravity opposes braking).
 	 * @return effective normal deceleration in m/sÂ² (negative value)
 	 */
-	private double effectiveNormalDeceleration() {
+	public double effectiveNormalDeceleration() {
 		return normalDeceleration_ - GRAVITY * currentLaneSlope_;
 	}
 	
@@ -5000,7 +4608,7 @@ public class Vehicle {
 	 * More negative uphill; less negative downhill.
 	 * @return effective maximum deceleration in m/sÂ² (negative value)
 	 */
-	private double effectiveMaxDeceleration() {
+	public double effectiveMaxDeceleration() {
 		return maxDeceleration_ - GRAVITY * currentLaneSlope_;
 	}
 	
