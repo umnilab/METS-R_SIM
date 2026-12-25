@@ -130,10 +130,6 @@ public class Vehicle {
 	public final static int NONE_OF_THE_ABOVE = -1;
 	private static final double COINCIDENT_WAYPOINT_TOLERANCE_METERS = 0.001;
 	private static final double AUTHORITATIVE_LANE_ENDPOINT_TOLERANCE_METERS = 0.05;
-	private static final double COSIM_LANE_OBSERVATION_DOWNSTREAM_TOLERANCE_METERS = 5.0;
-	// OpenDRIVE and SUMO lane centerlines are generated independently and may
-	// differ slightly even when their lane mapping is topologically exact.
-	private static final double COSIM_LANE_OBSERVATION_MAP_SLACK_METERS = 0.75;
 	private static final double MANDATORY_LANE_CHANGE_THRESHOLD_BUFFER_METERS = 0.1;
 	private static final int RECOVERY_LOOP_LOOKAHEAD_ROADS = 4;
 	private static final double STOP_LINE_WAIT_DISTANCE_METERS = 1.0;

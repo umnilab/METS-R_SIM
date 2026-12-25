@@ -421,7 +421,6 @@ public class GlobalVariables {
 	public static float LANE_CHANGING_PROB_PART2 = Float.valueOf(loadConfig("LANE_CHANGING_PROB_PART2"));
 	public static float H_UPPER = Float.valueOf(loadConfig("H_UPPER"));
 	public static float H_LOWER = Float.valueOf(loadConfig("H_LOWER"));
-	public static double FLT_INF = Float.MAX_VALUE;
 	
 	public static double STREET_SPEED = Float.valueOf(loadConfig("STREET_SPEED")); // mph
 	public static double HIGHWAY_SPEED = Float.valueOf(loadConfig("HIGHWAY_SPEED")); // mph
