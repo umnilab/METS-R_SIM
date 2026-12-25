@@ -193,11 +193,7 @@ public class ElectricVehicle extends Vehicle {
 		    	this.setNextPlan();
 		    	this.departure();
 		    }
-			else if (this.shouldCharge(() -> true)) {
-				super.reachDestButNotLeave(); // Go charging
-				this.goCharging();
-			}
-			else {
+			else if (!this.goChargingIfNeeded(() -> true)) {
 				this.vehicleState = Vehicle.NONE_OF_THE_ABOVE;
 				this.leaveNetwork();
 			}
@@ -213,22 +209,36 @@ public class ElectricVehicle extends Vehicle {
 	public void appendToRoad(Road road) {
 		super.appendToRoad(road);
 		
-		// Track the remaining mileage and the estimated remaining distance
-		if(this.getState() == Vehicle.PRIVATE_TRIP) {
-			if (this.charging().needsChargingEnRoute(this)) {
-				ContextCreator.logger.warn("Not enough battery for vehicle:" + this.getID() +" with battery:" + this.batteryLevel + "kWh but has distance:"+ this.getDistToTravel() + "m to go!");
-				this.goCharging();
-			}
+		if (this.getState() == Vehicle.PRIVATE_TRIP && this.charging().needsChargingEnRoute(this) && this.goCharging()) {
+			ContextCreator.logger.warn("Vehicle " + this.getID() + " has too little battery to finish its trip: "
+					+ this.batteryLevel + " kWh. It charges first.");
 		}
 	}
 	
-	/** Whether to charge now. The built-in rule is bypassed if the control API owns charging. */
-	protected boolean shouldCharge(BooleanSupplier canBeSpared) {
-		return !GlobalVariables.CHARGING_CONTROLLED_BY_CONTROL_APIS && this.charging().needsCharging(this, canBeSpared);
+	protected boolean goChargingIfNeeded(BooleanSupplier canBeSpared) {
+		return this.charging().needsCharging(this, canBeSpared) && this.goCharging();
 	}
 
-	public void goCharging() {
-		this.goCharging(this.charging().chargerType(this));
+	/**
+	 * Let the built-in rules send this vehicle to a charger.
+	 *
+	 * @return false, without any change, if the control API owns charging or no charger is usable
+	 */
+	public boolean goCharging() {
+		if (GlobalVariables.CHARGING_CONTROLLED_BY_CONTROL_APIS) return false;
+		if (this.getDestID() < 0) { // Station IDs are negative.
+			ContextCreator.logger.warn("Vehicle " + this.getID() + " is already on route to charging.");
+			return false;
+		}
+		ChargingStation station = this.charging().selectStation(this, this.charging().chargerType(this));
+		if (station == null) {
+			ContextCreator.logger.warn("Vehicle " + this.getID() + " cannot find charging station at coordinate: " + this.getCurrentCoord());
+			return false;
+		}
+		this.planCharging(station, this.getDestID(), this.getDestRoad());
+		this.departure();
+		ContextCreator.logger.debug("Vehicle " + this.getID() + " is on route to charging.");
+		return true;
 	}
 	
 	/** Head for the station first, then for the given destination, then for any trips queued behind it. */
@@ -240,28 +250,6 @@ public class ElectricVehicle extends Vehicle {
 		this.setNextPlan();
 	}
 
-	// Find a station with the given charger type and update the activity plan
-	public void goCharging(int chargerType) {
-		// Sanity check
-		int current_dest_zone = this.getDestID();
-		int current_dest_road = this.getDestRoad();
-		if(current_dest_zone < 0) { // vehicle is heading to the charging station already
-			ContextCreator.logger.warn("Vehicle " + this.getID() + " is already on route to charging.");
-			return;
-		}
-		
-		// Add a charging activity
-		ChargingStation cs = this.charging().selectStation(this, chargerType);
-		if(cs != null) {
-			this.planCharging(cs, current_dest_zone, current_dest_road);
-			this.departure();
-			ContextCreator.logger.debug("Vehicle " + this.getID() + " is on route to charging.");
-		}
-		else {
-			ContextCreator.logger.warn("Vehicle " + this.getID() + " cannot find charging station at coordinate: " + this.getCurrentCoord());
-		}
-	}
-	
 	@Override
 	public void reportStatus() {
 		if(this.getVehicleSensorType() == Vehicle.CV2X || this.getVehicleSensorType() == Vehicle.DSRC ) { 			

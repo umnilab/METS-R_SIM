@@ -60,6 +60,7 @@ class VehiclePositionTest {
 	private final int initTick = ContextCreator.initTick;
 	private final CarFollowingBehavior followingModel = Behaviors.carFollowing;
 	private final ChargingVehicleBehavior privateCharging = Behaviors.privateCharging;
+	private final boolean controlledCharging = GlobalVariables.CHARGING_CONTROLLED_BY_CONTROL_APIS;
 	private final float step = GlobalVariables.SIMULATION_STEP_SIZE;
 	private Field contextField, agentField;
 	private Object previousContext;
@@ -100,6 +101,7 @@ class VehiclePositionTest {
 		ContextCreator.initTick = initTick;
 		Behaviors.carFollowing = followingModel;
 		Behaviors.privateCharging = privateCharging;
+		GlobalVariables.CHARGING_CONTROLLED_BY_CONTROL_APIS = controlledCharging;
 		GlobalVariables.SIMULATION_STEP_SIZE = step;
 		GlobalVariables.RandomGenerator = random;
 		GlobalVariables.NETWORK_FILE = network;
@@ -1125,6 +1127,75 @@ class VehiclePositionTest {
 		assertTrue(car.isOnChargingRoute());
 		assertEquals(-1, car.getDestID());
 		assertEquals(List.of(-1, 2, 3), car.getPlan().stream().map(Plan::getDestZoneID).toList());
+	}
+
+	private static void installStations(ChargingStation... stations) {
+		String shape = GlobalVariables.CHARGER_SHAPEFILE, csv = GlobalVariables.CHARGER_CSV;
+		try {
+			GlobalVariables.CHARGER_SHAPEFILE = GlobalVariables.CHARGER_CSV = "";
+			ContextCreator.getCityContext().addSubContext(new ChargingStationContext());
+		} finally {
+			GlobalVariables.CHARGER_SHAPEFILE = shape;
+			GlobalVariables.CHARGER_CSV = csv;
+		}
+		for (ChargingStation station : stations) ContextCreator.getChargingStationContext().put(station.getID(), station);
+	}
+
+	private ChargingStation station(int id, int numL2, int numL3) {
+		var station = new ChargingStation(id, numL2, numL3, 0, 0.3, 0.5);
+		station.setCoord(at(50, 0));
+		station.setClosestRoad(road.getID(), true);
+		station.setClosestRoad(road.getID(), false);
+		return station;
+	}
+
+	/** A private EV on the road towards zone 1, with its battery at the given percentage. */
+	private ElectricVehicle carToZone1(double battery) {
+		installVehicleContext();
+		ContextCreator.getZoneContext().put(1, new Zone(1, -1, 0));
+		var car = new ElectricVehicle(Vehicle.EV, 0);
+		car.setBatteryLevel(battery);
+		car.initializePlan(1, road.getID(), 0);
+		car.addPlan(1, road.getID(), 0);
+		car.setNextPlan();
+		car.setState(Vehicle.PRIVATE_TRIP);
+		assertTrue(car.enterNetwork(road, lane));
+		return car;
+	}
+
+	@ParameterizedTest
+	@CsvSource({"0,false", "0,true", "5,false", "5,true"}) // short of energy on the way, or low only once there
+	void lowCarChargesUnlessTheControllerOwnsCharging(double battery, boolean controlled) {
+		GlobalVariables.CHARGING_CONTROLLED_BY_CONTROL_APIS = controlled;
+		installStations(station(-1, 1, 1));
+		var car = carToZone1(battery);
+		if (battery > 0) car.reachDest();
+		assertEquals(!controlled, car.isOnChargingRoute());
+	}
+
+	@ParameterizedTest
+	@CsvSource({"false", "true"})
+	void lowCarFinishesItsTripIfNoChargerIsUsable(boolean stationOffTheNetwork) {
+		var remote = new ChargingStation(-1, 1, 1, 0, 0.3, 0.5);
+		remote.setCoord(at(50, 0));
+		installStations(stationOffTheNetwork ? new ChargingStation[] {remote} : new ChargingStation[0]);
+		var car = carToZone1(5);
+		car.reachDest();
+		assertFalse(car.isOnRoad());
+		assertEquals(Vehicle.NONE_OF_THE_ABOVE, car.getState());
+	}
+
+	@Test
+	void stationsAddedOrRemovedDuringTheRunCount() {
+		installStations();
+		var stations = ContextCreator.getChargingStationContext();
+		var city = ContextCreator.getCityContext();
+		assertNull(city.findNearestChargingStation(at(0, 0), ChargingStation.L3));
+		var added = station(-1, 0, 1);
+		stations.put(-1, added);
+		assertSame(added, city.findNearestChargingStation(at(0, 0), ChargingStation.L3));
+		stations.remove(-1);
+		assertFalse(stations.hasCharger(ChargingStation.L3));
 	}
 
 	@Test

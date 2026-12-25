@@ -268,10 +268,7 @@ public class Zone {
 					v.addPlan(oneTrip.getValue(), destRoad, (int) ContextCreator.getNextTick());
 					v.setNextPlan();
 					v.setState(Vehicle.PRIVATE_TRIP);
-					if (!v.hasEnoughBattery(tripDistance)) {
-						v.goCharging();
-					}
-					else {
+					if (v.hasEnoughBattery(tripDistance) || !v.goCharging()) {
 						v.departure();
 					}
 					this.numberOfGeneratedPrivateEVTrip += 1;
@@ -309,9 +306,7 @@ public class Zone {
 				v.setNextPlan();
 				v.setState(Vehicle.PRIVATE_TRIP);
 				
-				if (!v.hasEnoughBattery(tripDistance)) {
-					v.goCharging();
-				} else {
+				if (v.hasEnoughBattery(tripDistance) || !v.goCharging()) {
 					v.departure();
 				}
 				

@@ -1651,12 +1651,10 @@ public class CityContext extends ModelContext<Object> {
 	// Swap between L2 and DCFC when the network has none of the requested type; -1 when neither exists.
 	private static int availableChargerType(int chargerType) {
 		var stations = ContextCreator.getChargingStationContext();
-		if (stations.numCharger(chargerType) > 0) return chargerType;
+		if (stations.hasCharger(chargerType)) return chargerType;
 		int other = chargerType == ChargingStation.L2 ? ChargingStation.L3
 				: chargerType == ChargingStation.L3 ? ChargingStation.L2 : -1;
-		if (other >= 0 && stations.numCharger(other) > 0) return other;
-		ContextCreator.logger.error("No charging station with type " + chargerType +" (0-L2, 1-DCFC, 2-BUS)");
-		return -1;
+		return other >= 0 && stations.hasCharger(other) ? other : -1;
 	}
 
 	// Return the cheapest charging station, no matter whether they are full or not

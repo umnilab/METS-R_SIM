@@ -37,8 +37,9 @@ An unknown car-following or lane-changing model stops the run at startup.
 A controller can take over dispatching, repositioning or charging through
 `DISPATCHING_CONTROLLED_BY_CONTROL_APIS`, `REPOSITIONING_CONTROLLED_BY_CONTROL_APIS`
 or `CHARGING_CONTROLLED_BY_CONTROL_APIS`. Enable only the decisions the controller will make.
-Under controller charging, taxis and buses never charge on their own. A private EV still
-does when its battery cannot cover a trip.
+Under controller charging, no vehicle charges on its own. The controller has to send taxis,
+buses and private EVs to a charger with `goCharging`. It should watch their battery levels,
+because a vehicle with an empty battery keeps driving.
 
 ## Charging stations
 

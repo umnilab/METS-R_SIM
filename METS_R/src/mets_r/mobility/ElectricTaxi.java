@@ -644,8 +644,8 @@ public class ElectricTaxi extends ElectricVehicle {
 				else { // charging or join the current zone
 					// Built-in charging trigger is bypassed when CHARGING is
 					// controlled by an external Control API.
-					if (this.shouldCharge(() -> z.hasEnoughTaxi(1))) {
-						this.goCharging();
+					if (this.goChargingIfNeeded(() -> z.hasEnoughTaxi(1))) {
+						// On the way to a charger.
 					}
 					else if (this.shouldWaitForExternalDispatchControl()) {
 						this.becomeAvailableForExternalControl(z);
@@ -703,9 +703,8 @@ public class ElectricTaxi extends ElectricVehicle {
 				if (this.startQueuedPickupTrip(true)) {
 					// Continue with the queued assignment after the current cruise leg.
 				}
-				else if (this.shouldCharge(() -> z.hasEnoughTaxi(1))) {
+				else if (this.goChargingIfNeeded(() -> z.hasEnoughTaxi(1))) {
 					ContextCreator.getVehicleContext().removeAvailableTaxi(this, z.getID());
-					this.goCharging();
 				}
 				else if (this.shouldWaitForExternalRepositioningControl()) {
 					this.becomeAvailableForExternalControl(z);
@@ -755,8 +754,8 @@ public class ElectricTaxi extends ElectricVehicle {
 				// Built-in charging trigger is bypassed when CHARGING is
 				// controlled by an external Control API. Parking/cruising at
 				// the end of a sim-initiated relocation trip remains sim-controlled.
-				if (this.shouldCharge(() -> z.hasEnoughTaxi(5))) {
-					this.goCharging();
+				if (this.goChargingIfNeeded(() -> z.hasEnoughTaxi(5))) {
+					// On the way to a charger.
 				}
 				else if (this.shouldWaitForExternalRepositioningControl()) {
 					this.becomeAvailableForExternalControl(z);

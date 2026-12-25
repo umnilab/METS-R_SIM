@@ -262,27 +262,25 @@ public class ElectricBus extends ElectricVehicle {
 					}
 				}
 				
-				if (this.shouldCharge(() -> !ContextCreator.bus_schedule.hasSchedule(this.stopZones.get(0)))) {
-					this.goCharging();
-			} else {
-				// Capture the return delay while the completed road is still attached.
-				// A timetable layover consumes this fixed delay even if no run is ready yet.
-				this.prepareRecoveryAtArrival();
-				ContextCreator.bus_schedule.popSchedule(this.stopZones.get(0), this);
-				super.leaveNetwork();
-				// stopRoads is null when popSchedule found no pending schedule and called
-				// updateSchedule(null); in that case the bus stays idle rather than departing.
-				if (stopRoads != null) {
-					int departTick = Math.max((int) ContextCreator.getNextTick() + delay,
-							this.scheduledDepartureTime(nextStop));
-					this.addPlan(stopZones.get(nextStop),
-							stopRoads.get(nextStop).getID(),
-							departTick);
-					this.setNextPlan();
-					this.setState(Vehicle.BUS_TRIP);
-					this.departure(stopRoads.get(nextStop));
+				if (!this.goChargingIfNeeded(() -> !ContextCreator.bus_schedule.hasSchedule(this.stopZones.get(0)))) {
+					// Capture the return delay while the completed road is still attached.
+					// A timetable layover consumes this fixed delay even if no run is ready yet.
+					this.prepareRecoveryAtArrival();
+					ContextCreator.bus_schedule.popSchedule(this.stopZones.get(0), this);
+					super.leaveNetwork();
+					// stopRoads is null when popSchedule found no pending schedule and called
+					// updateSchedule(null); in that case the bus stays idle rather than departing.
+					if (stopRoads != null) {
+						int departTick = Math.max((int) ContextCreator.getNextTick() + delay,
+								this.scheduledDepartureTime(nextStop));
+						this.addPlan(stopZones.get(nextStop),
+								stopRoads.get(nextStop).getID(),
+								departTick);
+						this.setNextPlan();
+						this.setState(Vehicle.BUS_TRIP);
+						this.departure(stopRoads.get(nextStop));
+					}
 				}
-			}
 			} else {
 				// Passengers get on board
 				Zone arrivedZone = ContextCreator.getZoneContext().get(this.stopZones.get(this.nextStop));
