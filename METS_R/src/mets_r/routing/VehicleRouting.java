@@ -10,10 +10,10 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 import org.jgrapht.alg.shortestpath.BidirectionalDijkstraShortestPath;
-import org.jgrapht.alg.shortestpath.YenKShortestPath;
 import org.jgrapht.graph.MaskSubgraph;
 import org.jgrapht.Graph;
 import org.jgrapht.GraphPath;
@@ -119,17 +119,17 @@ public class VehicleRouting {
 		}
 	}
 
-	private Graph<Node, RoadEdge<Node>> accessNetwork(int category, Road origin,
-			boolean allowRestrictedOriginExit) {
-		if (category == 0 || !LaneAccessControl.hasRestrictions()) return network;
+	/** Tells which edges the category must not use, or null if it may use all. */
+	private Predicate<RoadEdge<Node>> hiddenEdges(int category, Road origin, boolean allowRestrictedOriginExit) {
+		if (category == 0 || !LaneAccessControl.hasRestrictions()) return null;
 		AccessGraphSnapshot snapshot = accessSnapshot();
 		Node originExit = origin == null || !RouteContext.permitsRestrictedOriginExit(origin, category, allowRestrictedOriginExit)
 				? null : origin.getDownStreamNode();
-		return new MaskSubgraph<Node, RoadEdge<Node>>(network, node -> false, edge -> {
+		return edge -> {
 			Integer mask = network.getEdgeSource(edge) == originExit ? snapshot.exitMasks.get(edge) : null;
 			if (mask == null) mask = snapshot.masks.get(edge);
 			return mask == null || (mask.intValue() & category) == 0;
-		});
+		};
 	}
 
 	public VehicleRouting(SimWeightedGraph<Node, RoadEdge<Node>> roadNetwork) {
@@ -233,41 +233,28 @@ public class VehicleRouting {
 			Node destNode, int category, boolean allowRestrictedOriginExit) {
 		SHARED_GRAPH_LOCK.readLock().lock();
 		try {
-			return computeKRouteLocked(K, currentRoad, destRoad, currNode, destNode, category, allowRestrictedOriginExit);
+			List<List<Road>> routes = new ArrayList<List<Road>>();
+			for (KShortestPaths.Path path : routingIndex().findPaths(currNode, destNode, K,
+					hiddenEdges(category, currentRoad, allowRestrictedOriginExit))) {
+				routes.add(roadsAlong(currentRoad, path, destRoad));
+			}
+			return routes;
 		} finally {
 			SHARED_GRAPH_LOCK.readLock().unlock();
 		}
 	}
 
-	private List<List<Road>> computeKRouteLocked(int K, Road currentRoad, Road destRoad, Node currNode,
-			Node destNode, int category, boolean allowRestrictedOriginExit) {
-		List<List<Road>> roadPath_ = new ArrayList<List<Road>>();
-		YenKShortestPath<Node, RoadEdge<Node>> ksp = new YenKShortestPath<Node, RoadEdge<Node>>(
-				accessNetwork(category, currentRoad, allowRestrictedOriginExit));
-		List<GraphPath<Node, RoadEdge<Node>>> kshortestPath = ksp.getPaths(currNode, destNode, K);
-		for (int k = 0; k < kshortestPath.size(); k++) {
-			List<RoadEdge<Node>> shortestPath = kshortestPath.get(k).getEdgeList();
-			// Find the roads which are associated with these edges
-			if (shortestPath != null) { // Found the shortest path
-				List<Road> oneRoadPath_ = new ArrayList<Road>(); // Save this path as a list of road and store it in
-																	// oneRoadPath_
-				oneRoadPath_.add(currentRoad);
-				for (RoadEdge<Node> edge : shortestPath) {
-					int roadID = ContextCreator.getCityContext().getRoadIDFromEdge(edge);
-					if(roadID > 0) {
-						oneRoadPath_.add(ContextCreator.getRoadContext().get(roadID));
-					}
-				}
-				// Add the destination road
-				oneRoadPath_.add(destRoad);
-				// Add the whole path into roadPaths
-				roadPath_.add(oneRoadPath_);
-			}
+	private static List<Road> roadsAlong(Road currentRoad, KShortestPaths.Path path, Road destRoad) {
+		List<Road> route = new ArrayList<Road>();
+		route.add(currentRoad);
+		for (RoadEdge<Node> edge : path.edges()) {
+			int roadID = ContextCreator.getCityContext().getRoadIDFromEdge(edge);
+			if (roadID >= 0) route.add(ContextCreator.getRoadContext().get(roadID));
 		}
-		
-		return roadPath_;
+		route.add(destRoad);
+		return route;
 	}
- 
+
 	/** The random generator is null when the route only serves to estimate a travel time. */
 	List<Road> computeRoute(Road currentRoad, Road destRoad, Node currNode, Node destNode,
 			Random rand, int category, boolean allowRestrictedOriginExit) {
@@ -291,19 +278,11 @@ public class VehicleRouting {
 
 	private List<Road> choosePath(Road currentRoad, Road destRoad, Node currNode, Node destNode,
 			Random rand, int category, boolean allowRestrictedOriginExit) {
-		List<GraphPath<Node, RoadEdge<Node>>> paths = new YenKShortestPath<Node, RoadEdge<Node>>(
-				accessNetwork(category, currentRoad, allowRestrictedOriginExit))
-				.getPaths(currNode, destNode, Behaviors.routeChoice.paths());
+		List<KShortestPaths.Path> paths = routingIndex().findPaths(currNode, destNode, Behaviors.routeChoice.paths(),
+				hiddenEdges(category, currentRoad, allowRestrictedOriginExit));
 		if (paths.isEmpty()) return null;
-		double[] travelTimes = paths.stream().mapToDouble(GraphPath::getWeight).toArray();
-		List<Road> route = new ArrayList<Road>();
-		route.add(currentRoad);
-		for (RoadEdge<Node> edge : paths.get(Behaviors.routeChoice.choose(travelTimes, rand)).getEdgeList()) {
-			int roadID = ContextCreator.getCityContext().getRoadIDFromEdge(edge);
-			if (roadID >= 0) route.add(ContextCreator.getRoadContext().get(roadID));
-		}
-		route.add(destRoad);
-		return route;
+		double[] travelTimes = paths.stream().mapToDouble(KShortestPaths.Path::cost).toArray();
+		return roadsAlong(currentRoad, paths.get(Behaviors.routeChoice.choose(travelTimes, rand)), destRoad);
 	}
 
 	private List<Road> shortestPath(Road currentRoad, Road destRoad, Node currNode, Node destNode,
@@ -377,8 +356,9 @@ public class VehicleRouting {
 
 	List<RoadEdge<Node>> deterministicPathEdges(Node currNode, Node destNode, int category,
 			Road origin, boolean allowRestrictedOriginExit) {
-		var graph = accessNetwork(category, origin, allowRestrictedOriginExit);
-		if (indexedRoutingEnabled && graph == network) return routingIndex().findPath(currNode, destNode);
+		var hidden = hiddenEdges(category, origin, allowRestrictedOriginExit);
+		if (indexedRoutingEnabled && hidden == null) return routingIndex().findPath(currNode, destNode);
+		var graph = hidden == null ? network : new MaskSubgraph<Node, RoadEdge<Node>>(network, node -> false, hidden);
 		var path = new BidirectionalDijkstraShortestPath<>(graph).getPath(currNode, destNode);
 		return path == null ? null : path.getEdgeList();
 	}
