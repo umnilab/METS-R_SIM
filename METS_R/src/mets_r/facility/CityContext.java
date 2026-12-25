@@ -1648,10 +1648,6 @@ public class CityContext extends ModelContext<Object> {
 		return this.edgeRoadID_KeyEdge.get(edge);
 	}
 
-	public RoadEdge<Node> getEdgeFromIDNum(int id) {
-		return this.edgeIDEdge_KeyID.get(id);
-	}
-	
 	// Return the cheapest charging station, no matter whether they are full or not
 	public ChargingStation findCheapestChargingStation(Coordinate coord, int chargerType) {
 		if(ContextCreator.getChargingStationContext().numCharger(chargerType) == 0){ // No such charger
@@ -1905,11 +1901,6 @@ public class CityContext extends ModelContext<Object> {
 		return findRoadAtCoordinates(coord, toDest, null);
 	}
 
-	public Road findRoadBetweenNodeIDs(int node1, int node2) {
-		HashMap<Integer, Road> roadsByTarget = this.nodeIDRoad_KeyNodeID.get(node1);
-		return roadsByTarget == null ? null : roadsByTarget.get(node2);
-	}
-	
 	public Road findRoadWithOrigID(String origID) {
 		Integer roadID = this.origRoadID_RoadID.get(origID);
 		return roadID == null ? null : ContextCreator.getRoadContext().get(roadID);
@@ -1922,7 +1913,4 @@ public class CityContext extends ModelContext<Object> {
 		return Math.atan2(dy, dx);
 	}
 
-	public static double squaredEuclideanDistance(Coordinate p0, Coordinate p1) {
-		return (p0.x - p1.x) * (p0.x - p1.x) + (p0.y - p1.y) * (p0.y - p1.y);
-	}
 }

@@ -13,9 +13,7 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Supplier;
 
 import org.jgrapht.alg.shortestpath.BidirectionalDijkstraShortestPath;
-import org.jgrapht.alg.shortestpath.DijkstraShortestPath;
 import org.jgrapht.alg.shortestpath.YenKShortestPath;
-import org.jgrapht.alg.interfaces.ShortestPathAlgorithm;
 import org.jgrapht.graph.MaskSubgraph;
 import org.jgrapht.Graph;
 import org.jgrapht.GraphPath;
@@ -221,91 +219,6 @@ public class VehicleRouting {
 		}
 	}
 
-	public SingleSourcePathCache buildSingleSourcePathCache(Road originRoad) {
-		return buildSingleSourcePathCache(originRoad, LaneAccessControl.PRIVATE_GV);
-	}
-
-	public SingleSourcePathCache buildSingleSourcePathCache(Road originRoad, int category) {
-		return buildSingleSourcePathCache(originRoad, category, false);
-	}
-
-	public SingleSourcePathCache buildSingleSourcePathCache(Road originRoad, int category, boolean allowRestrictedOriginExit) {
-		if (originRoad == null || !originRoad.canBeOrigin()
-				|| originRoad instanceof ConnectorRoad
-				|| originRoad.getDownStreamNode() == null) {
-			return null;
-		}
-		SHARED_GRAPH_LOCK.readLock().lock();
-		try {
-			ShortestPathAlgorithm.SingleSourcePaths<Node, RoadEdge<Node>> paths =
-					new DijkstraShortestPath<>(network).getPaths(originRoad.getDownStreamNode());
-			return new SingleSourcePathCache(originRoad, paths,
-					SHARED_GRAPH_VERSION.get(), LaneAccessControl.getEpoch(), category, allowRestrictedOriginExit, this);
-		} finally {
-			SHARED_GRAPH_LOCK.readLock().unlock();
-		}
-	}
-
-	public static final class SingleSourcePathCache {
-		private final Road originRoad;
-		private final ShortestPathAlgorithm.SingleSourcePaths<Node, RoadEdge<Node>> paths;
-		private final long graphVersion;
-		private final long accessEpoch;
-		private final int category;
-		private final VehicleRouting owner;
-		private final boolean allowRestrictedOriginExit;
-
-		SingleSourcePathCache(Road originRoad,
-				ShortestPathAlgorithm.SingleSourcePaths<Node, RoadEdge<Node>> paths,
-				long graphVersion, long accessEpoch, int category, boolean allowRestrictedOriginExit, VehicleRouting owner) {
-			this.originRoad = originRoad;
-			this.paths = paths;
-			this.graphVersion = graphVersion;
-			this.accessEpoch = accessEpoch;
-			this.category = category;
-			this.owner = owner;
-			this.allowRestrictedOriginExit = allowRestrictedOriginExit;
-		}
-
-		public List<Road> routeTo(Road destinationRoad) {
-			if (destinationRoad == null || !destinationRoad.canBeDest()
-					|| destinationRoad instanceof ConnectorRoad
-					|| destinationRoad.getUpStreamNode() == null) {
-				return null;
-			}
-			SHARED_GRAPH_LOCK.readLock().lock();
-			try {
-				if (this.graphVersion != SHARED_GRAPH_VERSION.get()
-						|| this.accessEpoch != LaneAccessControl.getEpoch()) return null;
-				if (this.originRoad.getID() == destinationRoad.getID()) {
-					ArrayList<Road> sameRoad = new ArrayList<Road>(1);
-					sameRoad.add(this.originRoad);
-					return sameRoad;
-				}
-				GraphPath<Node, RoadEdge<Node>> graphPath =
-						this.paths.getPath(destinationRoad.getUpStreamNode());
-				if (graphPath == null) return null;
-				ArrayList<Road> route =
-						new ArrayList<Road>(graphPath.getEdgeList().size() + 2);
-				route.add(this.originRoad);
-				for (RoadEdge<Node> edge : graphPath.getEdgeList()) {
-					int roadID = ContextCreator.getCityContext().getRoadIDFromEdge(edge);
-					if (roadID >= 0) {
-						Road road = ContextCreator.getRoadContext().get(roadID);
-						if (road != null) route.add(road);
-					}
-				}
-				route.add(destinationRoad);
-				return RouteContext.isRouteAccessible(route, this.category, this.allowRestrictedOriginExit) ? route
-						: this.owner.computeRoute(this.originRoad, destinationRoad,
-								this.originRoad.getDownStreamNode(), destinationRoad.getUpStreamNode(),
-								null, false, this.category, this.allowRestrictedOriginExit);
-			} finally {
-				SHARED_GRAPH_LOCK.readLock().unlock();
-			}
-		}
-	}
-
 	/** Apply a connector's measured mean to its existing turn edge. */
 	public void setConnectorWeight(ConnectorRoad connector) {
 		if (connector == null) return;
@@ -314,16 +227,6 @@ public class VehicleRouting {
 		if (sourceNode == null || targetNode == null) return;
 		setEdgeWeight(sourceNode, targetNode,
 				Math.max(1.0e-3, connector.getTravelTime()));
-	}
-
-	public List<List<Road>> computeKRoute(int K, Road currentRoad, Road destRoad, Node currNode,
-			Node destNode) {
-		return computeKRoute(K, currentRoad, destRoad, currNode, destNode, LaneAccessControl.PRIVATE_GV);
-	}
-
-	public List<List<Road>> computeKRoute(int K, Road currentRoad, Road destRoad, Node currNode,
-			Node destNode, int category) {
-		return computeKRoute(K, currentRoad, destRoad, currNode, destNode, category, false);
 	}
 
 	public List<List<Road>> computeKRoute(int K, Road currentRoad, Road destRoad, Node currNode,
@@ -365,21 +268,6 @@ public class VehicleRouting {
 		return roadPath_;
 	}
  
-	/* Perform the routing computation */
-	public List<Road> computeRoute(Road currentRoad, Road destRoad, Node currNode, Node destNode, Random rand) {
-		return computeRoute(currentRoad, destRoad, currNode, destNode, rand, true);
-	}
-
-	List<Road> computeRoute(Road currentRoad, Road destRoad, Node currNode, Node destNode,
-			Random rand, boolean logFailure) {
-		return computeRoute(currentRoad, destRoad, currNode, destNode, rand, logFailure, LaneAccessControl.PRIVATE_GV);
-	}
-
-	List<Road> computeRoute(Road currentRoad, Road destRoad, Node currNode, Node destNode,
-			Random rand, boolean logFailure, int category) {
-		return computeRoute(currentRoad, destRoad, currNode, destNode, rand, logFailure, category, false);
-	}
-
 	List<Road> computeRoute(Road currentRoad, Road destRoad, Node currNode, Node destNode,
 			Random rand, boolean logFailure, int category, boolean allowRestrictedOriginExit) {
 		SHARED_GRAPH_LOCK.readLock().lock();

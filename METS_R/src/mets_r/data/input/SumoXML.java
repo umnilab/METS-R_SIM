@@ -99,7 +99,6 @@ public class SumoXML {
 		}
 
 		public String getEdgeID() { return this.edgeID; }
-		public String getLaneID() { return this.laneID; }
 		public double getDeclaredLength() { return this.declaredLength; }
 		public double getSpeed() { return this.speed; }
 		public List<Coordinate> getShape() {
@@ -174,11 +173,6 @@ public class SumoXML {
 		public int getTargetRoadID() { return this.targetRoadID; }
 		public int getSourceLaneID() { return this.sourceLaneID; }
 		public int getTargetLaneID() { return this.targetLaneID; }
-		public int getJunctionID() { return this.junctionID; }
-		public String getSourceRoadOrigID() { return this.sourceRoadOrigID; }
-		public String getTargetRoadOrigID() { return this.targetRoadOrigID; }
-		public String getSourceLaneOrigID() { return this.sourceLaneOrigID; }
-		public String getTargetLaneOrigID() { return this.targetLaneOrigID; }
 		public List<String> getViaLaneIDs() { return this.viaLaneIDs; }
 		public List<String> getInternalEdgeIDs() { return this.internalEdgeIDs; }
 		public List<Coordinate> getCenterLine() {
@@ -249,14 +243,6 @@ public class SumoXML {
 	
 	public List<List<Integer>>  getRoadConnection(int junction_id) {
 		return this.handler.getRoadConnection(junction_id);
-	}
-
-	public Map<String, InternalLaneData> getInternalLanes() {
-		return this.handler.getInternalLanes();
-	}
-
-	public List<ConnectorPathData> getConnectorPaths() {
-		return this.handler.getConnectorPaths();
 	}
 
 	public List<ConnectorPathData> getConnectorPaths(int sourceRoadID,
@@ -347,14 +333,6 @@ public class SumoXML {
 		public LinkedHashMap<Integer, LinkedHashMap<Integer, Signal>> getSignal() {return signals;}
 		public LinkedHashMap<Integer, List<List<Integer>>>  getRoadConnection() {return roadConnections;}
 		public List<List<Integer>>  getRoadConnection(int junction_id) {return roadConnections.get(junction_id);}
-		public Map<String, InternalLaneData> getInternalLanes() {
-			return Collections.unmodifiableMap(
-					new LinkedHashMap<String, InternalLaneData>(internalLanes));
-		}
-		public List<ConnectorPathData> getConnectorPaths() {
-			return Collections.unmodifiableList(
-					new ArrayList<ConnectorPathData>(connectorPaths));
-		}
 		public List<ConnectorPathData> getConnectorPaths(int sourceRoadID,
 				int targetRoadID) {
 			List<ConnectorPathData> paths = connectorPathsByMovement.get(
@@ -1501,20 +1479,6 @@ public class SumoXML {
 			
 			return result;
 		}
-	}
-	
-	public void print() {
-		System.out.println("Finished loading, there are " + this.getRoad().size() + " roads, " + this.getLane().size()+
-				" lanes, " + this.getJunction().size()+ " junctions");
-	}
-	
-	public static void main(String[] args) {
-		SumoXML sxml = new SumoXML("data/Birmingham/facility/road/birmingham.net.xml");
-//		SumoXML sxml = new SumoXML("data/UA/facility/road/nema.net.xml");
-//		SumoXML sxml = new SumoXML("data/study_region.net.xml");
-//		SumoXML sxml = new SumoXML("data/IN/facility/road/indianametsr.net.xml");
-//		SumoXML sxml = new SumoXML("data/CARLA/Town05/facility/road/Town05.net.xml");
-		sxml.print();
 	}
 	
 }

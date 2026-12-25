@@ -2,7 +2,6 @@ package mets_r.mobility;
 
 import java.util.LinkedList;
 import java.util.Queue;
-import org.locationtech.jts.geom.Coordinate;
 
 import mets_r.ContextCreator;
 import mets_r.GlobalVariables;
@@ -50,20 +49,6 @@ public class Request {
 		this.generationTime = ContextCreator.getCurrentTick();
 	}
 	
-	public Request(int origin, int originRoad, int numPeople, Queue<Plan> activityPlan){
-		this.ID = ContextCreator.generateAgentID();
-		this.activityPlan = activityPlan;
-		this.maxWaitingTime = GlobalVariables.SIMULATION_STOP_TIME;
-		this.maxWaitingTimeExplicit = false;
-		this.currentWaitingTime = 0;	
-		this.origin = origin;
-		this.originRoad = originRoad;
-		this.destination = activityPlan.peek().getDestZoneID();
-		this.destRoad = activityPlan.peek().getDestRoadID();
-		this.numPeople = numPeople;
-		this.generationTime = ContextCreator.getCurrentTick();
-	}
-	
 	public void waitNextTime(int waitingTime){
 		this.currentWaitingTime+=waitingTime;
 	}
@@ -103,14 +88,6 @@ public class Request {
 		return this.maxWaitingTimeExplicit;
 	}
 	
-	public void setOrigin(int origin){
-		this.origin = origin;
-	}
-	
-	public void setDestination(int destination){
-		this.destination = destination;
-	}
-	
 	public int getOriginZone(){
 		return this.origin;
 	}
@@ -126,14 +103,6 @@ public class Request {
 	public int getDestRoad(){
 		return this.destRoad;
 	}
-	public Coordinate getOriginCoord(){
-		return ContextCreator.getRoadContext().get(this.originRoad).getStartCoord();
-	}
-	
-	public Coordinate getDestCoord(){
-		return ContextCreator.getRoadContext().get(this.destRoad).getEndCoord();
-	}
-	
 	public Queue<Plan> getActivityPlan(){
 		return this.activityPlan;
 	}

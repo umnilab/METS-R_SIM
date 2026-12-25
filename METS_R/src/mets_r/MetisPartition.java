@@ -50,10 +50,6 @@ public class MetisPartition {
 		return this.partitionedInRoads;
 	}
 
-	public ArrayList<ArrayList<Road>> partitionRoadsForCurrentPartitions(Collection<Road> roads) {
-		return partitionRoadsByCurrentLoad(roads);
-	}
-
 	public synchronized ArrayList<ArrayList<Road>> getActiveRoadPartitions(RoadContext roadContext, int currentTick) {
 		long activeVersion = roadContext == null ? Long.MIN_VALUE : roadContext.getActiveRoadVersion();
 		int refreshInterval = GlobalVariables.SIMULATION_PARTITION_REFRESH_INTERVAL;
@@ -114,10 +110,6 @@ public class MetisPartition {
 		}
 		this.lastActiveRoadVersion = activeVersion;
 		return this.activeRoadPartitions;
-	}
-
-	public ArrayList<Road> getPartitionedBwRoads() {
-		return this.partitionedBwRoads;
 	}
 
 	public synchronized List<List<Zone>> getpartitionedZones() {
@@ -209,10 +201,6 @@ public class MetisPartition {
 		rebuildAllPartitions();
 	}
 
-	public void check_run() {
-		run();
-	}
-
 	public synchronized void run() {
 		this.partitionedInRoads = partitionRoadsByCurrentLoad(
 				ContextCreator.getRoadContext().getAllSteppableRoads());
@@ -225,13 +213,6 @@ public class MetisPartition {
 		}
 		this.lastActiveRoadVersion = Long.MIN_VALUE;
 		this.lastActiveRoadRebalanceTick = Integer.MIN_VALUE;
-	}
-
-	public int getBackgroundLoad(int i) {
-		if (this.backgroundLoads == null || i < 0 || i >= this.backgroundLoads.size()) {
-			return 0;
-		}
-		return this.backgroundLoads.get(i);
 	}
 
 	private void initializeEmptyPartitions() {

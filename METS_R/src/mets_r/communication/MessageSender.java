@@ -33,8 +33,4 @@ public abstract class MessageSender {
 		}
 	}
 	
-	public int getCount() {
-		return count;
-	}
-	
 }

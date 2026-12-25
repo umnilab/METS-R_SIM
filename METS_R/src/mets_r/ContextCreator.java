@@ -1,6 +1,5 @@
 package mets_r;
 
-import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.Random;
 import java.util.concurrent.Callable;
@@ -967,19 +966,6 @@ public class ContextCreator {
 		return ContextCreator.agentID++;
 	}
 
-	public static double convertToMeters(double dist) {
-		// One arc minute is one nautical mile, exactly 1852 metres.
-		return dist * 60 * 1852;
-	}
-
-	public static double sumOfArray(ArrayList<Double> arrayList, int n) {
-		double res = 0d;
-		for(int i = 0; i <= n; i++) {
-			res += arrayList.get(i);
-		}
-		return res;
-	}
-
 	public static VehicleContext getVehicleContext() {
 		return (VehicleContext) mainContext.findContext("VehicleContext");
 	}
@@ -1038,10 +1024,6 @@ public class ContextCreator {
 
 	public static Geography<Junction> getJunctionGeography() {
 		return getJunctionContext().getGeography();
-	}
-
-	public static DataCollectionContext getDataCollectionContext() {
-		return (DataCollectionContext) mainContext.findContext("DataCollectionContext");
 	}
 
 	public static int getCurrentTick() {

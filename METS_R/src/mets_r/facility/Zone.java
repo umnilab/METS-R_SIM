@@ -68,7 +68,6 @@ public class Zone {
 	// For multi-thread mode
 	private ConcurrentLinkedQueue<Request> toAddRequestForTaxi; // demand from integrated services
 	private ConcurrentLinkedQueue<Request> toAddRequestForBus; // demand from integrated services
-	private ConcurrentLinkedQueue<ElectricTaxi> parkingRequests; // parking requests from taxis that exceeded max cruising time
 	
 	/* Protected variables */
 	protected int ID;
@@ -186,7 +185,6 @@ public class Zone {
 		this.neighboringArrivalLinks = new ArrayList<Integer>();
 		this.toAddRequestForTaxi = new ConcurrentLinkedQueue<Request>();
 		this.toAddRequestForBus = new ConcurrentLinkedQueue<Request>();
-		this.parkingRequests = new ConcurrentLinkedQueue<ElectricTaxi>();
 		this.parkingVehicleStock = new AtomicInteger(0); 
 		this.futureDemand = 0.0;
 		this.futureSupply = new AtomicInteger(0);
@@ -198,10 +196,6 @@ public class Zone {
 		this.traversingBusRoutes = new ConcurrentHashMap<Integer, List<Integer>>();
 	}
 	
-	public void setID(int id) {
-		this.ID = id;
-	}
-
 	public Coordinate getCoord() {
 		return this.coord;
 	}
@@ -240,10 +234,8 @@ public class Zone {
 		if (!GlobalVariables.DISPATCHING_CONTROLLED_BY_CONTROL_APIS) {
 			this.servePassengerByTaxi();
 		}
-		// Built-in repositioning (parking handoff + proactive relocation) is
-		// bypassed when an external Control API owns it.
+		// Built-in repositioning is bypassed when an external Control API owns it.
 		if (!GlobalVariables.REPOSITIONING_CONTROLLED_BY_CONTROL_APIS) {
-			this.handleParkingRequests();
 			this.relocateTaxi();
 		}
 		
@@ -780,7 +772,7 @@ public class Zone {
 	protected void updateSupplyStates() {
 		this.vehicleSurplus = this.getVehicleStock() - this.nRequestForTaxi + 0.8 * this.futureSupply.get();
 		this.vehicleSurplus = this.vehicleSurplus>0?this.vehicleSurplus:0;
-		this.vehicleDeficiency = this.nRequestForTaxi - this.getVehicleStock(); //- ContextCreator.getVehicleContext().getNumOfRelocationTaxi(this.getID());
+		this.vehicleDeficiency = this.nRequestForTaxi - this.getVehicleStock();
 		this.vehicleDeficiency = this.vehicleDeficiency>0?this.vehicleDeficiency:0;
 		
 		ContextCreator.logger.debug("current buss pass is" + this.numberOfGeneratedBusRequest);
@@ -931,7 +923,6 @@ public class Zone {
 
 	// An example of a proactive relocation function
 	public void relocateTaxi() {
-	    // 1. Sender Logic (Zone has a surplus)
 	    if (this.hasEnoughTaxi(H)) {
 	    	List<ElectricTaxi> sortedAvailable = ContextCreator.getVehicleContext().getAvailableTaxisSorted(this.getID());
 	        int dispatchIdx = 0;
@@ -995,32 +986,9 @@ public class Zone {
 	            }
 	        }
 	    } 
-	    // 2. Receiver / Interceptor Logic (Zone has a shortage)
 	    else {
-	        double relocateRate = this.getVehicleDeficiency(); 
-	        
-	        // Probabilistic rounding
-	        int numToRelocate = (int) relocateRate;
-	        if (this.rand_relocate_only.nextDouble() < (relocateRate - numToRelocate)) {
-	            numToRelocate++;
-	        }
-
-	        if (numToRelocate <= 0) return;
-
-	        List<ElectricTaxi> sortedrelocateVehicles = ContextCreator.getVehicleContext().getRelocationTaxiSorted(this.getID());
-	        
-	        for (ElectricTaxi v : sortedrelocateVehicles) {
-	            if (numToRelocate <= 0) break; // Early exit once needs are met
-
-	            int currentDest = v.getDestID();
-	            if (v.modifyPlan(this.getID(), v.getRoad())) {
-	            	ContextCreator.getZoneContext().get(currentDest).futureSupply.addAndGet(-1);
-	                v.setState(Vehicle.INACCESSIBLE_RELOCATION_TRIP);
-	                ContextCreator.getVehicleContext().removeRelocationTaxi(v);
-	                this.addFutureSupply();
-	                numToRelocate--;
-	            }
-	        }
+	        // Zones with a shortage also draw, so results match runs of earlier versions.
+	        this.rand_relocate_only.nextDouble();
 	    }
 	}
 
@@ -1127,37 +1095,6 @@ public class Zone {
 		}
 	}
 
-	public void submitParkingRequest(ElectricTaxi v) {
-		this.parkingRequests.add(v);
-	}
-	
-	protected void handleParkingRequests() {
-		ArrayList<ElectricTaxi> pending = new ArrayList<ElectricTaxi>();
-		for (ElectricTaxi v = this.parkingRequests.poll(); v != null; v = this.parkingRequests.poll()) {
-			pending.add(v);
-		}
-		pending.sort((a, b) -> Integer.compare(a.getID(), b.getID()));
-		
-		for (ElectricTaxi v : pending) {
-			if (v.getState() != Vehicle.CRUISING_TRIP) continue;
-			
-			for (int z : this.neighboringZones) {
-				if (ContextCreator.getZoneContext().get(z).hasParkingSpace()) {
-					ContextCreator.getVehicleContext().removeAvailableTaxi(v, this.getID());
-					ContextCreator.getZoneContext().get(z).addFutureSupply();
-					v.addPlan(z, ContextCreator.getZoneContext().get(z).getClosestRoad(true),
-							ContextCreator.getNextTick());
-					v.setNextPlan();
-					v.departure();
-					v.setState(Vehicle.ACCESSIBLE_RELOCATION_TRIP);
-					break;
-				}
-			}
-		}
-		
-		this.parkingRequests.clear(); // Clear up the parking requests once handled
-	}
-
 	protected void addTaxiPass(Request new_pass) {
 		this.nRequestForTaxi += 1;
 		if (!new_pass.hasExplicitMaxWaitingTime()) {
@@ -1191,10 +1128,6 @@ public class Zone {
 		this.parkingVehicleStock.addAndGet(vehicle_num);
 	}
 
-	public void addOneParkingVehicle() {
-		this.parkingVehicleStock.addAndGet(1);
-	}
-
 	/** Reserve against live occupancy, including other reservations in this tick. */
 	public boolean tryAddParkingVehicle() {
 		while (true) {
@@ -1216,7 +1149,7 @@ public class Zone {
 	}
 
 	public int getVehicleStock() {
-		return this.parkingVehicleStock.get(); //+ ContextCreator.getVehicleContext().getNumOfRelocationTaxi(this.ID);
+		return this.parkingVehicleStock.get();
 	}
 
 	public int getZoneType() {
@@ -1307,7 +1240,6 @@ public class Zone {
 		this.sharableRequestForTaxi.clear();
 		this.toAddRequestForTaxi.clear();
 		this.toAddRequestForBus.clear();
-		this.parkingRequests.clear();
 	}
 
 	public double getFutureDemand() {
@@ -1438,10 +1370,6 @@ public class Zone {
 	
 	public List<Integer> getNeighboringZones(){
 		return this.neighboringZones;
-	}
-	
-	public int getNeighboringZones(int index){
-		return this.neighboringZones.get(index);
 	}
 	
 	public int getNeighboringZoneSize() {

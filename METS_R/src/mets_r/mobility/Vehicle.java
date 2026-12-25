@@ -25,7 +25,6 @@ import java.util.concurrent.atomic.DoubleAccumulator;
 
 import org.geotools.geometry.jts.JTS;
 import org.geotools.referencing.GeodeticCalculator;
-import org.geotools.api.referencing.operation.MathTransform;
 import org.geotools.api.referencing.operation.TransformException;
 
 /**
@@ -123,8 +122,7 @@ public class Vehicle {
 	public final static int CHARGING_TRIP = 4;
 	public final static int CRUISING_TRIP = 5;
 	public final static int PICKUP_TRIP = 6;
-	public final static int ACCESSIBLE_RELOCATION_TRIP = 7; // Vehicles are available to the zone that they travel through
-	public final static int PRIVATE_TRIP = 8;
+	public final static int PRIVATE_TRIP = 8; // 7 is retired
 	
 	public final static int NONE_OF_THE_ABOVE = -1;
 	private static final int LC_REASON_STRATEGIC = 1;
@@ -393,17 +391,6 @@ public class Vehicle {
 		this.setState(Vehicle.PARKING);
 	}
 
-	/**
-	 * This is a constructor of the Vehicle class with customized parameters, used for define special vehicles like bus
-	 * @param maximumAcceleration maximum acceleration of this vehicle
-	 * @param maximumDeceleration minimum deceleration of this vehicle
-	 * @param vClass Vehicle type
-	 */
-	public Vehicle(double maximumAcceleration, double maximumDeceleration, int vClass, int vSensor) {
-		this(maximumAcceleration, maximumDeceleration, vClass, vSensor,
-				GlobalVariables.DEFAULT_VEHICLE_LENGTH);
-	}
-
 	public Vehicle(double maximumAcceleration, double maximumDeceleration,
 			int vClass, int vSensor, double length) {
 		this(vClass, vSensor, length);
@@ -522,16 +509,6 @@ public class Vehicle {
 		this.activityPlan.remove(0); // Remove current schedule
 	}
 	
-	public void setNextPlan(int delay) { // departure time is right away after a specific delay 
-		Plan next = this.activityPlan.get(1);
-		this.originID = this.destinationID;
-		this.destinationID = next.getDestZoneID();
-		this.deptime = Math.max((int) next.getDepartureTime(), ContextCreator.getCurrentTick() + delay);
-		this.destRoad_ = ContextCreator.getRoadContext().get(next.getDestRoadID());
-		this.atOrigin = true; // The vehicle will be rerouted to the new target when enters a new link.
-		this.activityPlan.remove(0); // Remove current schedule
-	}
-	
 	/**
 	 * Initialize the vehicle state 
 	 */
@@ -547,30 +524,6 @@ public class Vehicle {
 		this.setNextPlan(); // This will set the origin to the loc_id
 	}
 	
-	/**
-	 * Modify the current destination zone and location of the vehicle
-	 * @param dest_id Target zone ID
-	 * @param dest_road Target road
-	 * @return
-	 */
-	public boolean modifyPlan(int dest_id, Road road) {
-		if(this.isOnRoad()) {
-			if(this.activityPlan.size() > 1) {
-				ContextCreator.logger.error("Something went wrong, cannot modify the vehicle with multiple plans");
-			}
-			this.activityPlan.clear();
-			this.addPlan(dest_id, road.getID(), ContextCreator.getNextTick());
-			this.destinationID = dest_id;
-			this.destRoad_ = road;
-			// Reroute it
-			this.rerouteAndSetNextRoad();
-			return true;
-		}
-		else {
-			return false;
-		}
-	}
-
 	/** 
 	 * Vehicle enters the road, success when any lane on the road has enough space
 	 * @param The road that the vehicle enter
@@ -1493,47 +1446,6 @@ public class Vehicle {
 	}
 
 	/**
-	 * Replace an unreachable route-prepared next lane with a lane on the same
-	 * planned road which is directly reachable from the vehicle's actual lane.
-	 * This method never changes {@code nextRoad_}, {@code roadPath}, or the
-	 * destination.
-	 *
-	 * @return the retained or adjusted next lane, or {@code null} when no direct
-	 *         successor exists on the planned target road
-	 */
-	public synchronized Lane adjustNextLaneToDirectSuccessor(Road plannedTargetRoad) {
-		if (this.road == null || this.getLane() == null
-				|| plannedTargetRoad == null || this.nextRoad_ == null
-				|| this.nextRoad_.getID() != plannedTargetRoad.getID()) {
-			return null;
-		}
-		if (this.getNextLane() != null && this.getNextLane().getRoad() == plannedTargetRoad
-				&& this.getLane().getDownStreamLanes().contains(this.getNextLane().getID())) {
-			return this.getNextLane();
-		}
-
-		ArrayList<Lane> directSuccessors = new ArrayList<Lane>();
-		for (Integer laneID : this.getLane().getDownStreamLanes()) {
-			if (laneID == null) continue;
-			Lane candidate = ContextCreator.getLaneContext().get(laneID);
-			if (candidate != null && candidate.getRoad() == plannedTargetRoad
-					&& !directSuccessors.contains(candidate)) {
-				directSuccessors.add(candidate);
-			}
-		}
-
-		// Reuse the normal route-aware tie breakers, but only across lanes which
-		// are legal from the actual source lane. This preserves the planned road
-		// and makes selection independent of loader insertion order.
-		Lane adjustedLane = this.selectRoutePreparedNextLane(directSuccessors);
-		if (adjustedLane == null) {
-			return null;
-		}
-		this.setNextLaneTarget(adjustedLane);
-		return adjustedLane;
-	}
-
-	/**
 	 * Select an externally asserted lane on the already-planned next road.
 	 * Validation is completed before {@code nextLane_} is changed. This method
 	 * never changes {@code nextRoad_}, {@code roadPath}, the destination, or lane
@@ -1795,103 +1707,6 @@ public class Vehicle {
 		}
 	}
 	
-	/**
-	 * Reroute the vehicle in the middle of the road with a specified next road.
-	 * In co-sim scenarios the external simulator is authoritative about which road
-	 * the vehicle crosses into, so the path is updated even when nextRoad is not
-	 * a direct downstream neighbor of the vehicle's currently stored road.
-	 */
-	public void rerouteWithSpecifiedNextRoad(Road nextRoad) {
-		if (nextRoad == null) {
-			ContextCreator.logger.warn("rerouteWithSpecifiedNextRoad: vehicle " + this.getID()
-					+ " has null requested next road.");
-			this.nextRoad_ = null;
-			return;
-		}
-		if (this.road == null) {
-			ContextCreator.logger.warn("rerouteWithSpecifiedNextRoad: vehicle " + this.getID()
-					+ " has null current road, cannot reroute to " + nextRoad.getOrigID());
-			return;
-		}
-		if (this.destRoad_ == null) {
-			ContextCreator.logger.warn("rerouteWithSpecifiedNextRoad: vehicle " + this.getID()
-					+ " has null destination road, cannot reroute to " + nextRoad.getOrigID());
-			this.nextRoad_ = null;
-			return;
-		}
-		if (this.nextRoad_ == nextRoad) {
-			return; // Already heading to the specified road, nothing to do
-		}
-		if (!this.road.getDownStreamRoads().contains(nextRoad.getID())) {
-			ContextCreator.logger.warn("rerouteWithSpecifiedNextRoad: vehicle " + this.getID()
-					+ " current road " + this.road.getOrigID() + " is not directly connected to next road "
-					+ nextRoad.getOrigID() + " â€” updating path anyway for co-sim tracking.");
-		}
-		// A connected successor is traversed front first, even when it could
-		// never contain a newly spawned vehicle. Only recovery needs an origin.
-		if (!this.road.getDownStreamRoads().contains(nextRoad.getID()) && !isDeparturableRoad(nextRoad)) {
-			Road fallbackRoad = departurableFallbackRoad();
-			if (fallbackRoad == null) {
-				ContextCreator.logger.warn("rerouteWithSpecifiedNextRoad: requested next road " + roadLabel(nextRoad)
-						+ " is not departurable and vehicle " + this.getID()
-						+ " has no departurable fallback road; skipping reroute.");
-				this.nextRoad_ = null;
-				return;
-			}
-			ContextCreator.logger.warn("rerouteWithSpecifiedNextRoad: requested next road " + roadLabel(nextRoad)
-					+ " is not departurable; requeueing vehicle " + this.getID()
-					+ " from " + roadLabel(fallbackRoad) + ".");
-			this.originRoad_ = fallbackRoad;
-			this.isReachDest = false;
-			queueDepartureFromRoad(fallbackRoad);
-			return;
-		}
-
-		// Vehicle departed
-		this.atOrigin = false;
-		// Clear legacy impact
-		this.clearShadowImpact();
-		this.roadPath = RouteContext.shortestPathRoute(nextRoad, this.destRoad_, this.rand_route_only, this.getAccessCategory());
-		if (this.roadPath == null && mets_r.facility.LaneAccessControl.hasRestrictions()) {
-			this.waitingForLaneAccess = true;
-			this.accessRouteEpoch = mets_r.facility.LaneAccessControl.getEpoch();
-			// Keep the observed/explicit next segment; restrictions only affect subsequent native choices.
-			this.roadPath = RouteContext.shortestPathRouteIgnoringAccess(nextRoad, this.destRoad_, this.rand_route_only);
-			if (this.roadPath == null) { this.nextRoad_ = null; return; }
-		}
-
-		if (this.roadPath == null) {
-			// Fallback: destination road may be a dead-end; try nearest valid road
-			Road r2 = ContextCreator.getCityContext().findRoadAtCoordinates(this.destRoad_.getEndCoord(), true, this.destRoad_);
-			if (r2 != null) {
-				this.roadPath = RouteContext.shortestPathRoute(nextRoad, r2, this.rand_route_only, this.getAccessCategory());
-			}
-			if (this.roadPath == null) {
-				ContextCreator.logger.warn("Cannot find path from " + nextRoad.getOrigID() + " to the vehicle destination, gracefully removing this trip.");
-				this.nextRoad_ = null;
-				return;
-			} else {
-				this.destRoad_ = r2;
-			}
-		}
-		if (this.roadPath.isEmpty()) {
-			ContextCreator.logger.warn("Routing returned an empty path from " + nextRoad.getOrigID()
-					+ " to the vehicle destination, gracefully removing this trip.");
-			this.nextRoad_ = null;
-			return;
-		}
-
-		this.roadPath.add(0, this.road); // Prepend the current road
-		this.setShadowImpact();
-		this.setDistToTravelEstimate(this.routeDistanceFromCurrentPosition(this.roadPath));
-		if (this.roadPath.size() < 2) {
-			this.nextRoad_ = null;
-		} else {
-			this.nextRoad_ = roadPath.get(1);
-			this.assignNextLane();
-		}
-	}
-	
 	
 	/**
 	 * Update route based on list of roadIDs, return false if the route start and end links are inconsistent 
@@ -2045,46 +1860,6 @@ public class Vehicle {
 		result.coordinate.z = upstreamZ + param * (downstreamZ - upstreamZ);
 		result.segmentIndex = segmentIndex;
 		return result;
-	}
-
-	static NormalizedArcPosition interpolateNormalizedArc(ArrayList<Coordinate> coordinates,
-			double[] cumulative, double geometricLength, double downstreamFraction) {
-		if (coordinates == null || cumulative == null || coordinates.size() < 2
-				|| cumulative.length != coordinates.size() || !Double.isFinite(geometricLength)
-				|| geometricLength <= COINCIDENT_WAYPOINT_TOLERANCE_METERS
-				|| !Double.isFinite(downstreamFraction)) return null;
-		double fraction = Math.max(0.0, Math.min(1.0, downstreamFraction));
-		double fromUpstream = (1.0 - fraction) * geometricLength;
-		int segmentIndex = -1;
-		for (int i = 0; i < coordinates.size() - 1; i++) {
-			double segmentLength = cumulative[i + 1] - cumulative[i];
-			if (segmentLength <= COINCIDENT_WAYPOINT_TOLERANCE_METERS) continue;
-			if (fromUpstream <= cumulative[i + 1] + 1e-9) {
-				segmentIndex = i;
-				break;
-			}
-		}
-		if (segmentIndex < 0) {
-			for (int i = coordinates.size() - 2; i >= 0; i--) {
-				if (cumulative[i + 1] - cumulative[i]
-						> COINCIDENT_WAYPOINT_TOLERANCE_METERS) {
-					segmentIndex = i;
-					break;
-				}
-			}
-		}
-		if (segmentIndex < 0) return null;
-		double segmentLength = cumulative[segmentIndex + 1] - cumulative[segmentIndex];
-		double param = Math.max(0.0, Math.min(1.0,
-				(fromUpstream - cumulative[segmentIndex]) / segmentLength));
-		Coordinate upstream = coordinates.get(segmentIndex);
-		Coordinate downstream = coordinates.get(segmentIndex + 1);
-		double upstreamZ = Double.isFinite(upstream.z) ? upstream.z : 0.0;
-		double downstreamZ = Double.isFinite(downstream.z) ? downstream.z : upstreamZ;
-		return new NormalizedArcPosition(new Coordinate(
-				upstream.x + param * (downstream.x - upstream.x),
-				upstream.y + param * (downstream.y - upstream.y),
-				upstreamZ + param * (downstreamZ - upstreamZ)), segmentIndex);
 	}
 
 	private double laneChangeDurationSeconds(double lateralDistanceMeters) {
@@ -2469,15 +2244,6 @@ public class Vehicle {
 		this.laneChangeTargetGeometry_ = null;
 	}
 
-	static final class NormalizedArcPosition {
-		final Coordinate coordinate;
-		final int segmentIndex;
-
-		NormalizedArcPosition(Coordinate coordinate, int segmentIndex) {
-			this.coordinate = coordinate;
-			this.segmentIndex = segmentIndex;
-		}
-	}
 	private static final class LanePosition {
 		double logicalDistance;
 		final Coordinate coordinate = new Coordinate();
@@ -4407,43 +4173,12 @@ public class Vehicle {
 	
 	
 	/**
-	 * This function makes the vehicle follow the turning curve to get to the next lane.
-	 */
-	public void enterNextLane(Lane plane) {
-		this.coordMap.clear();
-		Lane currlane = this.getLane();
-		double turningDistance = currlane == null ? 0.0 : currlane.getTurningDist(plane.getID());
-		ArrayList<Coordinate> turningCoordinates = currlane == null
-				? new ArrayList<Coordinate>() : currlane.getTurningCoords(plane.getID());
-		if (turningDistance > 0.0 && !turningCoordinates.isEmpty()) {
-			this.distance_ = turningDistance;
-			this.coordMap.addAll(turningCoordinates);
-			this.updateBearingAndNextDistanceToCoordMap(null);
-		}
-		else {
-			Coordinate targetCoord = plane.getStartCoord();
-			this.nextDistance_ = ContextCreator.getCityContext().getDistance(this.getCurrentCoord(), targetCoord);
-			this.distance_ = this.nextDistance_;
-			this.coordMap.add(targetCoord);
-		}
-	}
-
-	/**
 	 * This function changes the vehicle from its current road to the next road.
 	 * 
 	 * @return 0-fail , 1-success to change the road
 	 */
 	public synchronized boolean changeRoad() {
 		return this.changeRoadWithOutcome(false).completesSourceTraversal();
-	}
-
-	/**
-	 * Change road while optionally preserving an externally asserted exact lane.
-	 * Exact mode keeps all normal gates but disables reroute and alternate-lane
-	 * gridlock recovery.
-	 */
-	public synchronized boolean changeRoad(boolean exactTargetLane) {
-		return this.changeRoadWithOutcome(exactTargetLane).completesSourceTraversal();
 	}
 
 	public synchronized RoadTransitionOutcome changeRoadWithOutcome() {
@@ -5283,320 +5018,6 @@ public class Vehicle {
 	}
 
 	/**
-	 * Synchronize the lane-list representation of a vehicle on a
-	 * COSIM road with an authoritative external pose. Validation is completed
-	 * before the vehicle is detached, so a rejected observation leaves position,
-	 * lane membership, distance, speed, bearing, and route state unchanged.
-	 *
-	 * @return projected distance from the observed lane's downstream endpoint
-	 * @throws IllegalArgumentException when the observation is inconsistent with
-	 *         the current co-simulation state or is too far from the asserted lane
-	 */
-	public synchronized double synchronizeCoSimLaneObservation(Road observedRoad,
-			Lane observedLane, Coordinate authoritativePose, double authoritativeBearing,
-			double authoritativeSpeed) {
-		if (this.road == null) {
-			throw new IllegalArgumentException("Vehicle has no current road");
-		}
-		if (this.getLane() == null) {
-			throw new IllegalArgumentException("Vehicle has no retained current lane");
-		}
-		boolean reattachingFromJunction = !this.onLane;
-		if (reattachingFromJunction) {
-			if (!this.onRoad || this.isDormantOnRoad() || this.nextRoad_ == null
-					|| this.getLane().getRoad() != this.road) {
-				throw new IllegalArgumentException(
-						"Vehicle is not in a recoverable active lane-end handoff state");
-			}
-			if (this.currentCoord_ == null) {
-				throw new IllegalArgumentException(
-						"Off-lane vehicle has no retained lane-end pose");
-			}
-			double laneEndDistance = ContextCreator.getCityContext().getDistance(
-					this.currentCoord_, this.getLane().getEndCoord());
-			if (!Double.isFinite(this.distance_)
-					|| Math.abs(this.distance_) > COINCIDENT_WAYPOINT_TOLERANCE_METERS
-					|| !Double.isFinite(laneEndDistance)
-					|| laneEndDistance > AUTHORITATIVE_LANE_ENDPOINT_TOLERANCE_METERS) {
-				throw new IllegalArgumentException(
-						"Off-lane vehicle is not at its retained lane endpoint: distance="
-								+ this.distance_ + ", endpointErrorMeters=" + laneEndDistance);
-			}
-		}
-		if (observedRoad == null || observedRoad.getID() != this.road.getID()) {
-			throw new IllegalArgumentException("Observed road does not match the vehicle's current road");
-		}
-		if (this.road.getControlType() != Road.COSIM) {
-			throw new IllegalArgumentException("Observed lane synchronization requires a COSIM road");
-		}
-		if (observedLane == null || observedLane.getRoad() != observedRoad) {
-			throw new IllegalArgumentException("Observed lane does not belong to the current road");
-		}
-		if (authoritativePose == null || !Double.isFinite(authoritativePose.x)
-				|| !Double.isFinite(authoritativePose.y)
-				|| !Double.isFinite(authoritativePose.z)) {
-			throw new IllegalArgumentException("Observed lane synchronization requires a finite pose");
-		}
-		if (!Double.isFinite(authoritativeBearing) || !Double.isFinite(authoritativeSpeed)) {
-			throw new IllegalArgumentException(
-					"Observed lane synchronization requires finite bearing and speed");
-		}
-
-		Lane previousLane = this.getLane();
-		boolean laneChanged = observedLane != previousLane;
-		if (reattachingFromJunction && laneChanged) {
-			throw new IllegalArgumentException(
-					"A lane-end handoff may only reattach to its retained source lane");
-		}
-		int previousLaneIndex = observedRoad.getLaneIndex(previousLane);
-		int observedLaneIndex = observedRoad.getLaneIndex(observedLane);
-		if (previousLaneIndex < 0 || observedLaneIndex < 0) {
-			throw new IllegalArgumentException(
-					"Current or observed lane is missing from the asserted road");
-		}
-		if (laneChanged && Math.abs(observedLaneIndex - previousLaneIndex) != 1) {
-			throw new IllegalArgumentException(
-					"Observed lane rebind must be adjacent on the same road: currentLaneIndex="
-							+ previousLaneIndex + ", observedLaneIndex=" + observedLaneIndex);
-		}
-
-		LaneProjection projection = this.projectPoseToLane(authoritativePose, observedLane);
-		double configuredLaneWidth = Math.max(0.0, GlobalVariables.LANE_WIDTH);
-		// Near trimmed road ends Town06's topologically matching OpenDRIVE and
-		// SUMO centerlines diverge by nearly one lane width. The external adapter
-		// has already asserted the exact current mapped lane; retain the strict
-		// same-road/adjacent-lane topology checks above and bound only geometry here.
-		double lateralTolerance = Math.max(COINCIDENT_WAYPOINT_TOLERANCE_METERS,
-				configuredLaneWidth + COSIM_LANE_OBSERVATION_MAP_SLACK_METERS);
-		double lateralDistance = projection == null
-				? Double.NaN : projection.lateralDistanceMeters;
-		double upstreamOvershoot = projection == null
-				? Double.NaN : projection.upstreamOvershootMeters;
-		double downstreamOvershoot = projection == null
-				? Double.NaN : projection.downstreamOvershootMeters;
-		double downstreamDistance = projection == null
-				? Double.NaN : projection.downstreamDistance;
-		if (projection == null || !Double.isFinite(projection.lateralDistanceMeters)
-				|| projection.lateralDistanceMeters > lateralTolerance
-				|| !Double.isFinite(projection.upstreamOvershootMeters)
-				|| projection.upstreamOvershootMeters
-						> AUTHORITATIVE_LANE_ENDPOINT_TOLERANCE_METERS
-				|| !Double.isFinite(projection.downstreamOvershootMeters)
-				|| projection.downstreamOvershootMeters
-						> COSIM_LANE_OBSERVATION_DOWNSTREAM_TOLERANCE_METERS
-				|| !Double.isFinite(projection.downstreamDistance)) {
-			throw new IllegalArgumentException(
-					"Authoritative pose is not within the asserted current lane: road="
-							+ observedRoad.getOrigID() + ", currentLaneIndex=" + previousLaneIndex
-							+ ", observedLaneIndex=" + observedLaneIndex + ", laneChanged="
-							+ laneChanged + ", pose=(" + authoritativePose.x + ","
-							+ authoritativePose.y + "," + authoritativePose.z + ")"
-							+ ", lateralDistanceMeters=" + lateralDistance
-							+ ", lateralToleranceMeters=" + lateralTolerance
-							+ ", configuredLaneWidthMeters=" + configuredLaneWidth
-							+ ", mapSlackMeters=" + COSIM_LANE_OBSERVATION_MAP_SLACK_METERS
-							+ ", upstreamOvershootMeters=" + upstreamOvershoot
-							+ ", upstreamToleranceMeters="
-							+ AUTHORITATIVE_LANE_ENDPOINT_TOLERANCE_METERS
-							+ ", downstreamOvershootMeters=" + downstreamOvershoot
-							+ ", downstreamToleranceMeters="
-							+ COSIM_LANE_OBSERVATION_DOWNSTREAM_TOLERANCE_METERS
-							+ ", downstreamDistanceMeters=" + downstreamDistance);
-		}
-
-		// Road.teleportVehicle rebuilds both lane-level and road-level ordering.
-		// The road never changes here, so road counts and the route are preserved.
-		double previousDistance = this.distance_;
-		boolean previousOnLane = this.onLane;
-		Coordinate previousPose = new Coordinate(this.currentCoord_);
-		Coordinate previousEpochPose = new Coordinate(this.previousEpochCoord);
-		double snapshotBearing = this.previousEpochBearing;
-		double snapshotSlope = this.previousEpochSlope;
-		double previousBearing = this.bearing_;
-		double previousSpeed = this.currentSpeed_;
-		Lane previousNextLane = this.getNextLane();
-		boolean previousNextLaneFromRoute = this.nextLaneFromRoute_;
-		double previousNextDistance = this.nextDistance_;
-		int previousSegmentIndex = this.currentSegmentIdx_;
-		double previousLaneSlope = this.currentLaneSlope_;
-		ArrayList<Coordinate> previousCoordMap = new ArrayList<Coordinate>();
-		for (Coordinate coordinate : this.coordMap) {
-			previousCoordMap.add(new Coordinate(coordinate));
-		}
-		try {
-			this.removeFromCurrentLane();
-			observedRoad.teleportVehicle(this, observedLane, projection.downstreamDistance);
-			this.setCurrentCoord(new Coordinate(authoritativePose));
-			this.bearing_ = authoritativeBearing;
-			this.currentSpeed_ = authoritativeSpeed;
-			// Road.teleportVehicle snapshots the projected centerline pose. Replace
-			// that snapshot only after restoring the externally authoritative pose.
-			this.syncPreviousEpochCoord();
-			// Only a real lane rebind can change the legal route-prepared target.
-			// Same-lane pose updates must not mutate route state.
-			if (laneChanged) this.assignNextLane();
-			this.updateNativeConnectorMembership();
-			return projection.downstreamDistance;
-		} catch (RuntimeException ex) {
-			// Every expected rejection occurs above. Still make an unexpected
-			// insertion failure best-effort atomic before propagating it.
-			try {
-				if (this.getLane() != null) this.removeFromCurrentLane();
-				double rollbackDistance = Math.max(0.0,
-						Math.min(previousLane.getLength(), previousDistance));
-				observedRoad.teleportVehicle(this, previousLane, rollbackDistance);
-				this.setCurrentCoord(previousPose);
-				this.previousEpochCoord = previousEpochPose;
-				this.previousEpochBearing = snapshotBearing;
-				this.previousEpochSlope = snapshotSlope;
-				this.bearing_ = previousBearing;
-				this.currentSpeed_ = previousSpeed;
-				this.setNextLaneTarget(previousNextLane, previousNextLaneFromRoute);
-				this.nextDistance_ = previousNextDistance;
-				this.currentSegmentIdx_ = previousSegmentIndex;
-				this.currentLaneSlope_ = previousLaneSlope;
-				this.coordMap.clear();
-				for (Coordinate coordinate : previousCoordMap) {
-					this.coordMap.add(new Coordinate(coordinate));
-				}
-				this.onLane = previousOnLane;
-			} catch (RuntimeException rollbackFailure) {
-				ex.addSuppressed(rollbackFailure);
-			}
-			throw ex;
-		}
-	}
-
-	private LaneProjection projectPoseToLane(Coordinate pose, Lane targetLane) {
-		if (targetLane == null || pose == null) return null;
-		ArrayList<Coordinate> coordinates = targetLane.getCoords();
-		if (coordinates == null || coordinates.size() < 2) return null;
-
-		// Select against the finite polyline first. Testing only perpendicular
-		// projections leaves gaps around interior vertices: the nearest point can
-		// be a shared endpoint while both adjacent raw parameters are out of range.
-		double bestClampedDistanceMeters = Double.POSITIVE_INFINITY;
-		double bestRawParam = Double.NaN;
-		double bestClampedParam = Double.NaN;
-		double bestSegmentDistance = Double.NaN;
-		double bestAccumulatedDownstreamDistance = Double.NaN;
-		double bestDx = Double.NaN;
-		double bestDy = Double.NaN;
-		Coordinate bestSegmentUpstream = null;
-		int bestCoordinateIndex = -1;
-		int firstUsableCoordinateIndex = -1;
-		int lastUsableCoordinateIndex = -1;
-		double accumulatedDownstreamDistance = 0.0;
-		for (int i = coordinates.size() - 1; i > 0; i--) {
-			Coordinate upstream = coordinates.get(i - 1);
-			Coordinate downstream = coordinates.get(i);
-			double dx = downstream.x - upstream.x;
-			double dy = downstream.y - upstream.y;
-			double squaredLength = dx * dx + dy * dy;
-			double segmentDistance = ContextCreator.getCityContext().getDistance(upstream, downstream);
-			if (!Double.isFinite(squaredLength) || squaredLength <= 0.0
-					|| !Double.isFinite(segmentDistance) || segmentDistance <= 0.0) {
-				continue;
-			}
-
-			if (lastUsableCoordinateIndex < 0) lastUsableCoordinateIndex = i;
-			firstUsableCoordinateIndex = i;
-			double rawParam = ((pose.x - upstream.x) * dx
-					+ (pose.y - upstream.y) * dy) / squaredLength;
-			if (!Double.isFinite(rawParam)) {
-				accumulatedDownstreamDistance += segmentDistance;
-				continue;
-			}
-			double clampedParam = Math.max(0.0, Math.min(1.0, rawParam));
-			double nearestX = upstream.x + clampedParam * dx;
-			double nearestY = upstream.y + clampedParam * dy;
-			// Vehicle coordinates are stored in the lane geography CRS, which can
-			// be geographic (degrees). Convert every candidate projection to meters
-			// before ranking it or comparing it with meter-valued lane tolerances.
-			// Use the authoritative pose elevation so this remains a horizontal
-			// lateral distance, matching the terminal-extension calculation below.
-			Coordinate clampedProjection = new Coordinate(nearestX, nearestY, pose.z);
-			double clampedDistanceMeters = this.distance(pose, clampedProjection);
-			if (Double.isFinite(clampedDistanceMeters)
-					&& clampedDistanceMeters < bestClampedDistanceMeters) {
-				bestClampedDistanceMeters = clampedDistanceMeters;
-				bestRawParam = rawParam;
-				bestClampedParam = clampedParam;
-				bestSegmentDistance = segmentDistance;
-				bestAccumulatedDownstreamDistance = accumulatedDownstreamDistance;
-				bestDx = dx;
-				bestDy = dy;
-				bestSegmentUpstream = upstream;
-				bestCoordinateIndex = i;
-			}
-			accumulatedDownstreamDistance += segmentDistance;
-		}
-
-		if (bestCoordinateIndex < 0 || bestSegmentUpstream == null
-				|| firstUsableCoordinateIndex < 0 || lastUsableCoordinateIndex < 0) return null;
-
-		double bestLateralDistance = bestClampedDistanceMeters;
-		double bestUpstreamOvershoot = 0.0;
-		double bestDownstreamOvershoot = 0.0;
-		boolean beyondUpstream = bestCoordinateIndex == firstUsableCoordinateIndex
-				&& bestRawParam < 0.0;
-		boolean beyondDownstream = bestCoordinateIndex == lastUsableCoordinateIndex
-				&& bestRawParam > 1.0;
-		if (beyondUpstream || beyondDownstream) {
-			// For true terminal extensions, keep lateral and longitudinal error
-			// independent. Pending connector callers rely on this decomposition.
-			Coordinate lineProjection = new Coordinate(
-					bestSegmentUpstream.x + bestRawParam * bestDx,
-					bestSegmentUpstream.y + bestRawParam * bestDy, pose.z);
-			bestLateralDistance = this.distance(pose, lineProjection);
-			if (beyondUpstream) {
-				bestUpstreamOvershoot = -bestRawParam * bestSegmentDistance;
-			} else {
-				bestDownstreamOvershoot = (bestRawParam - 1.0) * bestSegmentDistance;
-			}
-		}
-		double bestDownstreamDistance = bestAccumulatedDownstreamDistance
-				+ (1.0 - bestClampedParam) * bestSegmentDistance;
-		if (!Double.isFinite(bestLateralDistance)
-				|| !Double.isFinite(bestDownstreamDistance)) return null;
-
-		double laneLength = Math.max(0.0, targetLane.getLength());
-		bestDownstreamDistance = targetLane.toLogicalDistance(bestDownstreamDistance);
-		bestDownstreamDistance = Math.max(0.0, Math.min(laneLength, bestDownstreamDistance));
-		return new LaneProjection(bestDownstreamDistance, bestLateralDistance,
-				bestUpstreamOvershoot, bestDownstreamOvershoot);
-	}
-
-	private static final class LaneProjection {
-		final double downstreamDistance;
-		final double lateralDistanceMeters;
-		final double upstreamOvershootMeters;
-		final double downstreamOvershootMeters;
-
-		LaneProjection(double downstreamDistance, double lateralDistanceMeters,
-				double upstreamOvershootMeters, double downstreamOvershootMeters) {
-			this.downstreamDistance = downstreamDistance;
-			this.lateralDistanceMeters = lateralDistanceMeters;
-			this.upstreamOvershootMeters = upstreamOvershootMeters;
-			this.downstreamOvershootMeters = downstreamOvershootMeters;
-		}
-	}
-	/**
-	 * Check if the vehicle is close to a road, used when the vehicle attempts to depart from its closest road
-	 * 
-	 * @param road The closest road to the vehicle
-	 * @return 0-not close enough to the road , 1-close enough to the road
-	 */
-	public boolean closeToRoad(Road road) {
-		Coordinate currentCoord = this.getCurrentCoord();
-		Coordinate nextCoord = road.getStartCoord();
-		if (distance(currentCoord, nextCoord) < GlobalVariables.TRAVEL_PER_TURN) {
-			return true;
-		} else
-			return false;
-	}
-	
-	/**
 	 * Max acceleration based on IDM model, adjusted for road grade.
 	 * Uphill (positive slope) reduces available acceleration; downhill increases it.
 	 * @return effective maximum acceleration in m/sÂ²
@@ -5695,13 +5116,6 @@ public class Vehicle {
 	}
 	
 	/**
-	 * Get front vehicle in the same road
-	 */
-	public Vehicle macroLeading() {
-		return macroLeading_;
-	}
-	
-	/**
 	 * Set front vehicle in the same road
 	 * @param v New front vehicle
 	 */
@@ -5787,13 +5201,6 @@ public class Vehicle {
 		return this.deptime;
 	}
 	
-	/**
-	 * Get the finished time of the last trip
-	 */
-	public int getEndTime() {
-		return this.endTime;
-	}
-	
 	public Road getRoad() {
 		return road;
 	}
@@ -5874,13 +5281,6 @@ public class Vehicle {
 	}
 	
 	/**
-	 * Remove a specific plan in the current trip plans
-	 */
-	public void removePlan(Plan p) {
-		this.activityPlan.remove(p);
-	}
-	
-	/**
 	 * Add a new plan to the end of the plan list
 	 * @param dest_id Destination zone ID
 	 * @param  road_id Destination road ID
@@ -5891,14 +5291,6 @@ public class Vehicle {
 		this.activityPlan.add(p);
 	}
 	
-	
-	/**
-	 * Add multiple plans to the end of the plan list
-	 * @param activityPlan to-add plans
-	 */
-	public void addPlan(List<Plan> activityPlan) {
-		this.activityPlan.addAll(activityPlan);
-	}
 	
 	/**
 	 * Get origin location
@@ -5988,19 +5380,6 @@ public class Vehicle {
 	}
 	
 	/**
-	 * Copy of the same front bumper reference in the original coordinate system.
-	 */
-	public synchronized Coordinate getCurrentCoord(MathTransform transform) {
-		Coordinate coord = getCurrentCoord();
-		try {
-			JTS.transform(coord, coord, transform.inverse());
-		} catch (TransformException e) {
-			e.printStackTrace();
-		}
-		return coord;
-	}
-	
-	/**
 	 * Set the front bumper midpoint when driving, or the off-road location.
 	 * @param coord New location
 	 */
@@ -6024,19 +5403,6 @@ public class Vehicle {
 		this.currentCoord_.y = y;
 		this.currentCoord_.z = z;
 		this.refreshConnectorPoseState();
-	}
-
-	/**
-	 * Set the vehicle location using coordinates from the original coordinate system
-	 * @param coord New location
-	 */
-	public synchronized void setCurrentCoord(Coordinate coord, MathTransform transform) {
-		try {
-			JTS.transform(coord, coord, transform);
-		} catch (TransformException e) {
-			e.printStackTrace();
-		}
-		this.setCurrentCoord(coord);
 	}
 
 	private void refreshConnectorPoseState() {
@@ -6154,21 +5520,6 @@ public class Vehicle {
 		// For adaptive network partitioning
 		this.Nshadow = 0;
 		this.futureRoutingRoad = new ArrayList<Road>();
-	}
-
-	public boolean getParked(Road road) {
-		if (road == null || !road.tryAddParkedVehicle()) {
-			return false;
-		}
-		int zoneID = road.getNeighboringZone(true);
-		if (ContextCreator.getZoneContext().get(zoneID) == null) {
-			zoneID = road.getNeighboringZone(false);
-		}
-		this.onParkedOnRoad(road, zoneID);
-		this.currentParkingRoad = road.getID();
-		this.leaveNetwork();
-		this.setState(Vehicle.PARKING);
-		return true;
 	}
 
 	protected void onParkedOnRoad(Road road, int zoneID) {
@@ -6447,30 +5798,6 @@ public class Vehicle {
 		}
 		return this.getNextLane().getRoad() == this.nextRoad_
 				&& this.isDirectLaneTransition(this.getLane(), this.getNextLane());
-	}
-
-	/**
-	 * Find if the potential next road and current lane are connected
-	 * @param nextRoad
-	 * @return Boolean connected
-	 */
-	public boolean checkNextLaneConnected(Road nextRoad) {
-		boolean connected = false;
-		Lane curLane = this.getLane();
-
-		if (nextRoad != null && curLane != null) {
-			for (int dl : curLane.getDownStreamLanes()) {
-				Lane downStreamLane = ContextCreator.getLaneContext().get(dl);
-				if (downStreamLane != null && downStreamLane.getRoad() == nextRoad) {
-					// if this lane already connects to downstream road then
-					// assign to the connected lane
-					connected = true;
-					break;
-				}
-			}
-		}
-
-		return connected;
 	}
 
 	/**
@@ -7999,31 +7326,6 @@ public class Vehicle {
 				&& !this.isDormantOnRoad();
 	}
 
-	/**
-	 *  Reset link travel time once a vehicle has passed a link
-	 */
-	public void resetLinkTravelTime() {
-		this.linkTravelTime = 0;
-	}
-	
-	/**
-	 * Get car following regime of the vehicle
-	 */
-	public int getRegime() {
-		return regime_;
-	}
-	
-	/**
-	 * Get current route
-	 */
-	public List<String> getRoute(){
-		List<String> res = new ArrayList<String>();
-		for(Road r: this.getRoadPathSnapshot()) {
-			res.add(r.getOrigID());
-		}
-		return res;
-	}
-
 	/** Return a detached snapshot of the currently assigned remaining route. */
 	public List<Road> getRoadPathSnapshot() {
 		List<Road> path = this.roadPath;
@@ -8050,36 +7352,7 @@ public class Vehicle {
 				+ this.currentRoadDistanceToTravel());
 	}
 	
-	/**
-	 * Extend the coordMap by attaching a coordinate to its starting place
-	 */
-	public void extendCoordMap(Coordinate newCoord) {
-		double newdist =  this.distance(newCoord, this.currentCoord_); 
-		if(newdist > 0.0) {
-			this.coordMap.add(0, this.currentCoord_);
-			this.currentCoord_ = newCoord;
-			this.distance_ += newdist;
-			this.nextDistance_ = newdist;
-		}
-	}
 	
-	
-	/**
-	 * Print the coordMap (subroute within a road) of the vehicle
-	 */
-	public void printCoordMap() {
-		for(Coordinate coord: this.coordMap) {
-			ContextCreator.logger.info(coord);
-		}
-	}
-	
-	/**
-	 * Return the list of the most recent (up to numPt) to be visited coordinates
-	 */
-	public ArrayList<ArrayList<Double>> getRecentCoordMap(int numPt, boolean transformCoord) {
-		return getRecentCoordMap(numPt, transformCoord, 0.0);
-	}
-
 	/** Trail waypoints have no individual headings, so use the current body attitude. */
 	public ArrayList<ArrayList<Double>> getRecentCoordMap(int numPt, boolean transformCoord, double behindFront) {
 		ArrayList<ArrayList<Double>> res = new ArrayList<ArrayList<Double>>();
@@ -8114,26 +7387,6 @@ public class Vehicle {
 			}
 		}
 		return res;
-	}
-	
-	/**
-	 * Check if the current vehicle is about to enter a next Road
-	 */
-	public boolean aboutToEnterRoad(Road dsRoad) {
-		if(isSameRoad(this.prevNextRoad_, dsRoad)) {
-			if(this.prevDistance < (this.prevSpeed + 0.5 * this.maxAcceleration_) * GlobalVariables.SIMULATION_STEP_SIZE) return true;
-		}
-		return false;
-	}
-
-	public boolean wasPreviouslyOnRoad(Road road) {
-		return isSameRoad(this.prevRoad_, road);
-	}
-
-	private boolean isSameRoad(Road r1, Road r2) {
-		if(r1 == r2) return true;
-		if(r1 == null || r2 == null) return false;
-		return r1.getID() == r2.getID();
 	}
 	
 	/**
@@ -8191,14 +7444,10 @@ public class Vehicle {
 		this.refreshConnectorPoseState();
 	}
 	public void setAccRate(double acc) { this.accRate_ = acc; }
-	public void setDistance(double dist) { this.distance_ = dist; }
 	public void setMovingFlag(boolean flag) { this.movingFlag = flag; }
-	public void setOnRoad(boolean flag) { this.onRoad = flag; }
-	public void setOnLane(boolean flag) { this.onLane = flag; }
 	public void setOriginID(int id) { this.originID = id; }
 	public void setDestID(int id) { this.destinationID = id; }
 	public void setDepTime(int t) { this.deptime = t; }
-	public void setEndTime(int t) { this.endTime = t; }
 	public void setAccumulatedDistance(double d) { this.accummulatedDistance_ = d; }
 	public void setNumTrips(int n) { this.numTrips = n; }
 	public void setLinkTravelTime(double t) { this.linkTravelTime = t; }

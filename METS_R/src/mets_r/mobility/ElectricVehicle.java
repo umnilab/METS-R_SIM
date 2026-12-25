@@ -1,8 +1,6 @@
 package mets_r.mobility;
 
 import java.io.IOException;
-import org.apache.commons.math3.analysis.interpolation.SplineInterpolator;
-import org.apache.commons.math3.analysis.polynomials.PolynomialSplineFunction;
 
 import mets_r.ContextCreator;
 import mets_r.GlobalVariables;
@@ -103,11 +101,6 @@ public class ElectricVehicle extends Vehicle {
 				GlobalVariables.RECHARGE_LEVEL_HIGH);
 	}
 	
-	public ElectricVehicle(double maximumAcceleration, double maximumDeceleration, int vClass, int vSensor) {
-		this(maximumAcceleration, maximumDeceleration, vClass, vSensor,
-				GlobalVariables.DEFAULT_VEHICLE_LENGTH);
-	}
-
 	public ElectricVehicle(double maximumAcceleration, double maximumDeceleration,
 			int vClass, int vSensor, double length) {
 		super(maximumAcceleration, maximumDeceleration, vClass, vSensor, length);
@@ -240,13 +233,6 @@ public class ElectricVehicle extends Vehicle {
 				ContextCreator.logger.warn("Not enough battery for vehicle:" + this.getID() +" with battery:" + this.batteryLevel + "kWh but has distance:"+ this.getDistToTravel() + "m to go!");
 				this.goCharging();
 			}
-		}
-		
-		// Update the zone info of relocating taxis
-		if(this.getState() == Vehicle.ACCESSIBLE_RELOCATION_TRIP && 
-				road.getNeighboringZone(false) > 0) {
-			int newZone = road.getNeighboringZone(false);
-			ContextCreator.getVehicleContext().updateRelocationTaxi((ElectricTaxi) this, newZone);
 		}
 	}
 	
@@ -428,17 +414,6 @@ public class ElectricVehicle extends Vehicle {
 	}
 
 
-	// spline interpolation
-	public PolynomialSplineFunction splineFit(double[] x, double[] y) {
-		SplineInterpolator splineInt = new SplineInterpolator();
-		PolynomialSplineFunction polynomialSpl = splineInt.interpolate(x, y);
-		return polynomialSpl;
-	}
-	
-	public double getTickConsume() {
-		return tickConsume;
-	}
-	
 	public double getTripConsume() {
 		return tripConsume;
 	}

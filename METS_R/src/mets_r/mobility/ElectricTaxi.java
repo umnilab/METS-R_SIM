@@ -210,7 +210,6 @@ public class ElectricTaxi extends ElectricVehicle {
 		}
 
 		ContextCreator.getVehicleContext().removeAvailableTaxiFromAllZones(this);
-		ContextCreator.getVehicleContext().removeRelocationTaxiFromAllZones(this);
 		this.ensureCurrentPlanAnchor(anchorZoneID, anchorRoadID);
 		this.setCurrentZone(targetZone.getID());
 		this.setCurrentParkingRoad(parkingReservation);
@@ -464,7 +463,6 @@ public class ElectricTaxi extends ElectricVehicle {
 		Road idleRoad = idleRoadID >= 0 ? ContextCreator.getRoadContext().get(idleRoadID) : null;
 
 		ContextCreator.getVehicleContext().removeAvailableTaxiFromAllZones(this);
-		ContextCreator.getVehicleContext().removeRelocationTaxiFromAllZones(this);
 		this.setCurrentZone(z.getID());
 		this.setCurrentParkingRoad(-1);
 		this.cruisingTime_ = 0;
@@ -763,10 +761,8 @@ public class ElectricTaxi extends ElectricVehicle {
 				}
 				
 			}
-			else if (this.getState() == Vehicle.INACCESSIBLE_RELOCATION_TRIP || this.getState() == Vehicle.ACCESSIBLE_RELOCATION_TRIP) {
+			else if (this.getState() == Vehicle.INACCESSIBLE_RELOCATION_TRIP) {
 				SimulationEventJournal.record("relocationCompletion", this.getID(), null, z.getID());
-				if (this.getState() == Vehicle.ACCESSIBLE_RELOCATION_TRIP)
-					ContextCreator.getVehicleContext().removeRelocationTaxi(this);
 				z.removeFutureSupply();
 				if (this.hasReservedParkingAtDestination()) {
 					if (this.toBoardRequests.peek() != null) {

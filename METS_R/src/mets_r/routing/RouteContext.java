@@ -72,28 +72,6 @@ public class RouteContext {
 		return VehicleRouting.getSharedGraphVersion() + LaneAccessControl.getEpoch();
 	}
 
-	public static VehicleRouting.SingleSourcePathCache shortestPathsFrom(
-			Road originRoad) {
-		return shortestPathsFrom(originRoad, LaneAccessControl.PRIVATE_GV);
-	}
-
-	public static VehicleRouting.SingleSourcePathCache shortestPathsFrom(
-			Road originRoad, int category) {
-		return shortestPathsFrom(originRoad, category, false);
-	}
-
-	public static VehicleRouting.SingleSourcePathCache shortestPathsFrom(
-			Road originRoad, int category, boolean allowRestrictedOriginExit) {
-		VehicleRouting routing = vbr;
-		return routing == null ? null
-				: routing.buildSingleSourcePathCache(originRoad, category, allowRestrictedOriginExit);
-	}
-
-	public static void setConnectorWeight(ConnectorRoad connector) {
-		VehicleRouting routing = vbr;
-		if (routing != null) routing.setConnectorWeight(connector);
-	}
-	
 	public static List<Road> shortestPathRoute(Road originRoad, Road destRoad, Random rand){
 		return shortestPathRoute(originRoad, destRoad, rand, LaneAccessControl.PRIVATE_GV);
 	}
@@ -402,17 +380,6 @@ public class RouteContext {
 			previous = road;
 		}
 		return true;
-	}
-
-	public static void printRoute(List<Road> path) {
-		if (path == null) {
-			ContextCreator.logger.info("Route: null");
-			return;
-		}
-		ContextCreator.logger.info("Route:");
-		for (Road r : path) {
-			ContextCreator.logger.info(" " + r.getOrigID());
-		}
 	}
 
 	private static String roadLabel(Road road) {

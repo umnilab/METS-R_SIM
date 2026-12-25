@@ -384,10 +384,6 @@ public class SnapshotUtil {
 		if (availableZone != null) {
 			target.put("availableTaxiZoneID", availableZone);
 		}
-		Integer relocationZone = vehicleContext.getRelocationTaxiZone(vehicle.getID());
-		if (relocationZone != null) {
-			target.put("relocationTaxiZoneID", relocationZone);
-		}
 	}
 
 	private static void restoreTaxiPoolMembership(HashMap<String, Object> snapshot,
@@ -402,18 +398,12 @@ public class SnapshotUtil {
 				vehicleContext.addAvailableTaxi(taxi,
 						toInt(snapshot.get("availableTaxiZoneID")));
 			}
-			if (snapshot.containsKey("relocationTaxiZoneID")) {
-				vehicleContext.addRelocationTaxi(taxi,
-						toInt(snapshot.get("relocationTaxiZoneID")));
-			}
 			return;
 		}
 
 		// Legacy snapshots inferred membership from operational state.
 		if (vehicleState == Vehicle.PARKING || vehicleState == Vehicle.CRUISING_TRIP) {
 			vehicleContext.addAvailableTaxi(taxi, taxi.getCurrentZone());
-		} else if (vehicleState == Vehicle.ACCESSIBLE_RELOCATION_TRIP) {
-			vehicleContext.addRelocationTaxi(taxi, taxi.getCurrentZone());
 		} else if (vehicleState == Vehicle.NONE_OF_THE_ABOVE
 				&& toBool(snapshot.get("onRoad"))
 				&& (GlobalVariables.DISPATCHING_CONTROLLED_BY_CONTROL_APIS

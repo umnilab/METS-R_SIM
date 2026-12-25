@@ -28,7 +28,6 @@ public final class AccessControlledLane extends Lane {
     private List<Rule> rules = Collections.emptyList();
     private volatile int allowedMask = LaneAccessControl.ALL;
 
-    public AccessControlledLane(int id) { super(id); }
     AccessControlledLane(Lane source) { super(source); }
 
     public int getDefaultAllowedMask() { return this.defaultAllowedMask; }

@@ -111,19 +111,6 @@ public class BackgroundTraffic {
 		warnIfProfileWindowIsShort("standard-deviation", stdFilePath, this.stdHourCount);
 	}
 
-	/** Re-read the configured mean profile. Retained for API compatibility. */
-	public synchronized void readEventFile() {
-		this.eventHourCount = readProfileFile(this.eventFilePath, this.backgroundSpeed, "mean");
-		warnIfProfileWindowIsShort("mean", this.eventFilePath, this.eventHourCount);
-	}
-
-	/** Re-read the configured standard-deviation profile. */
-	public synchronized void readStdFile() {
-		this.stdHourCount = readProfileFile(this.stdFilePath, this.backgroundSpeedStd,
-				"standard-deviation");
-		warnIfProfileWindowIsShort("standard-deviation", this.stdFilePath, this.stdHourCount);
-	}
-
 	private int readProfileFile(String path,
 			TreeMap<String, ArrayList<Double>> destination, String label) {
 		destination.clear();
@@ -193,10 +180,6 @@ public class BackgroundTraffic {
 		return Math.addExact(this.profileHourOffset, elapsedProfileHours);
 	}
 
-	public synchronized int getProfileHourForSimulationTick(int simulationTick) {
-		return profileHourForSimulationTick(simulationTick);
-	}
-
 	public synchronized BackgroundSpeedSample getBackgroundTrafficForSimulationTick(
 			String ID, int simulationTick) {
 		int profileHour = profileHourForSimulationTick(simulationTick);
@@ -211,31 +194,4 @@ public class BackgroundTraffic {
 				this.profileHourOffset, profileHourForSimulationTick(simulationTick));
 	}
 
-	public synchronized int getProfileHourOffset() {
-		return this.profileHourOffset;
-	}
-
-	public synchronized String getEventFilePath() {
-		return this.eventFilePath;
-	}
-
-	public synchronized String getStdFilePath() {
-		return this.stdFilePath;
-	}
-
-	public synchronized double getBackgroundTraffic(String ID, int profileHour) {
-		ArrayList<Double> values = this.backgroundSpeed.get(ID);
-		return values != null && profileHour >= 0 && profileHour < values.size()
-				? values.get(profileHour) : -1;
-	}
-
-	public synchronized double getBackgroundTrafficStd(String ID, int profileHour) {
-		ArrayList<Double> values = this.backgroundSpeedStd.get(ID);
-		if (values != null && profileHour >= 0 && profileHour < values.size()) {
-			return values.get(profileHour);
-		}
-		ContextCreator.logger.error("Could not find the background speed std for link "
-				+ ID + " at profile hour " + profileHour + ", using the default value (30).");
-		return 30;
-	}
 }

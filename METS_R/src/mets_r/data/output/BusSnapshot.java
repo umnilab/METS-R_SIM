@@ -3,9 +3,7 @@ package mets_r.data.output;
 import java.util.ArrayList;
 import java.util.List;
 
-import org.locationtech.jts.geom.Coordinate;
 
-import mets_r.mobility.ElectricBus;
 
 /**
  * This class is the simple data object for capturing the state of EV buses at a
@@ -106,24 +104,6 @@ public class BusSnapshot {
 
 	/** The total distance traveled by the vehicle in the simulation. */
 	/** final public double distance; */
-
-	/**
-	 * Construct the vehicle snapshot from the given vehicle and position.
-	 * 
-	 * @param vehicle    the vehicle for which a snapshot is being made.
-	 * @param coordinate the vehicle's current position in the simulation.
-	 * @throws Throwable if the supplied vehicle object is not valid.
-	 */
-	public BusSnapshot(ElectricBus vehicle, Coordinate coordinate) throws Throwable {
-		this(vehicle.getID(), vehicle.getRouteID(), vehicle.getpreviousEpochCoord().x,
-				vehicle.getpreviousEpochCoord().y, coordinate.x, coordinate.y,
-				vehicle.getSnapshotBearing(vehicle.getpreviousEpochCoord().x,
-				vehicle.getpreviousEpochCoord().y, coordinate), vehicle.currentSpeed(),
-				vehicle.currentAcc(), vehicle.getBatteryLevel(), vehicle.getTotalConsume(),
-				vehicle.getRoad().getID(), vehicle.getMatchedRequests(), vehicle.getMatchedPassengers(),
-				vehicle.getPickupRequests(), vehicle.getPickupPassengers(), vehicle.getDropoffRequests(),
-				vehicle.getDropoffPassengers(), vehicle.getRouteName(), vehicle.getBusStops());
-	}
 
 	/**
 	 * Construct the vehicle snapshot with the given ID and position.
@@ -248,10 +228,6 @@ public class BusSnapshot {
 	 */
 	public double getSpeed() {
 		return this.speed;
-	}
-
-	public double getAcc() {
-		return this.acc;
 	}
 
 	public String getRouteID() {

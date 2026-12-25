@@ -267,17 +267,6 @@ public class Lane {
 		return this.explicitTurningTargets.contains(targetLaneID);
 	}
 	
-	public ArrayList<ArrayList<Double>> getXYList(){
-		ArrayList<ArrayList<Double>> res = new ArrayList<ArrayList<Double>>();
-		for(Coordinate coord: this.coords) {
-			ArrayList<Double> xy = new ArrayList<Double>();
-			xy.add(coord.x);
-			xy.add(coord.y);
-			res.add(xy);
-		}
-		return res;
-	}
-
 	public void setLength(double length) {
 		this.length = length;
 	}
@@ -347,15 +336,6 @@ public class Lane {
 	public double getSegmentSlope(int i) {
 		if (segmentSlopes == null || i < 0 || i >= segmentSlopes.length) return 0.0;
 		return segmentSlopes[i];
-	}
-	
-	public double getTurningDist(int targetLaneID) {
-		if(this.turningDists.containsKey(targetLaneID)) {
-			return this.turningDists.get(targetLaneID);
-		}
-		else {
-			return 0;
-		}
 	}
 	
 	public void setTurningDist(int targetLaneID, double dist) {
@@ -442,10 +422,6 @@ public class Lane {
 		return lastVehicle_;
 	}
 
-	public int getIndex() {
-		return this.index;
-	}
-
 	public void setIndex() {
 		Road owner = getRoad();
 		bindReference(owner, owner.getLaneIndex(this));
@@ -469,33 +445,6 @@ public class Lane {
 
 	void inheritReference(Lane previous) { this.reference = previous.getReference(); }
 
-	/*
-	 * -------------------------------------------------------------------- Returns
-	 * the last vehicle in the downstream lanes. The vehicle closest to the upstream
-	 * end is returned.
-	 * --------------------------------------------------------------------
-	 */
-	public Vehicle lastInDnLane() {
-		Vehicle last = null;
-		Vehicle pv;
-		double mindis = GlobalVariables.FLT_INF;
-		double dis;
-		Lane dlane;
-		int i;
-		for (i = 0; i < downStreamLanes.size(); i++) {
-			dlane = ContextCreator.getLaneContext().get(downStreamLanes.get(i));
-			pv = dlane.lastVehicle_;
-			if (pv != null) {
-				dis = dlane.getLength() - pv.getRearDistanceToNextJunction();
-				if (dis < mindis) {
-					mindis = dis;
-					last = pv;
-				}
-			}
-		}
-		return (last);
-	}
-	
 	public ArrayList<Integer> getDownStreamLanes() {
 		return this.downStreamLanes;
 	}
@@ -518,17 +467,6 @@ public class Lane {
 			this.upStreamLanes.add(l);
 		else
 			ContextCreator.logger.error("Cannot register the up stream lane since it is already added");
-	}
-
-	public Lane getUpStreamLaneInRoad(Road pr) {
-		Lane connectLane = null;
-		for (int lane : this.getUpStreamLanes()) {
-			if (ContextCreator.getLaneContext().get(lane).getRoad() == pr) {
-				connectLane = ContextCreator.getLaneContext().get(lane);
-				break;
-			}
-		}
-		return connectLane;
 	}
 
 	// Return number of vehicles

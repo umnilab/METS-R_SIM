@@ -242,20 +242,6 @@ public class BinaryTrajectoryOutputWriter implements DataConsumer {
 		this.writingThread.start();
 	}
 
-	@Override
-	public void stopConsumer() throws Throwable {
-		if (!this.consuming) {
-			return;
-		}
-
-		this.paused = false;
-		this.consuming = false;
-		this.writingThread.interrupt();
-		this.writingThread.join();
-		this.writingThread = null;
-		this.currentTick = Integer.MAX_VALUE;
-	}
-
 	public void awaitCompletion() throws InterruptedException, IOException {
 		Thread thread = this.writingThread;
 		if (thread != null) {
@@ -267,30 +253,8 @@ public class BinaryTrajectoryOutputWriter implements DataConsumer {
 	}
 
 	@Override
-	public void pauseConsumer() throws Throwable {
-		if (!this.consuming) {
-			return;
-		}
-		this.paused = true;
-		this.consuming = true;
-	}
-
-	@Override
-	public void resetConsumer() throws Throwable {
-		this.stopConsumer();
-		this.paused = false;
-		this.consuming = false;
-		this.currentTick = -1;
-	}
-
-	@Override
 	public int getTick() {
 		return this.currentTick;
-	}
-
-	@Override
-	public void setTick(int tick) throws Throwable {
-		this.currentTick = tick;
 	}
 
 	private void initializeRoadDictionary() {

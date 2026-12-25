@@ -2624,7 +2624,6 @@ public class ControlMessageHandler extends MessageHandler {
 
 	private void removeTaxiFromDispatchPools(ElectricTaxi taxi) {
 		ContextCreator.getVehicleContext().removeAvailableTaxiFromAllZones(taxi);
-		ContextCreator.getVehicleContext().removeRelocationTaxiFromAllZones(taxi);
 	}
 
 	private Set<String> responseFieldMask(Map<?, ?> jsonMsg) {
@@ -3076,22 +3075,6 @@ public class ControlMessageHandler extends MessageHandler {
 		// One of: "queue", "sharable", "toAdd"
 		String source;
 		int sharableDestination;
-	}
-
-	/**
-	* Search every zone's pending-taxi structures for the given request ID,
-	* remove it from the first container that contains it, and adjust
-	* zone-level counters. Returns null if no pending request matches.
-	*
-	* Containers searched, in order:
-	*   - Zone.requestInQueueForTaxi (counted in nRequestForTaxi)
-	*   - Zone.sharableRequestForTaxi (counted in nRequestForTaxi)
-	*   - Zone.toAddRequestForTaxi (NOT yet counted; populated by
-	*     insertTaxiPass and drained by processToAddPassengers)
-	*/
-	@SuppressWarnings("unused")
-	private PendingTaxiRequestRef findAndRemovePendingTaxiRequest(int requestId) {
-		return findAndRemovePendingTaxiRequest(requestId, null);
 	}
 
 	private PendingTaxiRequestRef findAndRemovePendingTaxiRequest(int requestId, Integer zoneId) {
@@ -5613,8 +5596,7 @@ public class ControlMessageHandler extends MessageHandler {
 			return "Zone is referenced by a bus route";
 		}
 		if (zone.getParkingVehicleStock() > 0
-				|| !ContextCreator.getVehicleContext().getAvailableTaxisSorted(zoneId).isEmpty()
-				|| ContextCreator.getVehicleContext().getNumOfRelocationTaxi(zoneId) > 0) {
+				|| !ContextCreator.getVehicleContext().getAvailableTaxisSorted(zoneId).isEmpty()) {
 			return "Zone still has parked or relocating taxis";
 		}
 		if (zoneHasPendingRequests(zone) || requestsReferenceZone(zoneId)) {
@@ -6704,7 +6686,6 @@ public class ControlMessageHandler extends MessageHandler {
 			taxi.releaseParkingSpot(parkingZoneObj);
 		}
 		ContextCreator.getVehicleContext().removeAvailableTaxiFromAllZones(taxi);
-		ContextCreator.getVehicleContext().removeRelocationTaxiFromAllZones(taxi);
 	}
 
 	private boolean dispatchVehicleToCharging(ElectricVehicle veh, ChargingStation cs,
