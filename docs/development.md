@@ -24,6 +24,16 @@ run **Java: Reload Projects** in VS Code or **Maven > Update Project** in Eclips
 | Server requests | [Connection](https://github.com/umnilab/METS-R_SIM/blob/master/METS_R/src/mets_r/communication/Connection.java) |
 | Tests | [JUnit suites](https://github.com/umnilab/METS-R_SIM/tree/master/METS_R/src/test/java/mets_r) |
 
+To check that a change leaves results untouched, copy `mets-r.jar` and `lib/` from an
+earlier build and compare it with the current one. The script runs short NYC scenarios
+that cover each driving model, private trips, taxis, buses and charging.
+
+```sh
+python integration/performance/compare_scenarios.py ../baseline/mets-r.jar
+```
+
+Pass scenario names to `--only` to run a subset and raise `--jobs` to run more at once.
+
 When changing a configuration property, update the sample [Data.properties](https://github.com/umnilab/METS-R_SIM/blob/master/METS_R/data/Data.properties)
 and [configuration guide](configuration.md) together. Include client migration advice for
 [WebSocket](websocket-api.md) and [output format](input-output.md) changes.
