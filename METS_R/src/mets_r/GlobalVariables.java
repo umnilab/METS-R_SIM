@@ -112,8 +112,6 @@ public class GlobalVariables {
 			.valueOf(loadConfig("SIMULATION_SPEED_REFRESH_INTERVAL"))/SIMULATION_STEP_SIZE);
 	public static int SIMULATION_CHARGING_STATION_REFRESH_INTERVAL = (int) (Integer
 			.valueOf(loadConfig("SIMULATION_CHARGING_STATION_REFRESH_INTERVAL"))/SIMULATION_STEP_SIZE);
-	public static int SIMULATION_RH_MATCHING_WINDOW = (int) (Integer
-			.valueOf(loadConfig("SIMULATION_RH_MATCHING_WINDOW")) / SIMULATION_STEP_SIZE);
 	public static int SIMULATION_RH_MAX_CRUISING_TIME = (int) (Integer
 			.valueOf(loadConfig("SIMULATION_RH_MAX_CRUISING_TIME")) / SIMULATION_STEP_SIZE);
 
@@ -282,10 +280,7 @@ public class GlobalVariables {
 	public static int SIMULATION_PARTITION_REFRESH_INTERVAL = Integer
 			.valueOf(loadConfig("SIMULATION_PARTITION_REFRESH_INTERVAL"));
 	// Maximum network partitioning interval
-	public static int SIMULATION_MAX_PARTITION_REFRESH_INTERVAL = Integer
-			.valueOf(loadConfig("SIMULATION_MAX_PARTITION_REFRESH_INTERVAL"));
 	// Threshold amount of vehicles that requires more frequent network partitioning
-	public static int THRESHOLD_VEHICLE_NUMBER = Integer.valueOf(loadConfig("THRESHOLD_VEHICLE_NUMBER"));
 	
 	/* Data collection */
 	public static boolean ENABLE_DATA_COLLECTION = Boolean.valueOf(loadConfig("ENABLE_DATA_COLLECTION"));
@@ -320,8 +315,6 @@ public class GlobalVariables {
 
 	// Parameters for handling network connections to remote programs
 	public static boolean DEBUG_NETWORK = Boolean.valueOf(loadConfig("DEBUG_NETWORK"));
-	public static int NETWORK_BUFFER_RERESH = Integer.valueOf(loadConfig("NETWORK_BUFFER_REFRESH"));
-	public static int NETWORK_STATUS_REFRESH = Integer.valueOf(loadConfig("NETWORK_STATUS_REFRESH"));
 	public static int NETWORK_LISTEN_PORT = Integer.valueOf(loadConfig("NETWORK_LISTEN_PORT"));
 	public static int NETWORK_MAX_MESSAGE_SIZE = Integer.valueOf(loadConfig("NETWORK_MAX_MESSAGE_SIZE"));
 		
@@ -335,17 +328,12 @@ public class GlobalVariables {
 	
 	/* Constants */
 	// For primitive move
-    public static double TRAVEL_PER_TURN = Double.valueOf(loadConfig("TRAVEL_PER_TURN"));
 	
 	// For searching nearby facilities
 	public static double SEARCHING_BUFFER = Double.valueOf(loadConfig("SEARCHING_BUFFER")); 
 	// For cruising nearby links
-	public static double CRUISING_BUFFER = Double.valueOf(loadConfig("CRUISING_BUFFER")); 
     
 	// Car following status
-	public static int STATUS_REGIME_FREEFLOWING = 0x00000000; // 0
-	public static int STATUS_REGIME_CARFOLLOWING = 0x00000080; // 128
-	public static int STATUS_REGIME_EMERGENCY = 0x00000100; // 256
 	
 	// For car following and lane changing model selection
 	public static String CAR_FOLLOWING_MODEL = loadConfig("CAR_FOLLOWING_MODEL").trim().toUpperCase();
@@ -414,8 +402,6 @@ public class GlobalVariables {
 	// refresh interval
 	public static int PART_REFRESH_MULTIPLIER = (int) (SIMULATION_PARTITION_REFRESH_INTERVAL
 			/ SIMULATION_NETWORK_REFRESH_INTERVAL);
-	public static boolean SIMULATION_MULTIPLE_DEMAND_INPUTS = Boolean
-			.valueOf(loadConfig("SIMULATION_MULTIPLE_DEMAND_INPUTS"));// If this is true then we input multiple demand
 																		// files for batch runs, else we run single
 	// Number of future road segments to be considered in counting shadow vehicles
 	public static int N_SHADOW = Integer.valueOf(loadConfig("N_SHADOW"));
@@ -436,7 +422,6 @@ public class GlobalVariables {
 	public static float H_UPPER = Float.valueOf(loadConfig("H_UPPER"));
 	public static float H_LOWER = Float.valueOf(loadConfig("H_LOWER"));
 	public static double FLT_INF = Float.MAX_VALUE;
-	public static double FLT_EPSILON = 1.0 / FLT_INF;
 	
 	public static double STREET_SPEED = Float.valueOf(loadConfig("STREET_SPEED")); // mph
 	public static double HIGHWAY_SPEED = Float.valueOf(loadConfig("HIGHWAY_SPEED")); // mph

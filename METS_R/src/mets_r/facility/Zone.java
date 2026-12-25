@@ -23,6 +23,7 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 
 import org.locationtech.jts.geom.Coordinate;
 
@@ -147,35 +148,6 @@ public class Zone {
 		this.nRequestForTaxi = 0;
 		this.modeSplitCache = new HashMap<Integer, ModeSplitChoice>();
 		this.zoneType = type;
-		// Initialize metrices
-		this.numberOfGeneratedTaxiRequest = 0;
-		this.numberOfGeneratedBusRequest = 0;
-		this.numberOfGeneratedPrivateEVTrip = 0;
-		this.numberOfGeneratedPrivateGVTrip = 0;
-		this.arrivedPrivateEVTrip = 0;
-		this.arrivedPrivateGVTrip = 0;
-		this.taxiPickupRequest = 0;
-		this.busPickupRequest = 0;
-		this.taxiPickupPassengers = 0;
-		this.busPickupPassengers = 0;
-		this.taxiPickedUpRequest = 0;
-		this.busPickedUpRequest = 0;
-		this.taxiPickedUpPassengers = 0;
-		this.busPickedUpPassengers = 0;
-		this.taxiServedRequest = 0; // Drop-off request number
-		this.busServedRequest = 0; // Drop-off request number
-		this.taxiServedPassengers = 0;
-		this.busServedPassengers = 0;
-		this.numberOfLeavedTaxiRequest = 0;
-		this.numberOfLeavedBusRequest = 0;
-		this.numberOfLeavedTaxiPassengers = 0;
-		this.numberOfLeavedBusPassengers = 0;
-		this.numberOfRelocatedVehicles = 0;
-		this.taxiServedPassWaitingTime = 0;
-		this.busServedPassWaitingTime = 0;
-		this.taxiLeavedPassWaitingTime = 0;
-		this.busLeavedPassWaitingTime = 0;
-		this.taxiParkingTime = 0;
 		this.neighboringZones = new ArrayList<Integer>();
 		this.closestArrivalRoad = null;
 		this.closestDepartureRoad = null;
@@ -994,62 +966,33 @@ public class Zone {
 
 	// Passenger waiting
 	protected void passengerWaitTaxi() {
-		int curr_size;
-		for (Queue<Request> passQueue : this.sharableRequestForTaxi.values()) {
-			for (Request p : passQueue) {
-				p.waitNextTime(GlobalVariables.SIMULATION_ZONE_REFRESH_INTERVAL);
-			}
-			curr_size = passQueue.size();
-			for (int i = 0; i < curr_size; i++) {
-				if (passQueue.peek().check()) {
-					Request gone = passQueue.poll();
-					unregisterPendingTaxiRequest(gone);
-					SimulationEventJournal.record("cancellation", -1, gone, this.ID);
-					taxiLeavedPassWaitingTime += gone.getCurrentWaitingTime();
-					numberOfLeavedTaxiRequest += 1;
-					nRequestForTaxi -= 1;
-					numberOfLeavedTaxiPassengers += gone.getNumPeople();
-				} else {
-					break;
-				}
-			}
-		}
-
-		for (Request p : requestInQueueForTaxi) {
-			p.waitNextTime(GlobalVariables.SIMULATION_ZONE_REFRESH_INTERVAL);
-		}
-		curr_size = requestInQueueForTaxi.size();
-		
-		for (int i = 0; i < curr_size; i++) {
-			if (requestInQueueForTaxi.peek().check()) {
-				Request gone = requestInQueueForTaxi.poll();
-				unregisterPendingTaxiRequest(gone);
-				SimulationEventJournal.record("cancellation", -1, gone, this.ID);
-				taxiLeavedPassWaitingTime += gone.getCurrentWaitingTime();
-				numberOfLeavedTaxiRequest += 1;
-				nRequestForTaxi -= 1;
-				numberOfLeavedTaxiPassengers += gone.getNumPeople();
-			} else {
-				break;
-			}
-		}
+		for (Queue<Request> queue : this.sharableRequestForTaxi.values()) this.ageRequests(queue, this::abandonTaxi);
+		this.ageRequests(this.requestInQueueForTaxi, this::abandonTaxi);
 	}
 
 	// Passenger waiting for bus
 	protected void passengerWaitBus() {
-		for (Request p : this.requestInQueueForBus) {
-			p.waitNextTime(GlobalVariables.SIMULATION_ZONE_REFRESH_INTERVAL);
-		}
-		int curr_size = requestInQueueForBus.size();
-		for (int i = 0; i < curr_size; i++) {
-			if (requestInQueueForBus.peek().check()) {
-				Request gone = requestInQueueForBus.poll();
-				busLeavedPassWaitingTime += gone.getCurrentWaitingTime();
-				this.numberOfLeavedBusRequest += 1;
-				nRequestForBus -= 1;
-				numberOfLeavedBusPassengers += gone.getNumPeople();
-			}
-		}
+		this.ageRequests(this.requestInQueueForBus, gone -> {
+			busLeavedPassWaitingTime += gone.getCurrentWaitingTime();
+			this.numberOfLeavedBusRequest += 1;
+			nRequestForBus -= 1;
+			numberOfLeavedBusPassengers += gone.getNumPeople();
+		});
+	}
+
+	private void abandonTaxi(Request gone) {
+		unregisterPendingTaxiRequest(gone);
+		SimulationEventJournal.record("cancellation", -1, gone, this.ID);
+		taxiLeavedPassWaitingTime += gone.getCurrentWaitingTime();
+		numberOfLeavedTaxiRequest += 1;
+		nRequestForTaxi -= 1;
+		numberOfLeavedTaxiPassengers += gone.getNumPeople();
+	}
+
+	// Age every request, then drop expired ones from the head until one is still willing to wait.
+	private void ageRequests(Queue<Request> queue, Consumer<Request> onLeave) {
+		for (Request p : queue) p.waitNextTime(GlobalVariables.SIMULATION_ZONE_REFRESH_INTERVAL);
+		while (!queue.isEmpty() && queue.peek().check()) onLeave.accept(queue.poll());
 	}
 
 	// Taxi waiting for passenger, extend this if the relocation is based on the taxiWaiting time
@@ -1077,20 +1020,10 @@ public class Zone {
 	
 	// Get/Set states
 	protected void processToAddPassengers() {
-		ArrayList<Request> pendingTaxi = new ArrayList<Request>();
-		for (Request q = this.toAddRequestForTaxi.poll(); q != null; q = this.toAddRequestForTaxi.poll()) {
-			pendingTaxi.add(q);
-		}
-		pendingTaxi.sort((a, b) -> Integer.compare(a.getID(), b.getID()));
-		for (Request q : pendingTaxi) {
+		for (Request q : Inbox.drain(this.toAddRequestForTaxi, Request::getID)) {
 			this.addTaxiPass(q);
 		}
-		ArrayList<Request> pendingBus = new ArrayList<Request>();
-		for (Request q = this.toAddRequestForBus.poll(); q != null; q = this.toAddRequestForBus.poll()) {
-			pendingBus.add(q);
-		}
-		pendingBus.sort((a, b) -> Integer.compare(a.getID(), b.getID()));
-		for (Request q : pendingBus) {
+		for (Request q : Inbox.drain(this.toAddRequestForBus, Request::getID)) {
 			this.addBusPass(q);
 		}
 	}

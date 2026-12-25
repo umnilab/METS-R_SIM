@@ -239,6 +239,10 @@ public class Road {
 	/* New step function using node based routing */
 	// @ScheduledMethod(start=1, priority=1, duration=1)
 	// Scheduling step
+	public static String label(Road road) {
+		return road == null ? "null" : road.getOrigID() + "(" + road.getID() + ")";
+	}
+
 	public void stepPart1() {
 		if (ContextCreator.getRoadContext().get(this.getID()) != this) return;
 
@@ -248,7 +252,6 @@ public class Road {
 		/* Log all vehicle states */
 		Vehicle currentVehicle = this.firstVehicle();
 		this.prevFirstVehicle = currentVehicle;
-		if (this.prevFirstVehicle != null) this.prevFirstVehicle.recordPrevState();
 		boolean shouldReportStatus = GlobalVariables.V2X;
 		boolean shouldRecordSnapshot = ContextCreator.dataCollector != null
 				&& tickcount % GlobalVariables.JSON_TICKS_BETWEEN_TWO_RECORDS == 0;

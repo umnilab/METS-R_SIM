@@ -1,7 +1,10 @@
 package mets_r.facility;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.LinkedList;
+import java.util.List;
+import java.util.Queue;
 import java.util.Random;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -190,11 +193,7 @@ public class ChargingStation {
 	}
 
 	public void processToAddBus() {
-		ArrayList<ElectricBus> pending = new ArrayList<ElectricBus>();
-		for (ElectricBus bus = this.toAddChargingBus.poll(); bus != null; bus = this.toAddChargingBus.poll()) {
-			pending.add(bus);
-		}
-		pending.sort((a, b) -> Integer.compare(a.getID(), b.getID()));
+		List<ElectricBus> pending = Inbox.drain(this.toAddChargingBus, ElectricBus::getID);
 		for (ElectricBus bus : pending) {
 			queueChargingBus.add(bus);
 		}
@@ -213,20 +212,10 @@ public class ChargingStation {
 	}
 
 	public void processToAddEV() {
-		ArrayList<ElectricVehicle> pending = new ArrayList<ElectricVehicle>();
-		for (ElectricVehicle ev = this.toAddChargingEV.poll(); ev != null; ev = this.toAddChargingEV.poll()) {
-			pending.add(ev);
-		}
-		pending.sort((a, b) -> Integer.compare(a.getID(), b.getID()));
+		List<ElectricVehicle> pending = Inbox.drain(this.toAddChargingEV, ElectricVehicle::getID);
 		for (ElectricVehicle ev : pending) {
 			if ((numL2 > 0) && (numL3 > 0)) {
-				double utilityL2 = GlobalVariables.CHARGING_UTILITY_C0 + GlobalVariables.CHARGING_UTILITY_ALPHA * waitingTimeL2() + 
-						GlobalVariables.CHARGING_UTILITY_BETA * chargingTimeL2(ev) * GlobalVariables.CHARGING_FEE_L2 + 
-						GlobalVariables.CHARGING_UTILITY_C1 * (ev.getSoC() > GlobalVariables.CHARGING_TAPER_START_SOC ? 1 : 0);
-				double utilityL3 = GlobalVariables.CHARGING_UTILITY_ALPHA * waitingTimeL3() + 
-						GlobalVariables.CHARGING_UTILITY_BETA * chargingTimeL3(ev) * GlobalVariables.CHARGING_FEE_DCFC + 
-						GlobalVariables.CHARGING_UTILITY_GAMMA * chargingTimeL3(ev);
-				double shareOfL2 = Math.exp(utilityL2) / (Math.exp(utilityL2) + Math.exp(utilityL3));
+				double shareOfL2 = shareOfL2(ev, waitingTimeL2(), waitingTimeL3());
 				double random = rand.nextDouble();
 				if (random < shareOfL2) {
 					queueChargingL2.add(ev);
@@ -239,6 +228,17 @@ public class ChargingStation {
 				queueChargingL3.add(ev);
 			}
 		}
+	}
+
+	/** Logit share of L2 over DCFC. Pass zero waits when no station has been chosen yet. */
+	public static double shareOfL2(ElectricVehicle ev, double waitL2, double waitL3) {
+		double utilityL2 = GlobalVariables.CHARGING_UTILITY_C0 + GlobalVariables.CHARGING_UTILITY_ALPHA * waitL2 + 
+				GlobalVariables.CHARGING_UTILITY_BETA * chargingTimeL2(ev) * GlobalVariables.CHARGING_FEE_L2 + 
+				GlobalVariables.CHARGING_UTILITY_C1 * (ev.getSoC() > GlobalVariables.CHARGING_TAPER_START_SOC ? 1 : 0);
+		double utilityL3 = GlobalVariables.CHARGING_UTILITY_ALPHA * waitL3 + 
+				GlobalVariables.CHARGING_UTILITY_BETA * chargingTimeL3(ev) * GlobalVariables.CHARGING_FEE_DCFC + 
+				GlobalVariables.CHARGING_UTILITY_GAMMA * chargingTimeL3(ev);
+		return Math.exp(utilityL2) / (Math.exp(utilityL2) + Math.exp(utilityL3));
 	}
 
 	// The three queues share the same energy limit and completion rule.
@@ -268,82 +268,40 @@ public class ChargingStation {
 		return step.finished();
 	}
 
-	// Function3: charge the vehicle by the L2 chargers.
-	public void chargeL2() {
-		if (chargingVehicleL2.size() > 0) { // the number of vehicles that are at chargers.
-			ArrayList<ElectricVehicle> toRemoveVeh = new ArrayList<ElectricVehicle>();
-			for (ElectricVehicle ev : chargingVehicleL2) {
-				if (chargeVehicle(ev, GlobalVariables.CHARGING_SPEED_L2)) {
-					toRemoveVeh.add(ev);
-					this.finishedVehicleL2.add(ev);
+	// Charge the occupied chargers, admit queued vehicles to free ones, then age the queue.
+	private static <V extends ElectricVehicle> void charge(Collection<V> charging, Queue<V> waiting,
+			Collection<V> finished, int chargers, double powerKW) {
+		if (!charging.isEmpty()) {
+			ArrayList<V> done = new ArrayList<V>();
+			for (V vehicle : charging) {
+				if (chargeVehicle(vehicle, powerKW)) {
+					done.add(vehicle);
+					finished.add(vehicle);
 				}
 			}
-			this.chargingVehicleL2.removeAll(toRemoveVeh);
+			charging.removeAll(done);
 		}
+		int admitted = Math.min(chargers - charging.size(), waiting.size());
+		for (int i = 0; i < admitted; i++) charging.add(waiting.poll());
+		for (V vehicle : waiting) {
+			vehicle.chargingWaitingTime += GlobalVariables.SIMULATION_CHARGING_STATION_REFRESH_INTERVAL;
+		}
+	}
 
-		// The vehicles in the queue enter the charging areas.
-		if (chargingVehicleL2.size() < numL2) { // num2: number of L2 charger.
-			int addNumber = Math.min(numL2 - chargingVehicleL2.size(), queueChargingL2.size());
-			for (int i = 0; i < addNumber; i++) {
-				ElectricVehicle vehicleEnter = queueChargingL2.poll();
-				chargingVehicleL2.add(vehicleEnter); // the vehicle enters the charging areas.
-			}
-		}
-		for (ElectricVehicle v : queueChargingL2) {
-			v.chargingWaitingTime += GlobalVariables.SIMULATION_CHARGING_STATION_REFRESH_INTERVAL;
-		}
+	// Function3: charge the vehicle by the L2 chargers.
+	public void chargeL2() {
+		charge(chargingVehicleL2, queueChargingL2, finishedVehicleL2, numL2, GlobalVariables.CHARGING_SPEED_L2);
 	}
 
 	// Function4: charge the vehicle by the L3 chargers.
 	public void chargeL3() {
-		if (chargingVehicleL3.size() > 0) { // the number of vehicles that are at chargers.
-			ArrayList<ElectricVehicle> toRemoveVeh = new ArrayList<ElectricVehicle>();
-			for (ElectricVehicle ev : chargingVehicleL3) {
-				if (chargeVehicle(ev, GlobalVariables.CHARGING_SPEED_DCFC)) {
-					toRemoveVeh.add(ev);
-					this.finishedVehicleL3.add(ev);
-				}
-			}
-			this.chargingVehicleL3.removeAll(toRemoveVeh);
-		}
-		// The vehicles in the queue enter the charging areas.
-		if (chargingVehicleL3.size() < numL3) { // num3: number of L3 charger.
-			int addNumber = Math.min(numL3 - chargingVehicleL3.size(), queueChargingL3.size());
-			for (int i = 0; i < addNumber; i++) {
-				ElectricVehicle vehicleEnter = queueChargingL3.poll();
-				chargingVehicleL3.add(vehicleEnter); // the vehicle enters the charging areas.
-			}
-		}
-		for (ElectricVehicle v : queueChargingL3) {
-			v.chargingWaitingTime += GlobalVariables.SIMULATION_CHARGING_STATION_REFRESH_INTERVAL;
-		}
+		charge(chargingVehicleL3, queueChargingL3, finishedVehicleL3, numL3, GlobalVariables.CHARGING_SPEED_DCFC);
 	}
 
 	// Function5: charge the bus
 	public void chargeBus() {
-		if (chargingBus.size() > 0) {
-			ArrayList<ElectricBus> toRemoveBus = new ArrayList<ElectricBus>();
-			for (ElectricBus evBus : chargingBus) {
-				if (chargeVehicle(evBus, GlobalVariables.CHARGING_SPEED_BUS)) {
-					toRemoveBus.add(evBus);
-					evBus.setState(Vehicle.BUS_TRIP);
-					this.finishedBus.add(evBus);
-				}
-			}
-
-			this.chargingBus.removeAll(toRemoveBus);
-		}
-		// The buses in the queue enter the charging areas.
-		if (chargingBus.size() < numBusCharger) {
-			int addNumber = Math.min(numBusCharger - chargingBus.size(), queueChargingBus.size());
-			for (int i = 0; i < addNumber; i++) {
-				ElectricBus evBus = queueChargingBus.poll();
-				chargingBus.add(evBus); // The vehicle enters the charging areas.
-			}
-		}
-		for (ElectricBus b : queueChargingBus) {
-			b.chargingWaitingTime += GlobalVariables.SIMULATION_CHARGING_STATION_REFRESH_INTERVAL;
-		}
+		charge(chargingBus, queueChargingBus, finishedBus, numBusCharger, GlobalVariables.CHARGING_SPEED_BUS);
+		for (ElectricBus bus : finishedBus) bus.setState(Vehicle.BUS_TRIP);
 	}
 
 	// Estimating time of using L2, L3 charger. Unite: hour

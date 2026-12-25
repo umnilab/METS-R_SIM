@@ -33,7 +33,6 @@ import org.geotools.api.referencing.cs.CartesianCS;
 import org.geotools.api.referencing.operation.MathTransform;
 import org.geotools.api.referencing.operation.MathTransformFactory;
 import org.geotools.api.referencing.operation.TransformException;
-import org.w3c.dom.Document;
 import org.xml.sax.Attributes;
 import org.xml.sax.SAXException;
 
@@ -59,11 +58,7 @@ public class SumoXML {
 		return ((long) sourceRoadID << 32) ^ (targetRoadID & 0xffffffffL);
 	}
 
-	public double x_offs = 0;
-	public double y_offs = 0;
-	public ArrayList<Double> boundary;
 	public String xml_file = "";
-	public Document xml_doc;
 	
 	public SumoXMLHandler handler;
 	public MathTransform transform;

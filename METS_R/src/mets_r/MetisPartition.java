@@ -23,7 +23,6 @@ import mets_r.facility.Zone;
 public class MetisPartition {
 	private final int nPartition;
 	private ArrayList<ArrayList<Road>> partitionedInRoads;
-	private ArrayList<Road> partitionedBwRoads;
 	private ArrayList<ArrayList<Zone>> partitionedZones;
 	private ArrayList<ArrayList<ChargingStation>> partitionedChargingStation;
 	private List<List<Zone>> partitionedZonesSnapshot;
@@ -204,7 +203,6 @@ public class MetisPartition {
 	public synchronized void run() {
 		this.partitionedInRoads = partitionRoadsByCurrentLoad(
 				ContextCreator.getRoadContext().getAllSteppableRoads());
-		this.partitionedBwRoads = new ArrayList<Road>();
 		this.roadPartitionOwners.clear();
 		for (int partitionID = 0; partitionID < this.partitionedInRoads.size(); partitionID++) {
 			for (Road road : this.partitionedInRoads.get(partitionID)) {
@@ -217,7 +215,6 @@ public class MetisPartition {
 
 	private void initializeEmptyPartitions() {
 		this.partitionedInRoads = newRoadPartitions();
-		this.partitionedBwRoads = new ArrayList<Road>();
 		this.partitionedZones = newZonePartitions();
 		this.partitionedChargingStation = newChargingStationPartitions();
 		this.partitionedZonesSnapshot = null;

@@ -1648,53 +1648,29 @@ public class CityContext extends ModelContext<Object> {
 		return this.edgeRoadID_KeyEdge.get(edge);
 	}
 
+	// Swap between L2 and DCFC when the network has none of the requested type; -1 when neither exists.
+	private static int availableChargerType(int chargerType) {
+		var stations = ContextCreator.getChargingStationContext();
+		if (stations.numCharger(chargerType) > 0) return chargerType;
+		int other = chargerType == ChargingStation.L2 ? ChargingStation.L3
+				: chargerType == ChargingStation.L3 ? ChargingStation.L2 : -1;
+		if (other >= 0 && stations.numCharger(other) > 0) return other;
+		ContextCreator.logger.error("No charging station with type " + chargerType +" (0-L2, 1-DCFC, 2-BUS)");
+		return -1;
+	}
+
 	// Return the cheapest charging station, no matter whether they are full or not
 	public ChargingStation findCheapestChargingStation(Coordinate coord, int chargerType) {
-		if(ContextCreator.getChargingStationContext().numCharger(chargerType) == 0){ // No such charger
-			switch(chargerType) {
-			  case ChargingStation.L2:
-				  if(ContextCreator.getChargingStationContext().numCharger(ChargingStation.L3) > 0){
-					  chargerType = ChargingStation.L3;
-					  break;
-				  }
-			  case ChargingStation.L3:
-				  if(ContextCreator.getChargingStationContext().numCharger(ChargingStation.L2) > 0){
-					  chargerType = ChargingStation.L2;
-					  break;
-				  }
-			  default:
-				  ContextCreator.logger.error("No charging station with type " + chargerType +" (0-L2, 1-DCFC, 2-BUS)");
-				  return null;
-			}
-		}
+		chargerType = availableChargerType(chargerType);
+		if (chargerType < 0) return null;
 		GeometryFactory geomFac = new GeometryFactory();
 		Geography<ChargingStation> csGeography = ContextCreator.getChargingStationGeography();
 		// Use a buffer for efficiency
 		Point point = geomFac.createPoint(coord);
 		double searchBuffer = 5 * GlobalVariables.SEARCHING_BUFFER; // Beyond this range is considered unreachable
 		Geometry buffer = point.buffer(searchBuffer);
-		ChargingStation cheapestChargingStation = null;
-		double minPrice = Double.MAX_VALUE;
-		// 1. Gather the raw, unordered results
-		List<ChargingStation> unorderedChargingStations = new ArrayList<>();
-		for (ChargingStation cs2 : csGeography.getObjectsWithin(buffer.getEnvelopeInternal(), ChargingStation.class)) {
-			unorderedChargingStations.add(cs2);
-		}
-
-		// 2. Sort the results deterministically by ID
-		unorderedChargingStations.sort((a, b) -> Integer.compare(a.getID(), b.getID()));
-
-		// 3. Process the sorted list
-		for (ChargingStation cs : unorderedChargingStations) {
-			if (isUsableChargingStation(cs, chargerType, true)) {
-				double thisPrice = cs.getPrice(chargerType);
-				if(cheapestChargingStation == null || thisPrice < minPrice
-						|| (thisPrice == minPrice && cs.getID() < cheapestChargingStation.getID())) {
-					minPrice = thisPrice;
-					cheapestChargingStation = cs;
-				}
-			}
-		}
+		ChargingStation cheapestChargingStation = findCheapestChargingStationIn(
+				csGeography.getObjectsWithin(buffer.getEnvelopeInternal(), ChargingStation.class), chargerType, true);
 		if (cheapestChargingStation == null) {
 			cheapestChargingStation = findCheapestChargingStationIn(
 					ContextCreator.getChargingStationContext().getAll(), chargerType, true);
@@ -1704,24 +1680,8 @@ public class CityContext extends ModelContext<Object> {
 
 	// Return the closest charging station which has available chargers with specified charger type from the current location
 	public ChargingStation findNearestChargingStation(Coordinate coord, int chargerType) {
-		if(ContextCreator.getChargingStationContext().numCharger(chargerType) == 0){ // No such charger
-			switch(chargerType) {
-			  case ChargingStation.L2:
-				  if(ContextCreator.getChargingStationContext().numCharger(ChargingStation.L3) > 0){
-					  chargerType = ChargingStation.L3;
-					  break;
-				  }
-			  case ChargingStation.L3:
-				  if(ContextCreator.getChargingStationContext().numCharger(ChargingStation.L2) > 0){
-					  chargerType = ChargingStation.L2;
-					  break;
-				  }
-			  default:
-				  ContextCreator.logger.error("No charging station with type " + chargerType +" (0-L2, 1-DCFC, 2-BUS)");
-				  return null;
-			}
-		}
-
+		chargerType = availableChargerType(chargerType);
+		if (chargerType < 0) return null;
 		GeometryFactory geomFac = new GeometryFactory();
 		Geography<ChargingStation> csGeography = ContextCreator.getChargingStationGeography();
 		// Use a buffer for efficiency

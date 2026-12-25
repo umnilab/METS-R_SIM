@@ -77,7 +77,6 @@ public class ElectricVehicle extends Vehicle {
 	protected double batteryLevel; // current battery level, unit KWh
 	protected double mass; // mass of the vehicle in kg
 	protected boolean onChargingRoute_ = false;
-	protected double tickConsume; // Energy consumption per tick, for verifying the energy model
 	protected double totalConsume; // Total energy consumption by this vehicle
 	protected double tripConsume; // Energy consumption for the latest accomplished trip
 	protected double linkConsume; // Parameters for storing energy consumptions
@@ -207,13 +206,7 @@ public class ElectricVehicle extends Vehicle {
 	
 	// Decide which charger to select
 	public int decideChargerType() {
-		double utilityL2 = GlobalVariables.CHARGING_UTILITY_C0 + 
-				GlobalVariables.CHARGING_UTILITY_BETA * ChargingStation.chargingTimeL2(this) * GlobalVariables.CHARGING_FEE_L2 + 
-				GlobalVariables.CHARGING_UTILITY_C1 * (this.getSoC() > GlobalVariables.CHARGING_TAPER_START_SOC ? 1 : 0);
-		double utilityL3 =  GlobalVariables.CHARGING_UTILITY_BETA * ChargingStation.chargingTimeL3(this) * GlobalVariables.CHARGING_FEE_DCFC + 
-				GlobalVariables.CHARGING_UTILITY_GAMMA * ChargingStation.chargingTimeL3(this);
-		
-		double shareOfL2 = Math.exp(utilityL2) / (Math.exp(utilityL2) + Math.exp(utilityL3));
+		double shareOfL2 = ChargingStation.shareOfL2(this, 0.0, 0.0);
 		double random = rand.nextDouble();
 		if (random < shareOfL2) {
 			return ChargingStation.L2;
@@ -254,20 +247,7 @@ public class ElectricVehicle extends Vehicle {
 		}
 		
 		// Add a charging activity
-		ChargingStation cs = ContextCreator.getCityContext().findCheapestChargingStation(this.getCurrentCoord(),
-				chargerType);
-		if(cs == null) { // Fallback: no L2/DCFC charger within a reasonable buffer
-			cs = ContextCreator.getCityContext().findNearestChargingStation(this.getCurrentCoord(),
-					chargerType);
-		}
-		if(cs == null && chargerType == ChargingStation.L3) {
-			cs = ContextCreator.getCityContext().findCheapestChargingStation(this.getCurrentCoord(),
-					ChargingStation.L2);
-			if(cs == null) { // Fallback: no L2 charger within a reasonable buffer
-				cs = ContextCreator.getCityContext().findNearestChargingStation(this.getCurrentCoord(),
-						ChargingStation.L2);
-			}
-		}
+		ChargingStation cs = this.selectChargingStation(chargerType);
 		if(cs != null) {
 			this.onChargingRoute_ = true;
 			this.setState(Vehicle.CHARGING_TRIP);
@@ -282,6 +262,24 @@ public class ElectricVehicle extends Vehicle {
 		}
 	}
 	
+	// Private EVs take the cheapest station in range, then the nearest one, then try L2.
+	protected ChargingStation selectChargingStation(int chargerType) {
+		ChargingStation cs = cheapestThenNearest(chargerType);
+		return cs == null && chargerType == ChargingStation.L3 ? cheapestThenNearest(ChargingStation.L2) : cs;
+	}
+
+	private ChargingStation cheapestThenNearest(int chargerType) {
+		ChargingStation cs = ContextCreator.getCityContext().findCheapestChargingStation(this.getCurrentCoord(), chargerType);
+		return cs != null ? cs : ContextCreator.getCityContext().findNearestChargingStation(this.getCurrentCoord(), chargerType);
+	}
+
+	// Fleet vehicles take the nearest station, then try L2.
+	protected ChargingStation nearestChargingStation(int chargerType) {
+		ChargingStation cs = ContextCreator.getCityContext().findNearestChargingStation(this.getCurrentCoord(), chargerType);
+		return cs == null && chargerType == ChargingStation.L3
+				? ContextCreator.getCityContext().findNearestChargingStation(this.getCurrentCoord(), ChargingStation.L2) : cs;
+	}
+
 	@Override
 	public void reportStatus() {
 		if(this.getVehicleSensorType() == Vehicle.CV2X || this.getVehicleSensorType() == Vehicle.DSRC ) { 			
@@ -360,7 +358,6 @@ public class ElectricVehicle extends Vehicle {
 	}
 
 	protected void applyTickEnergy(double tickEnergy) {
-		tickConsume = tickEnergy;
 		totalConsume += tickEnergy;
 		linkConsume += tickEnergy;
 		tripConsume += tickEnergy;
@@ -422,7 +419,8 @@ public class ElectricVehicle extends Vehicle {
 		return totalConsume;
 	}
 	
-	public void finishCharging(Integer chargerID, String chargerType) {
+	// Write the finished session and reset its timers.
+	protected void logCharging(Integer chargerID, String chargerType) {
 		String formated_msg = ContextCreator.getCurrentTick() + "," + chargerID + "," + this.getID() + ","
 				+ this.getVehicleClass() + "," + chargerType + "," + this.chargingWaitingTime + ","
 				+ this.chargingTime + "," + this.initialChargingState + "\r\n";
@@ -435,6 +433,10 @@ public class ElectricVehicle extends Vehicle {
 		}
 		this.chargingWaitingTime = 0;
 		this.chargingTime = 0;
+	}
+
+	public void finishCharging(Integer chargerID, String chargerType) {
+		this.logCharging(chargerID, chargerType);
 		
 		//Put vehicle back to the departure link of the charging station
 		this.onChargingRoute_ = false;

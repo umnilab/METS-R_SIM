@@ -366,8 +366,8 @@ public class VehicleRouting {
 				}
 				catch(Exception e) {
 					if (logFailure) {
-						ContextCreator.logger.warn("Routing engine error between " + roadLabel(currentRoad) + ", "
-								+ roadLabel(destRoad) + ": " + e.getMessage());
+						ContextCreator.logger.warn("Routing engine error between " + Road.label(currentRoad) + ", "
+								+ Road.label(destRoad) + ": " + e.getMessage());
 					}
 				}
 			}
@@ -491,8 +491,8 @@ public class VehicleRouting {
 	}
 
 	private void logNoPath(Road currentRoad, Road destRoad) {
-		ContextCreator.logger.warn("No routing path between " + roadLabel(currentRoad) + ", "
-				+ roadLabel(destRoad) + " originAllowed=" + currentRoad.canBeOrigin()
+		ContextCreator.logger.warn("No routing path between " + Road.label(currentRoad) + ", "
+				+ Road.label(destRoad) + " originAllowed=" + currentRoad.canBeOrigin()
 				+ " destAllowed=" + destRoad.canBeDest());
 	}
 
@@ -561,8 +561,4 @@ public class VehicleRouting {
 		}
 	}
 
-	private String roadLabel(Road road) {
-		if (road == null) return "null";
-		return road.getOrigID() + "(" + road.getID() + ")";
-	}
 }

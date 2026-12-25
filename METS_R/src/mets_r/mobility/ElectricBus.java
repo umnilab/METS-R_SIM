@@ -172,7 +172,6 @@ public class ElectricBus extends ElectricVehicle {
 			double tickEnergy = calculateEnergy(); // the energy consumption(kWh) for this tick
 			applyTickEnergy(tickEnergy);
 		} else {
-			this.tickConsume = 0.0;
 		}
 	}
 	
@@ -190,37 +189,8 @@ public class ElectricBus extends ElectricVehicle {
 	}
 	
 	@Override
-	// Find the closest charging station with specific charger type and update the activity plan
-	public void goCharging(int chargerType) {
-		// Sanity check
-		int current_dest_zone = this.getDestID();
-		int current_dest_road = this.getDestRoad();
-		if(current_dest_zone < 0) { // vehicle is heading to the charging station already
-			ContextCreator.logger.warn("Vehicle " + this.getID() + " is already on route to charging.");
-			return;
-		}
-		
-		// Add a charging activity
-		ChargingStation cs = ContextCreator.getCityContext().findNearestChargingStation(this.getCurrentCoord(),
-				chargerType);
-		if(cs == null && chargerType == ChargingStation.L3) {
-			cs = ContextCreator.getCityContext().findNearestChargingStation(this.getCurrentCoord(),
-						ChargingStation.L2);
-		}
-		
-		if(cs != null) {
-			this.onChargingRoute_ = true;
-			this.setState(Vehicle.CHARGING_TRIP);
-			this.addPlan(cs.getID(), cs.getClosestRoad(true), ContextCreator.getNextTick());
-			this.setNextPlan();
-			this.addPlan(current_dest_zone, current_dest_road, ContextCreator.getNextTick());
-			this.departure();
-			ContextCreator.logger.debug("Vehicle " + this.getID() + " is on route to charging.");
-		}
-		
-		else {
-			ContextCreator.logger.warn("Vehicle " + this.getID() + " cannot find charging station at coordinate: " + this.getCurrentCoord());
-		}
+	protected ChargingStation selectChargingStation(int chargerType) {
+		return nearestChargingStation(chargerType);
 	}
 	
 	// The setReachDest() function applies for three cases:
@@ -521,18 +491,7 @@ public class ElectricBus extends ElectricVehicle {
 
 	@Override
 	public void finishCharging(Integer chargerID, String chargerType) {
-		String formated_msg = ContextCreator.getCurrentTick() + "," + chargerID + "," + this.getID() + ","
-				+ this.getVehicleClass() + "," + chargerType + "," + this.chargingWaitingTime + ","
-				+ this.chargingTime + "," + this.initialChargingState + "\r\n";
-		if (ContextCreator.agg_logger != null) {
-			try {
-				ContextCreator.agg_logger.charger_logger.write(formated_msg);
-			} catch (IOException e) {
-				e.printStackTrace();
-			}
-		}
-		this.chargingWaitingTime = 0;
-		this.chargingTime = 0;
+		this.logCharging(chargerID, chargerType);
 
 		this.onChargingRoute_ = false;
 		this.setNextPlan();

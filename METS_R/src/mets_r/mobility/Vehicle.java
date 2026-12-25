@@ -172,7 +172,6 @@ public class Vehicle {
 	private boolean accDecided_;
 	private double bearing_;
 	private double desiredSpeed_; // in meter/sec
-	private int regime_;
 	private double maxAcceleration_; // in meter/sec2
 	private double normalDeceleration_; // in meter/sec2
 	private double maxDeceleration_; // in meter/sec2
@@ -198,10 +197,6 @@ public class Vehicle {
 	/* Used only when rebinding a vehicle within the same connector segment. */
 	private boolean preserveConnectorMembershipOnLaneDetach;
 	
-	private double prevDistance;
-	private double prevSpeed;
-	private Road prevRoad_;
-	private Road prevNextRoad_;
 	
 	// Speed snapshot taken at the start of each move() tick, used to keep
 	// the speed unchanged within the tick a vehicle transitions onto a
@@ -801,25 +796,25 @@ public class Vehicle {
 		}
 		if (isDeparturableRoad(this.lastDeparturableRoad_)) {
 //			ContextCreator.logger.warn("Vehicle " + this.getID() + " is on non-departurable road "
-//					+ roadLabel(this.road) + "; departing from last departurable road "
-//					+ roadLabel(this.lastDeparturableRoad_) + ".");
+//					+ Road.label(this.road) + "; departing from last departurable road "
+//					+ Road.label(this.lastDeparturableRoad_) + ".");
 			return this.lastDeparturableRoad_;
 		}
 		if (isDeparturableRoad(requestedRoad)) {
 //			ContextCreator.logger.warn("Vehicle " + this.getID() + " is on non-departurable road "
-//					+ roadLabel(this.road) + " and has no cached departurable road; using requested road "
-//					+ roadLabel(requestedRoad) + ".");
+//					+ Road.label(this.road) + " and has no cached departurable road; using requested road "
+//					+ Road.label(requestedRoad) + ".");
 			return requestedRoad;
 		}
 		Road fallbackRoad = this.departurableFallbackRoad(this.road);
 		if (fallbackRoad != null) {
 //			ContextCreator.logger.warn("Vehicle " + this.getID() + " is on non-departurable road "
-//					+ roadLabel(this.road) + "; using nearby departurable road "
-//					+ roadLabel(fallbackRoad) + ".");
+//					+ Road.label(this.road) + "; using nearby departurable road "
+//					+ Road.label(fallbackRoad) + ".");
 			return fallbackRoad;
 		}
 		ContextCreator.logger.warn("Vehicle " + this.getID() + " is departing from non-departurable road "
-				+ roadLabel(this.road) + " and has no viable fallback road.");
+				+ Road.label(this.road) + " and has no viable fallback road.");
 		return null;
 	}
 
@@ -829,20 +824,20 @@ public class Vehicle {
 		}
 		if (isDeparturableRoad(this.lastDeparturableRoad_)) {
 			ContextCreator.logger.warn("Vehicle " + this.getID() + " requested departure road "
-					+ roadLabel(requestedRoad) + " is not departurable; using last departurable road "
-					+ roadLabel(this.lastDeparturableRoad_) + ".");
+					+ Road.label(requestedRoad) + " is not departurable; using last departurable road "
+					+ Road.label(this.lastDeparturableRoad_) + ".");
 			return this.lastDeparturableRoad_;
 		}
 		Road fallbackRoad = this.departurableFallbackRoad(requestedRoad);
 		if (fallbackRoad != null) {
 			ContextCreator.logger.warn("Vehicle " + this.getID() + " requested departure road "
-					+ roadLabel(requestedRoad) + " is not departurable; using nearby departurable road "
-					+ roadLabel(fallbackRoad) + ".");
+					+ Road.label(requestedRoad) + " is not departurable; using nearby departurable road "
+					+ Road.label(fallbackRoad) + ".");
 			return fallbackRoad;
 		}
 		if (requestedRoad != null) {
 			ContextCreator.logger.warn("Vehicle " + this.getID() + " requested departure road "
-					+ roadLabel(requestedRoad) + " is not departurable and no viable fallback road is available.");
+					+ Road.label(requestedRoad) + " is not departurable and no viable fallback road is available.");
 		}
 		return null;
 	}
@@ -1061,11 +1056,6 @@ public class Vehicle {
 		return first == second || (first != null && second != null && first.getID() == second.getID());
 	}
 
-	private String roadLabel(Road road) {
-		if (road == null) return "null";
-		return road.getOrigID() + "(" + road.getID() + ")";
-	}
-
 	private String laneLabel(Lane lane) {
 		if (lane == null) return "null";
 		return lane.getOrigID() + "(" + lane.getID() + ")";
@@ -1101,7 +1091,7 @@ public class Vehicle {
 		return vehicle.getID()
 				+ ":class=" + vehicle.getVehicleClass()
 				+ ":state=" + vehicle.getState()
-				+ ":road=" + roadLabel(vehicle.getRoad())
+				+ ":road=" + Road.label(vehicle.getRoad())
 				+ ":lane=" + laneLabel(vehicle.getLane())
 				+ ":dist=" + formatDebugDouble(vehicle.getDistanceToNextJunction())
 				+ ":speed=" + formatDebugDouble(vehicle.currentSpeed_)
@@ -1125,13 +1115,13 @@ public class Vehicle {
 				.append(" reason=").append(reason)
 				.append(" originZone=").append(this.originID)
 				.append(" destZone=").append(this.destinationID)
-				.append(" currentRoad=").append(roadLabel(this.road))
+				.append(" currentRoad=").append(Road.label(this.road))
 				.append(" currentLane=").append(laneLabel(this.getLane()))
 				.append(" distToJunction=").append(formatDebugDouble(this.distance_))
 				.append(" speed=").append(formatDebugDouble(this.currentSpeed_))
-				.append(" nextRoad=").append(roadLabel(this.nextRoad_))
+				.append(" nextRoad=").append(Road.label(this.nextRoad_))
 				.append(" nextLane=").append(laneLabel(targetLane))
-				.append(" destRoad=").append(roadLabel(this.destRoad_))
+				.append(" destRoad=").append(Road.label(this.destRoad_))
 				.append(" pathSize=").append(this.roadPath == null ? -1 : this.roadPath.size())
 				.append(" junction=").append(junction == null ? "null" : junction.getID())
 				.append(" controlType=").append(junction == null ? "null" : junction.getControlType())
@@ -1228,15 +1218,15 @@ public class Vehicle {
 		Road fallbackRoad = departurableFallbackRoad();
 		if (fallbackRoad == null) {
 			ContextCreator.logger.warn(source + ": vehicle " + this.getID()
-					+ " is on non-departurable road " + roadLabel(this.road)
+					+ " is on non-departurable road " + Road.label(this.road)
 					+ " and has no departurable fallback road; skipping reroute.");
 			this.roadPath = null;
 			this.nextRoad_ = null;
 			return true;
 		}
 		ContextCreator.logger.warn(source + ": vehicle " + this.getID()
-				+ " is on non-departurable road " + roadLabel(this.road)
-				+ "; requeueing departure from " + roadLabel(fallbackRoad) + ".");
+				+ " is on non-departurable road " + Road.label(this.road)
+				+ "; requeueing departure from " + Road.label(fallbackRoad) + ".");
 		this.originRoad_ = fallbackRoad;
 		queueDepartureFromRoad(fallbackRoad);
 		return true;
@@ -1671,8 +1661,8 @@ public class Vehicle {
 					if (this.road.getDownStreamRoads().contains(r1.getID())) {
 						this.roadPath.add(0, this.road);
 					} else {
-						ContextCreator.logger.warn("rerouteAndSetNextRoad: fallback origin " + roadLabel(r1)
-								+ " is not connected from current road " + roadLabel(this.road)
+						ContextCreator.logger.warn("rerouteAndSetNextRoad: fallback origin " + Road.label(r1)
+								+ " is not connected from current road " + Road.label(this.road)
 								+ "; requeueing departure from fallback road.");
 						this.originRoad_ = r1;
 						this.isReachDest = false;
@@ -1750,15 +1740,15 @@ public class Vehicle {
 		}
 		if(this.road != newPath.get(0)) {
 			ContextCreator.logger.warn("updateRoute skipped for vehicle " + this.getID()
-					+ " because route starts from " + roadLabel(newPath.get(0))
-					+ " but current road is " + roadLabel(this.road) + ".");
+					+ " because route starts from " + Road.label(newPath.get(0))
+					+ " but current road is " + Road.label(this.road) + ".");
 			return false;
 		}
 		Road terminalRoad = newPath.get(newPath.size() - 1);
 		if (this.destRoad_ != terminalRoad) {
 			ContextCreator.logger.info("updateRoute: vehicle " + this.getID()
-					+ " destination road changed from " + roadLabel(this.destRoad_)
-					+ " to " + roadLabel(terminalRoad) + ".");
+					+ " destination road changed from " + Road.label(this.destRoad_)
+					+ " to " + Road.label(terminalRoad) + ".");
 			this.destRoad_ = terminalRoad;
 			int terminalZone = terminalRoad.getNeighboringZone(true);
 			if (terminalZone >= 0 && ContextCreator.getZoneContext().get(terminalZone) != null) {
@@ -1768,7 +1758,7 @@ public class Vehicle {
 					this.activityPlan.set(0, new Plan(terminalZone, terminalRoad.getID(), departureTime));
 				}
 			} else {
-				ContextCreator.logger.warn("updateRoute: terminal road " + roadLabel(terminalRoad)
+				ContextCreator.logger.warn("updateRoute: terminal road " + Road.label(terminalRoad)
 						+ " has no valid arrival zone; destination zone remains " + this.destinationID + ".");
 			}
 		}
@@ -2762,12 +2752,10 @@ public class Vehicle {
 				acc = front.acceleration() - 0.5f * dv * dv / space;
 			}
 			acc = Math.min(effNormalDec, acc);
-			regime_ = GlobalVariables.STATUS_REGIME_EMERGENCY;
 		}
 		// Free-flow regime
 		else if (headway > hupper) { // desired speed model will do
 			acc = calcFreeFlowRate();
-			regime_ = GlobalVariables.STATUS_REGIME_FREEFLOWING;
 		}
 		// We are using Herman model
 		else {
@@ -2779,14 +2767,12 @@ public class Vehicle {
 			} else { // uniform speed
 				acc = 0.0f;
 			}
-			regime_ = GlobalVariables.STATUS_REGIME_CARFOLLOWING;
 		}
 		return acc;
 	}
 
 	private double calcKraussCarFollowingRate(FollowingLeader front) {
 		if (front == null) {
-			regime_ = GlobalVariables.STATUS_REGIME_FREEFLOWING;
 			return calcFreeFlowRate();
 		}
 
@@ -2812,13 +2798,6 @@ public class Vehicle {
 		targetSpeed = Math.max(minNextSpeed, targetSpeed);
 
 		double acc = (targetSpeed - currentSpeed_) / step;
-		regime_ = (rawGap <= secureGap(currentSpeed_, leaderSpeed, decel, leaderApparentDecel,
-				tau, GlobalVariables.KRAUSS_MIN_GAP))
-				? GlobalVariables.STATUS_REGIME_EMERGENCY
-				: GlobalVariables.STATUS_REGIME_CARFOLLOWING;
-		if (acc < -decel) {
-			regime_ = GlobalVariables.STATUS_REGIME_EMERGENCY;
-		}
 		return clampAcceleration(acc);
 	}
 
@@ -2826,8 +2805,6 @@ public class Vehicle {
 		double step = Math.max(GlobalVariables.SIMULATION_STEP_SIZE, 1e-6);
 		double desiredSpeed = Math.max(0.0, desiredSpeed_);
 		if (desiredSpeed <= 1e-6) {
-			regime_ = front == null ? GlobalVariables.STATUS_REGIME_FREEFLOWING
-					: GlobalVariables.STATUS_REGIME_CARFOLLOWING;
 			return clampAcceleration(-idmDecelMagnitude());
 		}
 
@@ -2838,13 +2815,6 @@ public class Vehicle {
 		double targetSpeed = Math.min(Math.min(idmSpeed, freeFlowSpeed), desiredSpeed);
 		double acc = (Math.max(0.0, targetSpeed) - currentSpeed_) / step;
 
-		if (front == null) {
-			regime_ = GlobalVariables.STATUS_REGIME_FREEFLOWING;
-		} else if (gap <= Math.max(0.1, GlobalVariables.IDM_MIN_GAP) || acc < -idmDecelMagnitude()) {
-			regime_ = GlobalVariables.STATUS_REGIME_EMERGENCY;
-		} else {
-			regime_ = GlobalVariables.STATUS_REGIME_CARFOLLOWING;
-		}
 		return clampAcceleration(acc);
 	}
 
@@ -2895,7 +2865,6 @@ public class Vehicle {
 
 	private double calcWiedemann74CarFollowingRate(FollowingLeader front) {
 		if (front == null) {
-			regime_ = GlobalVariables.STATUS_REGIME_FREEFLOWING;
 			return applyWiedemannJerkLimit(calcFreeFlowRate());
 		}
 
@@ -2915,21 +2884,18 @@ public class Vehicle {
 				leaderApparentDecel, tau, wiedemann74Ax_);
 
 		if (gap <= Math.max(0.1, wiedemann74Ax_) || requiredDecel > emergencyDecel) {
-			regime_ = GlobalVariables.STATUS_REGIME_EMERGENCY;
 			return clampAcceleration(-Math.min(requiredDecel, emergencyDecel));
 		}
 
 		if (closingSpeed > 0.0) {
 			double timeToDesiredGap = (gap - desiredGap) / Math.max(0.1, closingSpeed);
 			if (gap <= desiredGap || timeToDesiredGap <= tau) {
-				regime_ = GlobalVariables.STATUS_REGIME_CARFOLLOWING;
 				double targetSpeed = Math.min(leaderSpeed, safeSpeed);
 				return applyWiedemannJerkLimit(accelerationToSpeed(targetSpeed, tau));
 			}
 		}
 
 		if (gap <= upperFollowingGap) {
-			regime_ = GlobalVariables.STATUS_REGIME_CARFOLLOWING;
 			double ratio = (gap - desiredGap) / Math.max(0.1, upperFollowingGap - desiredGap);
 			ratio = Math.max(0.0, Math.min(1.0, ratio));
 			double targetSpeed = leaderSpeed + ratio * (Math.min(desiredSpeed_, this.road.getSpeedLimit()) - leaderSpeed);
@@ -2938,22 +2904,18 @@ public class Vehicle {
 		}
 
 		if (closingSpeed > 0.0 && gap <= upperFollowingGap + closingSpeed * tau) {
-			regime_ = GlobalVariables.STATUS_REGIME_CARFOLLOWING;
 			double targetSpeed = Math.min(safeSpeed, leaderSpeed + (gap - upperFollowingGap) / tau);
 			return applyWiedemannJerkLimit(accelerationToSpeed(targetSpeed, tau));
 		}
 
 		if (currentSpeed_ < desiredSpeed_) {
-			regime_ = GlobalVariables.STATUS_REGIME_FREEFLOWING;
 			return applyWiedemannJerkLimit(calcFreeFlowRate());
 		}
-		regime_ = GlobalVariables.STATUS_REGIME_CARFOLLOWING;
 		return applyWiedemannJerkLimit(accelerationToSpeed(Math.min(desiredSpeed_, safeSpeed), tau));
 	}
 
 	private double calcWiedemann99CarFollowingRate(FollowingLeader front) {
 		if (front == null) {
-			regime_ = GlobalVariables.STATUS_REGIME_FREEFLOWING;
 			return applyWiedemannJerkLimit(wiedemann99FreeAcceleration());
 		}
 
@@ -2973,7 +2935,6 @@ public class Vehicle {
 				leaderApparentDecel, tau, GlobalVariables.WIEDEMANN99_CC0);
 
 		if (gap <= Math.max(0.1, GlobalVariables.WIEDEMANN99_CC0) || requiredDecel > emergencyDecel) {
-			regime_ = GlobalVariables.STATUS_REGIME_EMERGENCY;
 			return clampAcceleration(-Math.min(requiredDecel, emergencyDecel));
 		}
 
@@ -2986,7 +2947,6 @@ public class Vehicle {
 		double brakeEntryTime = Math.max(0.0, -GlobalVariables.WIEDEMANN99_CC3);
 		if (closingSpeed > 0.0 && gap > upperFollowingGap
 				&& (gap - upperFollowingGap) / Math.max(0.1, closingSpeed) <= brakeEntryTime) {
-			regime_ = GlobalVariables.STATUS_REGIME_CARFOLLOWING;
 			// At low speeds, targeting the outer edge can leave the follower stopped
 			// just outside the oscillation band. Approach at most at the safe speed.
 			double approachGap = slowLeader ? desiredGap : upperFollowingGap;
@@ -2996,12 +2956,10 @@ public class Vehicle {
 		}
 
 		if (gap <= desiredGap || requiredDecel > normalDecel) {
-			regime_ = GlobalVariables.STATUS_REGIME_CARFOLLOWING;
 			return applyWiedemannJerkLimit(accelerationToSpeed(Math.min(leaderSpeed, safeSpeed), tau));
 		}
 
 		if (gap <= upperFollowingGap) {
-			regime_ = GlobalVariables.STATUS_REGIME_CARFOLLOWING;
 			double gapOffset = Math.max(0.0, gap - desiredGap);
 			double distanceImpact = GlobalVariables.WIEDEMANN99_CC6 * gapOffset * gapOffset;
 			double lowerSpeedThreshold = GlobalVariables.WIEDEMANN99_CC4 - distanceImpact;
@@ -3031,7 +2989,6 @@ public class Vehicle {
 			return applyWiedemannJerkLimit(Math.min(acc, accelerationToSpeed(safeSpeed, tau)));
 		}
 
-		regime_ = GlobalVariables.STATUS_REGIME_FREEFLOWING;
 		return applyWiedemannJerkLimit(Math.min(wiedemann99FreeAcceleration(),
 				accelerationToSpeed(safeSpeed, tau)));
 	}
@@ -6604,48 +6561,16 @@ public class Vehicle {
 		 * distance to downstream is less than some threshold then the vehicle starts
 		 * nosing.
 		 */
-		if (leadVehicle != null) {
-			if (lagVehicle != null) {
-				if (this.leadGap(leadVehicle, newDistance) >= this.critLeadGapMLC(leadVehicle, plane)
-						&& this.lagGap(lagVehicle, newDistance) >= this.critLagGapMLC(lagVehicle, plane)) {
-					boolean changedLane = this.changeLane(plane);
-					if (changedLane) {
-						this.nosingFlag = false;
-					}
-					return changedLane;
-				} else if (this.distFraction() < GlobalVariables.critDisFraction) {
-					this.nosingFlag = true;
-				}
-			} else {
-				if (this.leadGap(leadVehicle, newDistance) >= this.critLeadGapMLC(leadVehicle, plane)) {
-					boolean changedLane = this.changeLane(plane);
-					if (changedLane) {
-						this.nosingFlag = false;
-					}
-					return changedLane;
-				} else if (this.distFraction() < GlobalVariables.critDisFraction) {
-					this.nosingFlag = true;
-				}
-
+		if ((leadVehicle == null || this.leadGap(leadVehicle, newDistance) >= this.critLeadGapMLC(leadVehicle, plane))
+				&& (lagVehicle == null || this.lagGap(lagVehicle, newDistance) >= this.critLagGapMLC(lagVehicle, plane))) {
+			boolean changedLane = this.changeLane(plane);
+			if (changedLane) {
+				this.nosingFlag = false;
 			}
-		} else {
-			if (lagVehicle != null) {
-				if (this.lagGap(lagVehicle, newDistance) >= this.critLagGapMLC(lagVehicle, plane)) {
-					boolean changedLane = this.changeLane(plane);
-					if (changedLane) {
-						this.nosingFlag = false;
-					}
-					return changedLane;
-				} else if (this.distFraction() < GlobalVariables.critDisFraction) {
-					this.nosingFlag = true;
-				}
-			} else {
-				boolean changedLane = this.changeLane(plane);
-				if (changedLane) {
-					this.nosingFlag = false;
-				}
-				return changedLane;
-			}
+			return changedLane;
+		}
+		if (this.distFraction() < GlobalVariables.critDisFraction) {
+			this.nosingFlag = true;
 		}
 		return false;
 	}
@@ -7392,12 +7317,7 @@ public class Vehicle {
 	/**
 	 * Record the prevState for thread safe check of aboutToEnterRoad
 	 */
-	public void recordPrevState() {
-		this.prevDistance = this.distance_;
-		this.prevSpeed = this.currentSpeed_;
-		this.prevRoad_ = this.road;
-		this.prevNextRoad_ = this.nextRoad_;
-	}
+
 	
 	public int getStuckTime() {
 		return this.stuckTime;
