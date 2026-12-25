@@ -1372,6 +1372,61 @@ class VehiclePositionTest {
 		assertEquals("VEHICLE_NOT_COSIM", observe(103, 0, PROJECT).get("errorCode").getAsString());
 	}
 
+	private static JsonObject cancel(int vehicleId, String expectedStatus) {
+		var reply = message(true, "cancelCoSimVeh", "[{\"vehicleId\":" + vehicleId + ",\"isPrivate\":true}]");
+		assertEquals("cancelCoSimVeh", reply.get("messageType").getAsString());
+		assertEquals(expectedStatus, reply.get("status").getAsString(), reply.toString());
+		var record = reply.getAsJsonArray("data").get(0).getAsJsonObject();
+		assertEquals(expectedStatus, record.get("status").getAsString());
+		assertEquals(expectedStatus.equals("ok"), record.get("cancelled").getAsBoolean());
+		assertTrue(record.get("isPrivate").getAsBoolean());
+		return record;
+	}
+
+	@ParameterizedTest
+	@CsvSource({"true", "false"})
+	void cancelledVehicleContinuesFromTheNextNativeRoad(boolean onRoad) {
+		Road target = connectTo(100).getRoad();
+		Vehicle car = routedCar(target);
+		car.setAttackVehicle(true);
+		if (!onRoad) { // still waiting for the external simulator to admit it
+			car.leaveNetwork();
+			car.setRoadPath(new ArrayList<>(List.of(road, target)));
+			car.restoreRecoveryState(road, 0, -1, 0, -1);
+			car.setCurrentCoord(road.getStartCoord());
+			road.addVehicleToPendingQueue(car);
+		}
+		assertTrue(car.isUnderCoSimControl());
+
+		var record = cancel(42, "ok");
+		assertEquals("native", record.get("controlMode").getAsString());
+		assertFalse(record.get("externalPoseAuthoritative").getAsBoolean());
+		assertTrue(record.get("releasedFromCoSim").getAsBoolean());
+		assertEquals(target.getOrigID(), record.get("queuedRoadId").getAsString());
+		assertEquals(0, road.getVehicleNum());
+		assertFalse(ContextCreator.getRoadContext().isEnteringVehicleRegistered(road, car));
+		assertTrue(ContextCreator.getRoadContext().isEnteringVehicleRegistered(target, car));
+		assertFalse(car.isAttackVehicle());
+
+		ContextCreator.initTick -= 1000;
+		assertTrue(car.enterNetwork(target));
+		assertFalse(cancel(42, "ok").get("releasedFromCoSim").getAsBoolean());
+		assertSame(target, car.getRoad());
+	}
+
+	@Test
+	void vehicleStaysExternalIfNoNativeRoadIsAhead() {
+		Road target = connectTo(100).getRoad();
+		Vehicle car = routedCar(target);
+		target.setControlType(Road.COSIM);
+		var record = cancel(42, "error");
+		assertEquals("NO_NATIVE_ROAD_AHEAD", record.get("errorCode").getAsString());
+		assertEquals("cosim", record.get("controlMode").getAsString());
+		assertTrue(record.get("externalPoseAuthoritative").getAsBoolean());
+		assertSame(road, car.getRoad());
+		assertEquals("VEHICLE_NOT_FOUND", cancel(43, "error").get("errorCode").getAsString());
+	}
+
 	@Test
 	void singleSampleCanCrossAWholeConnectorOntoAShortRoad() {
 		Road target = connectTo(2).getRoad();

@@ -132,6 +132,24 @@ accepts the new pose. A matched record includes `segmentInferred: true`,
 `distanceToSegmentEnd` and projection diagnostics. Stop sending updates when
 `releasedFromCoSim` is true. Native motion resumes at the projected position.
 
+To give a vehicle back while its road stays under external control, for example
+after its CARLA actor is gone, send `cancelCoSimVeh`.
+
+```json
+{"messageType": "cancelCoSimVeh", "data": [{"vehicleId": 42, "isPrivate": true}]}
+```
+
+The vehicle leaves the controlled road and waits at the next native road on its
+route (`queuedRoadId`) for as long as the drive there would have taken
+(`entryWaitSeconds`). It enters once there is room. Its record contains
+`cancelled: true`, `controlMode: "native"` and `externalPoseAuthoritative: false`.
+A vehicle that METS-R already controls gets the same reply with
+`releasedFromCoSim: false` and stays where it is.
+
+If the rest of the route is externally controlled, the record reports
+`NO_NATIVE_ROAD_AHEAD` with `cancelled: false` and the vehicle stays under
+external control. End its trip with `reachDest`, or free roads with `releaseCoSimRoad`.
+
 ### Vehicle query field changes
 
 - Replace `recoveryReadyTick`, `recoveryWaitSeconds` and `earliestEntryTick` with
