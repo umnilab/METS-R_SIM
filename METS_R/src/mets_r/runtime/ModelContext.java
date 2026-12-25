@@ -24,10 +24,6 @@ public class ModelContext<T> {
         this.index = Map.of(id, this);
     }
 
-    public String getId() {
-        return id;
-    }
-
     public ModelContext<?> findContext(String name) {
         return index.get(name);
     }

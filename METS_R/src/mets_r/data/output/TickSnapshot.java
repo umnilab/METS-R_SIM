@@ -196,6 +196,12 @@ public class TickSnapshot {
 		}
 	}
 
+	private static <V> V lockedGet(Map<Integer, V> map, int id) {
+		synchronized (map) {
+			return map.get(id);
+		}
+	}
+
 	private void removeETaxiSnapshot(Map<Integer, ETaxiSnapshot> snapshots, int id) {
 		synchronized (snapshots) {
 			snapshots.remove(id);
@@ -475,12 +481,12 @@ public class TickSnapshot {
 
 	public VehicleSnapshot getVehicleSnapshot(int id) {
 		// Check the map exists and is not empty
-		if (this.vehicles == null || this.vehicles.isEmpty()) {
+		if (this.vehicles == null) {
 			return null;
 		}
 
 		// Attempt to pull out the vehicle from the map with the given id
-		VehicleSnapshot snapshot = this.vehicles.get(id);
+		VehicleSnapshot snapshot = lockedGet(this.vehicles, id);
 
 		// Return the found vehicle snapshot or null if nothing found
 		return snapshot;
@@ -488,12 +494,12 @@ public class TickSnapshot {
 	
 	public EVSnapshot getPrivateEVSnapshot(int id) {
 		// check the map exists and is not empty
-		if (this.evs_private == null || this.evs_private.isEmpty()) {
+		if (this.evs_private == null) {
 			return null;
 		}
 
 		// attempt to pull out the vehicle from the map with the given id
-		EVSnapshot snapshot = this.evs_private.get(id);
+		EVSnapshot snapshot = lockedGet(this.evs_private, id);
 
 		// return the found vehicle snapshot or null if nothing found
 		return snapshot;
@@ -502,36 +508,36 @@ public class TickSnapshot {
 	public ETaxiSnapshot getETaxiSnapshot(int id, int vehState) {
 		if (vehState == Vehicle.OCCUPIED_TRIP) {
 			// Check the map exists and is not empty
-			if (this.evs_occupied == null || this.evs_occupied.isEmpty()) {
+			if (this.evs_occupied == null) {
 				return null;
 			}
 
 			// Attempt to pull out the vehicle from the map with the given id
-			ETaxiSnapshot snapshot = this.evs_occupied.get(id);
+			ETaxiSnapshot snapshot = lockedGet(this.evs_occupied, id);
 
 			// Return the found vehicle snapshot or null if nothing found
 			return snapshot;
 		}
 		if (vehState == Vehicle.INACCESSIBLE_RELOCATION_TRIP) {
 			// Check the map exists and is not empty
-			if (this.evs_relocation == null || this.evs_relocation.isEmpty()) {
+			if (this.evs_relocation == null) {
 				return null;
 			}
 
 			// Attempt to pull out the vehicle from the map with the given id
-			ETaxiSnapshot snapshot = this.evs_relocation.get(id);
+			ETaxiSnapshot snapshot = lockedGet(this.evs_relocation, id);
 
 			// Return the found vehicle snapshot or null if nothing found
 			return snapshot;
 		}
 		if (vehState == Vehicle.CHARGING_TRIP) {
 			// Check the map exists and is not empty
-			if (this.evs_charging == null || this.evs_charging.isEmpty()) {
+			if (this.evs_charging == null) {
 				return null;
 			}
 
 			// Attempt to pull out the vehicle from the map with the given id
-			ETaxiSnapshot snapshot = this.evs_charging.get(id);
+			ETaxiSnapshot snapshot = lockedGet(this.evs_charging, id);
 
 			// Return the found vehicle snapshot or null if nothing found
 			return snapshot;
@@ -541,20 +547,20 @@ public class TickSnapshot {
 	}
 
 	public ETaxiSnapshot getAttackVehicleSnapshot(int id) {
-		if (this.evs_attack == null || this.evs_attack.isEmpty()) {
+		if (this.evs_attack == null) {
 			return null;
 		}
-		return this.evs_attack.get(id);
+		return lockedGet(this.evs_attack, id);
 	}
 
 	public BusSnapshot getBusSnapshot(int id) {
 		// check the map exists and is not empty
-		if (this.buses == null || this.buses.isEmpty()) {
+		if (this.buses == null) {
 			return null;
 		}
 
 		// attempt to pull out the vehicle from the map with the given id
-		BusSnapshot snapshot = this.buses.get(id);
+		BusSnapshot snapshot = lockedGet(this.buses, id);
 
 		// return the found vehicle snapshot or null if nothing found
 		return snapshot;

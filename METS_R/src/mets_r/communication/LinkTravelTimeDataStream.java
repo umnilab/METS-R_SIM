@@ -39,34 +39,6 @@ public class LinkTravelTimeDataStream {
 		this.initializeMetadata();
 	}
 
-	public int getVID() {
-		return vid;
-	}
-
-	public int getVehType() {
-		return vehType;
-	}
-
-	public int getRoadID() {
-		return roadID;
-	}
-
-	public double getLinkTravelTime() {
-		return linkTravelTime;
-	}
-	
-	public double getLength() {
-		return length;
-	}
-
-	public double getUTC_time() {
-		return utc_time;
-	}
-
-	public double getAverageSpeed() {
-		return averageSpeed;
-	}
-
 	private void initializeMetadata() {
 		int payloadBytes = 84;
 		this.messagingLayer = this.buildProbeLayer();

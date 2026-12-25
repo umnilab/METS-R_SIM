@@ -14,21 +14,17 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 import org.locationtech.jts.geom.Coordinate;
-import org.locationtech.jts.geom.GeometryFactory;
 
 import mets_r.ContextCreator;
 import mets_r.facility.*;
 
 public class RouteContext {
-	public static GeometryFactory geomFac; // Used for creating Geometries
 	public static volatile VehicleRouting vbr;
 	private static final Set<Integer> roadAdjacencyFallbackOrigins =
 			Collections.newSetFromMap(new ConcurrentHashMap<Integer, Boolean>());
 
 	// Buffers used for efficiency (so don't have to search for objects in
 	// entire space), not sure if these values are any good
-	public static double little_buffer_distance; 
-	public static double big_buffer_distance;
 
 	/** Publish routing and connector weights atomically to concurrent path queries. */
 	public static void createRoute() {
@@ -37,10 +33,7 @@ public class RouteContext {
 			for (ConnectorRoad connector : ContextCreator.getRoadContext().getAllConnectors()) {
 				rebuilt.setConnectorWeight(connector);
 			}
-			geomFac = new GeometryFactory();
 			vbr = rebuilt;
-			little_buffer_distance = 0.0001;
-			big_buffer_distance = 100;
 		});
 	}
 
@@ -72,28 +65,6 @@ public class RouteContext {
 		return VehicleRouting.getSharedGraphVersion() + LaneAccessControl.getEpoch();
 	}
 
-	public static VehicleRouting.SingleSourcePathCache shortestPathsFrom(
-			Road originRoad) {
-		return shortestPathsFrom(originRoad, LaneAccessControl.PRIVATE_GV);
-	}
-
-	public static VehicleRouting.SingleSourcePathCache shortestPathsFrom(
-			Road originRoad, int category) {
-		return shortestPathsFrom(originRoad, category, false);
-	}
-
-	public static VehicleRouting.SingleSourcePathCache shortestPathsFrom(
-			Road originRoad, int category, boolean allowRestrictedOriginExit) {
-		VehicleRouting routing = vbr;
-		return routing == null ? null
-				: routing.buildSingleSourcePathCache(originRoad, category, allowRestrictedOriginExit);
-	}
-
-	public static void setConnectorWeight(ConnectorRoad connector) {
-		VehicleRouting routing = vbr;
-		if (routing != null) routing.setConnectorWeight(connector);
-	}
-	
 	public static List<Road> shortestPathRoute(Road originRoad, Road destRoad, Random rand){
 		return shortestPathRoute(originRoad, destRoad, rand, LaneAccessControl.PRIVATE_GV);
 	}
@@ -111,12 +82,12 @@ public class RouteContext {
 			int category, boolean allowRestrictedOriginExit){
 		if (originRoad == null || destRoad == null) {
 			ContextCreator.logger.warn("shortestPathRoute skipped because origin or destination road is null: origin="
-					+ roadLabel(originRoad) + ", destination=" + roadLabel(destRoad));
+					+ Road.label(originRoad) + ", destination=" + Road.label(destRoad));
 			return null;
 		}
 		if (destRoad instanceof ConnectorRoad) {
 			ContextCreator.logger.debug("shortestPathRoute skipped because a connector cannot be a destination: "
-					+ roadLabel(destRoad));
+					+ Road.label(destRoad));
 			return null;
 		}
 		if (originRoad instanceof ConnectorRoad) {
@@ -146,15 +117,15 @@ public class RouteContext {
 		}
 		if (!originRoad.canBeOrigin() || !destRoad.canBeDest()) {
 			ContextCreator.logger.debug("shortestPathRoute skipped for non-routable endpoint: origin="
-					+ roadLabel(originRoad) + " originAllowed=" + originRoad.canBeOrigin()
-					+ ", destination=" + roadLabel(destRoad) + " destAllowed=" + destRoad.canBeDest());
+					+ Road.label(originRoad) + " originAllowed=" + originRoad.canBeOrigin()
+					+ ", destination=" + Road.label(destRoad) + " destAllowed=" + destRoad.canBeDest());
 			return null;
 		}
 		Node originDownStreamNode = originRoad.getDownStreamNode();
 		Node destUpStreamNode = destRoad.getUpStreamNode();
 		if (originDownStreamNode == null || destUpStreamNode == null) {
 			ContextCreator.logger.warn("shortestPathRoute skipped because origin or destination node is null: origin="
-					+ roadLabel(originRoad) + ", destination=" + roadLabel(destRoad));
+					+ Road.label(originRoad) + ", destination=" + Road.label(destRoad));
 			return null;
 		}
 		if (roadAdjacencyFallbackOrigins.contains(originRoad.getID())) {
@@ -181,13 +152,13 @@ public class RouteContext {
 		if (fallback != null) {
 			if (roadAdjacencyFallbackOrigins.add(originRoad.getID())) {
 				ContextCreator.logger.warn("Routing graph remains inconsistent at origin "
-						+ roadLabel(originRoad) + "; using road-adjacency routing for that origin.");
+						+ Road.label(originRoad) + "; using road-adjacency routing for that origin.");
 			}
 			return fallback;
 		}
 
-		ContextCreator.logger.warn("No routing path between " + roadLabel(originRoad) + ", "
-				+ roadLabel(destRoad) + " originAllowed=" + originRoad.canBeOrigin()
+		ContextCreator.logger.warn("No routing path between " + Road.label(originRoad) + ", "
+				+ Road.label(destRoad) + " originAllowed=" + originRoad.canBeOrigin()
 				+ " destAllowed=" + destRoad.canBeDest());
 		return null;
 	}
@@ -197,7 +168,7 @@ public class RouteContext {
 			boolean allowRestrictedOriginExit) {
 		if (routing == null) return null;
 		try {
-			return routing.computeRoute(originRoad, destRoad, originNode, destNode, rand, false, category, allowRestrictedOriginExit);
+			return routing.computeRoute(originRoad, destRoad, originNode, destNode, rand, category, allowRestrictedOriginExit);
 		} catch (Exception ex) {
 			return null;
 		}
@@ -404,19 +375,4 @@ public class RouteContext {
 		return true;
 	}
 
-	public static void printRoute(List<Road> path) {
-		if (path == null) {
-			ContextCreator.logger.info("Route: null");
-			return;
-		}
-		ContextCreator.logger.info("Route:");
-		for (Road r : path) {
-			ContextCreator.logger.info(" " + r.getOrigID());
-		}
-	}
-
-	private static String roadLabel(Road road) {
-		if (road == null) return "null";
-		return road.getOrigID() + "(" + road.getID() + ")";
-	}
 }

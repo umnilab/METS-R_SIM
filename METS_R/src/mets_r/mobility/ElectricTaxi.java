@@ -6,6 +6,8 @@ import java.util.List;
 import java.util.Queue;
 import mets_r.ContextCreator;
 import mets_r.GlobalVariables;
+import mets_r.behavior.Behaviors;
+import mets_r.behavior.ChargingVehicleBehavior;
 import mets_r.facility.ChargingStation;
 import mets_r.facility.Road;
 import mets_r.facility.Zone;
@@ -210,7 +212,6 @@ public class ElectricTaxi extends ElectricVehicle {
 		}
 
 		ContextCreator.getVehicleContext().removeAvailableTaxiFromAllZones(this);
-		ContextCreator.getVehicleContext().removeRelocationTaxiFromAllZones(this);
 		this.ensureCurrentPlanAnchor(anchorZoneID, anchorRoadID);
 		this.setCurrentZone(targetZone.getID());
 		this.setCurrentParkingRoad(parkingReservation);
@@ -260,36 +261,9 @@ public class ElectricTaxi extends ElectricVehicle {
 		return fallbackRoad == null ? -1 : fallbackRoad.getID();
 	}
 	
-	// Find the cheapest charging station with specific charger type and update the activity plan
 	@Override
-	public void goCharging(int chargerType) {
-		// Sanity check
-		int current_dest_zone = this.getDestID();
-		int current_dest_road = this.getDestRoad();
-		if(current_dest_zone < 0) { // vehicle is heading to the charging station already
-			ContextCreator.logger.warn("Vehicle " + this.getID() + " is already on route to charging.");
-			return;
-		}
-		
-		// Add a charging activity
-		ChargingStation cs = ContextCreator.getCityContext().findNearestChargingStation(this.getCurrentCoord(),
-				chargerType);
-		if(cs == null && chargerType == ChargingStation.L3) {
-			cs = ContextCreator.getCityContext().findNearestChargingStation(this.getCurrentCoord(),
-						ChargingStation.L2);
-		}
-		if(cs != null) {
-			this.onChargingRoute_ = true;
-			this.setState(Vehicle.CHARGING_TRIP);
-			this.addPlan(cs.getID(), cs.getClosestRoad(true), ContextCreator.getNextTick());
-			this.setNextPlan();
-			this.addPlan(current_dest_zone, current_dest_road, ContextCreator.getNextTick());
-			this.departure();
-			ContextCreator.logger.debug("Taxi " + this.getID() + " is on route to charging.");
-		}
-		else {
-			ContextCreator.logger.warn("Taxi " + this.getID() + " cannot find charging station at coordinate: " + this.getCurrentCoord());
-		}
+	public ChargingVehicleBehavior charging() {
+		return Behaviors.taxiCharging;
 	}
 	
 	// Parking at Zone z
@@ -464,7 +438,6 @@ public class ElectricTaxi extends ElectricVehicle {
 		Road idleRoad = idleRoadID >= 0 ? ContextCreator.getRoadContext().get(idleRoadID) : null;
 
 		ContextCreator.getVehicleContext().removeAvailableTaxiFromAllZones(this);
-		ContextCreator.getVehicleContext().removeRelocationTaxiFromAllZones(this);
 		this.setCurrentZone(z.getID());
 		this.setCurrentParkingRoad(-1);
 		this.cruisingTime_ = 0;
@@ -671,10 +644,8 @@ public class ElectricTaxi extends ElectricVehicle {
 				else { // charging or join the current zone
 					// Built-in charging trigger is bypassed when CHARGING is
 					// controlled by an external Control API.
-					if((this.batteryLevel <= lowerBatteryRechargeLevel_ || (GlobalVariables.PROACTIVE_CHARGING
-							&& this.batteryLevel <= higherBatteryRechargeLevel_ && z.hasEnoughTaxi(1)))
-							&& !GlobalVariables.CHARGING_CONTROLLED_BY_CONTROL_APIS) {
-						this.goCharging(ChargingStation.L3);
+					if (this.goChargingIfNeeded(() -> z.hasEnoughTaxi(1))) {
+						// On the way to a charger.
 					}
 					else if (this.shouldWaitForExternalDispatchControl()) {
 						this.becomeAvailableForExternalControl(z);
@@ -732,11 +703,8 @@ public class ElectricTaxi extends ElectricVehicle {
 				if (this.startQueuedPickupTrip(true)) {
 					// Continue with the queued assignment after the current cruise leg.
 				}
-				else if((this.batteryLevel <= lowerBatteryRechargeLevel_ || (GlobalVariables.PROACTIVE_CHARGING
-						&& this.batteryLevel <= higherBatteryRechargeLevel_ && z.hasEnoughTaxi(1)))
-						&& !GlobalVariables.CHARGING_CONTROLLED_BY_CONTROL_APIS) {
+				else if (this.goChargingIfNeeded(() -> z.hasEnoughTaxi(1))) {
 					ContextCreator.getVehicleContext().removeAvailableTaxi(this, z.getID());
-					this.goCharging(ChargingStation.L3);
 				}
 				else if (this.shouldWaitForExternalRepositioningControl()) {
 					this.becomeAvailableForExternalControl(z);
@@ -763,10 +731,8 @@ public class ElectricTaxi extends ElectricVehicle {
 				}
 				
 			}
-			else if (this.getState() == Vehicle.INACCESSIBLE_RELOCATION_TRIP || this.getState() == Vehicle.ACCESSIBLE_RELOCATION_TRIP) {
+			else if (this.getState() == Vehicle.INACCESSIBLE_RELOCATION_TRIP) {
 				SimulationEventJournal.record("relocationCompletion", this.getID(), null, z.getID());
-				if (this.getState() == Vehicle.ACCESSIBLE_RELOCATION_TRIP)
-					ContextCreator.getVehicleContext().removeRelocationTaxi(this);
 				z.removeFutureSupply();
 				if (this.hasReservedParkingAtDestination()) {
 					if (this.toBoardRequests.peek() != null) {
@@ -788,10 +754,8 @@ public class ElectricTaxi extends ElectricVehicle {
 				// Built-in charging trigger is bypassed when CHARGING is
 				// controlled by an external Control API. Parking/cruising at
 				// the end of a sim-initiated relocation trip remains sim-controlled.
-				if((this.batteryLevel <= lowerBatteryRechargeLevel_ || (GlobalVariables.PROACTIVE_CHARGING
-						&& this.batteryLevel <= higherBatteryRechargeLevel_ && z.hasEnoughTaxi(5)))
-						&& !GlobalVariables.CHARGING_CONTROLLED_BY_CONTROL_APIS) {
-					this.goCharging(ChargingStation.L3);
+				if (this.goChargingIfNeeded(() -> z.hasEnoughTaxi(5))) {
+					// On the way to a charger.
 				}
 				else if (this.shouldWaitForExternalRepositioningControl()) {
 					this.becomeAvailableForExternalControl(z);
@@ -824,18 +788,7 @@ public class ElectricTaxi extends ElectricVehicle {
 	
 	@Override
 	public void finishCharging(Integer chargerID, String chargerType) {
-		String formated_msg = ContextCreator.getCurrentTick() + "," + chargerID + "," + this.getID() + ","
-				+ this.getVehicleClass() + "," + chargerType + "," + this.chargingWaitingTime + ","
-				+ this.chargingTime + "," + this.initialChargingState + "\r\n";
-		if (ContextCreator.agg_logger != null) {
-			try {
-				ContextCreator.agg_logger.charger_logger.write(formated_msg);
-			} catch (IOException e) {
-				e.printStackTrace();
-			}
-		}
-		this.chargingWaitingTime = 0;
-		this.chargingTime = 0;
+		this.logCharging(chargerID, chargerType);
 
 		this.onChargingRoute_ = false;
 		if(this.getPlan().size() < 2) { // No where to go, head to the current Zone
@@ -844,14 +797,14 @@ public class ElectricTaxi extends ElectricVehicle {
 		
 		this.setNextPlan(); // Return to where it was before goCharging
 		
-		this.setState(Vehicle.INACCESSIBLE_RELOCATION_TRIP);
+		int before = this.getStateBeforeCharging();
+		boolean resumesPassengerTrip = before == Vehicle.OCCUPIED_TRIP && !this.onBoardRequests.isEmpty()
+				|| before == Vehicle.PICKUP_TRIP && !this.toBoardRequests.isEmpty();
+		this.setState(resumesPassengerTrip ? before : Vehicle.INACCESSIBLE_RELOCATION_TRIP);
 		this.departure(ContextCreator.getChargingStationContext().get(chargerID).getClosestRoad(false)); 
-		ContextCreator.getZoneContext().get(this.getDestID()).addFutureSupply();
-	}
-	
-	@Override
-	public int decideChargerType() {
-		return ChargingStation.L3;
+		if (!resumesPassengerTrip) { // A passenger trip already counts as future supply.
+			ContextCreator.getZoneContext().get(this.getDestID()).addFutureSupply();
+		}
 	}
 	
 	public int getCurrentZone() {

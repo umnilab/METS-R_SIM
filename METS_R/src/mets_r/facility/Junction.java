@@ -54,10 +54,6 @@ public class Junction {
 		return ID;
 	}
 
-	public void setID(int id) {
-		this.ID = id;
-	}
-	
 	public int getControlType() {
 		return this.controlType;
 	}
@@ -125,10 +121,6 @@ public class Junction {
 		Integer delayValue = downstreamDelays == null
 				? null : downstreamDelays.get(downStreamRoadID);
 		return delayValue == null ? 0 : delayValue.intValue();
-	}
-
-	public Map<Integer, Map<Integer, Integer>> getMandatoryStopDelay() {
-		return this.mandatoryStopDelay;
 	}
 
 	public void setMandatoryStopDelay(int upStreamRoadID, int downStreamRoadID,

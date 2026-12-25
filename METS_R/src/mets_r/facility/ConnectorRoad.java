@@ -347,21 +347,6 @@ public final class ConnectorRoad extends Road {
 		return false;
 	}
 
-	public static boolean sweptFootprintsOverlap(
-			double firstPreviousFrontX, double firstPreviousFrontY,
-			double firstCurrentFrontX, double firstCurrentFrontY,
-			double firstBearingDegrees, double firstLength, double firstWidth,
-			double secondPreviousFrontX, double secondPreviousFrontY,
-			double secondCurrentFrontX, double secondCurrentFrontY,
-			double secondBearingDegrees, double secondLength, double secondWidth) {
-		return sweptFootprintsOverlap(firstPreviousFrontX, firstPreviousFrontY,
-				firstBearingDegrees, firstCurrentFrontX, firstCurrentFrontY,
-				firstBearingDegrees, firstLength, firstWidth,
-				secondPreviousFrontX, secondPreviousFrontY, secondBearingDegrees,
-				secondCurrentFrontX, secondCurrentFrontY, secondBearingDegrees,
-				secondLength, secondWidth);
-	}
-
 	@Override
 	public synchronized void setControlType(int controlType) {
 		setControlTypeDirect(controlType);
@@ -730,10 +715,6 @@ public final class ConnectorRoad extends Road {
 		return result;
 	}
 
-	public MovementPriority getMovementPriority() {
-		return getMovementPriority(null, null);
-	}
-
 	private static MovementPriority moreRestrictive(MovementPriority first,
 			MovementPriority second) {
 		return movementPriorityRank(second) > movementPriorityRank(first)
@@ -887,7 +868,6 @@ public final class ConnectorRoad extends Road {
 		public List<String> getViaLaneIDs() { return this.viaLaneIDs; }
 		public List<String> getInternalEdgeIDs() { return this.internalEdgeIDs; }
 		public Map<String, String> getParameters() { return this.parameters; }
-		public String getParameter(String key) { return this.parameters.get(key); }
 		public String getDirection() { return this.direction; }
 		public String getState() { return this.state; }
 		public String getTrafficLightID() { return this.trafficLightID; }
@@ -1032,23 +1012,6 @@ public final class ConnectorRoad extends Road {
 		return result;
 	}
 
-	/**
-	 * Whether another vehicle still occupies the selected connector path. This
-	 * reads the live membership map directly so clearance lookahead does not need
-	 * to allocate a snapshot on the transition hot path.
-	 */
-	public boolean hasActiveVehicleOnPath(ConnectorPath path, Vehicle requester) {
-		if (path == null) return false;
-		for (Vehicle vehicle : this.activeVehicles.values()) {
-			if (vehicle != null && vehicle != requester
-					&& vehicle.getCurrentConnector() == this
-					&& vehicle.getCurrentConnectorPath() == path) {
-				return true;
-			}
-		}
-		return false;
-	}
-
 	@Override
 	protected Iterable<Vehicle> travelTimeObservationVehicles() {
 		return this.activeVehicles.values();
@@ -1133,13 +1096,6 @@ public final class ConnectorRoad extends Road {
 		if (roadContext != null) roadContext.markConnectorTravelTimeDirty(this);
 	}
 
-	List<ConnectorVehicleState> getVehicleStatesSnapshot() {
-		ArrayList<ConnectorVehicleState> result =
-				new ArrayList<ConnectorVehicleState>(this.vehicleStates.values());
-		result.sort(Comparator.comparingInt(ConnectorVehicleState::getVehicleID));
-		return result;
-	}
-
 	@Override
 	public int getVehicleNum() {
 		int count = 0;
@@ -1215,7 +1171,6 @@ public final class ConnectorRoad extends Road {
 		}
 
 		Vehicle getVehicle() { return this.vehicle; }
-		ConnectorRoad getConnector() { return this.connector; }
 		int getVehicleID() { return this.vehicleID; }
 		int getTick() { return this.tick; }
 		double getPreviousLongitude() { return this.previousLongitude; }
@@ -1224,7 +1179,6 @@ public final class ConnectorRoad extends Road {
 		double getLongitude() { return this.longitude; }
 		double getLatitude() { return this.latitude; }
 		double getBearing() { return this.bearing; }
-		double getSpeed() { return this.speed; }
 		double getLength() { return this.length; }
 	}
 }

@@ -15,6 +15,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import org.locationtech.jts.geom.Coordinate;
 import mets_r.*;
+import mets_r.behavior.Behaviors;
 import mets_r.data.input.BackgroundTraffic;
 import mets_r.mobility.ElectricBus;
 import mets_r.mobility.ElectricTaxi;
@@ -239,6 +240,10 @@ public class Road {
 	/* New step function using node based routing */
 	// @ScheduledMethod(start=1, priority=1, duration=1)
 	// Scheduling step
+	public static String label(Road road) {
+		return road == null ? "null" : road.getOrigID() + "(" + road.getID() + ")";
+	}
+
 	public void stepPart1() {
 		if (ContextCreator.getRoadContext().get(this.getID()) != this) return;
 
@@ -248,7 +253,6 @@ public class Road {
 		/* Log all vehicle states */
 		Vehicle currentVehicle = this.firstVehicle();
 		this.prevFirstVehicle = currentVehicle;
-		if (this.prevFirstVehicle != null) this.prevFirstVehicle.recordPrevState();
 		boolean shouldReportStatus = GlobalVariables.V2X;
 		boolean shouldRecordSnapshot = ContextCreator.dataCollector != null
 				&& tickcount % GlobalVariables.JSON_TICKS_BETWEEN_TWO_RECORDS == 0;
@@ -328,15 +332,7 @@ public class Road {
 		/* Vehicle decision uses three-phase approach to avoid stale acceleration after lane changes */
 		if (getControlType() != Road.COSIM && firstVehicle_ != null) {
 
-			boolean usesLaneChangeAdvice = "LC2013".equals(GlobalVariables.LANE_CHANGING_MODEL);
-			if (usesLaneChangeAdvice) {
-				currentVehicle = this.firstVehicle();
-				while (currentVehicle != null) {
-					Vehicle nextVehicle = currentVehicle.macroTrailing();
-					currentVehicle.resetLaneChangeRuntimeState();
-					currentVehicle = nextVehicle;
-				}
-			}
+			Behaviors.laneChanging.prepare(this);
 
 			// Phase 1: lane-changing decisions for all vehicles
 			currentVehicle = this.firstVehicle();
@@ -647,10 +643,6 @@ public class Road {
 		this._canBeDest = b;
 	}
 
-	public boolean hasUsableDepartureGeometry() {
-		return this.hasUsableDepartureGeometry;
-	}
-
 	public void setHasUsableDepartureGeometry(boolean usable) {
 		this.hasUsableDepartureGeometry = usable;
 	}
@@ -687,10 +679,6 @@ public class Road {
 		return firstVehicle_;
 	}
 	
-	public Vehicle prevFirstVehicle() {
-		return this.prevFirstVehicle;
-	}
-
 	public Vehicle lastVehicle() {
 		return lastVehicle_;
 	}
@@ -798,13 +786,6 @@ public class Road {
 		return new ArrayList<Vehicle>(vehiclesByID.values());
 	}
 
-	public synchronized int getLaneChangeReservationCount() {
-		int count = 0;
-		for (TreeMap<Integer, Vehicle> laneReservations : this.laneChangeReservations.values()) {
-			count += laneReservations.size();
-		}
-		return count;
-	}
 	public boolean isNativeReleaseInProgress() {
 		return this.nativeReleaseInProgress;
 	}
@@ -870,13 +851,6 @@ public class Road {
 		return this.parked_num.get();
 	}
 
-	public void setParkedNum(int parkedNum) {
-		int newParkedNum = Math.max(0, parkedNum);
-		if (this.parked_num.getAndSet(newParkedNum) != newParkedNum) {
-			this.markParkingStateChanged();
-		}
-	}
-
 	public boolean hasParkingSpace() {
 		int capacity = this.parking_capacity;
 		return capacity == -1 || this.parked_num.get() < capacity;
@@ -892,10 +866,6 @@ public class Road {
 				return true;
 			}
 		}
-	}
-
-	public boolean addOneParkedVehicle() {
-		return this.tryAddParkedVehicle();
 	}
 
 	public void removeOneParkedVehicle() {
@@ -923,15 +893,6 @@ public class Road {
 			if (lane.nVehicles() > 0) return true;
 		}
 		return false;
-	}
-
-	public void restoreRuntimeState(double restoredTravelTime, double restoredSpeedLimit,
-			double restoredCurrentEnergy, double restoredTotalEnergy, int restoredCurrentFlow,
-			int restoredTotalFlow, int restoredPrevFlow, int restoredControlType,
-			int restoredParkingCapacity, int restoredParkedNum) {
-		restoreRuntimeState(restoredTravelTime, restoredSpeedLimit, restoredCurrentEnergy,
-				restoredTotalEnergy, restoredCurrentFlow, restoredTotalFlow, restoredPrevFlow,
-				restoredControlType, restoredParkingCapacity, restoredParkedNum, -1);
 	}
 
 	public void restoreRuntimeState(double restoredTravelTime, double restoredSpeedLimit,
@@ -989,21 +950,6 @@ public class Road {
 		this.prevParkingCapacity = this.parking_capacity;
 		this.prevParkedNum = this.parked_num.get();
 		this.parkingStateDirty = true;
-	}
-
-	/** Restore the optional travel-time estimator state saved by newer snapshots. */
-	public synchronized void restoreTravelTimeEstimatorState(double restoredCompletedMean,
-			double restoredCompletedVariance, double restoredEffectiveSampleCount,
-			int restoredLastSampleTick, int restoredLastUpdateTick,
-			double restoredConfidence, int restoredLiveVehicleCount,
-			int restoredLiveStoppedCount, double restoredLiveLowerBound,
-			double restoredLiveMeanSpeed, double restoredPendingSum,
-			double restoredPendingSquareSum, int restoredPendingCount) {
-		restoreTravelTimeEstimatorState(restoredCompletedMean, restoredCompletedVariance,
-				restoredEffectiveSampleCount, restoredLastSampleTick, restoredLastUpdateTick,
-				restoredConfidence, restoredLiveVehicleCount, restoredLiveStoppedCount,
-				restoredLiveLowerBound, restoredLiveMeanSpeed, restoredPendingSum,
-				restoredPendingSquareSum, restoredPendingCount, Double.NaN, null, null);
 	}
 
 	/** Restore estimator version 2, including the ETA percentile distribution. */
@@ -1069,10 +1015,6 @@ public class Road {
 		this.nShadowVehicles.incrementAndGet();
 	}
 
-	public void resetShadowVehicleNum() {
-		this.nShadowVehicles.set(0);
-	}
-
 	public void decreaseShadowVehicleNum() {
 		int val = this.nShadowVehicles.decrementAndGet();
 		if (val < 0)
@@ -1085,10 +1027,6 @@ public class Road {
 
 	public void incrementFutureRoutingVehNum() {
 		this.nFutureRoutingVehicles.incrementAndGet();
-	}
-
-	public void resetFutureRountingVehNum() {
-		this.nFutureRoutingVehicles.set(0);
 	}
 
 	public void decreaseFutureRoutingVehNum() {
@@ -1987,19 +1925,6 @@ public class Road {
 		return firstLane;
 	}
 
-	public void printRoadInfo() {
-		ContextCreator.logger.info("Road: " + this.getID() + " has lanes from right (SUMO 0) to left as follow: ");
-		for (int i = 0; i < this.lanes.size(); i++) {
-			ContextCreator.logger.info("Lane ID: {}", this.lanes.get(i).getID());
-		}
-	}
-
-	public void printRoadCoordinate() {
-		ContextCreator.logger.info("Coordinate of road: " + this.getID());
-		ContextCreator.logger.info("Starting point: " + this.getStartCoord());
-		ContextCreator.logger.info("Ending point: " + this.getEndCoord());
-	}
-
 	/**
 	 * Set the physical target speed and its corresponding free-flow routing cost.
 	 *
@@ -2427,12 +2352,6 @@ public class Road {
 	/** Connector override marks completed observations for event-driven refresh. */
 	protected void onTravelTimeObservationRecorded() {
 		// Physical roads are already refreshed by the fixed network schedule.
-	}
-
-	/** Compatibility entry point for callers that record before changing roads. */
-	public boolean recordTravelTime(Vehicle v) {
-		if (v == null) return false;
-		return recordTravelTime(v, v.getRoadTraversalEpoch(), v.getLinkTravelTime());
 	}
 
 	public int getNeighboringZone(boolean goDest) {

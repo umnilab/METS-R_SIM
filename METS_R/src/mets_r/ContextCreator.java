@@ -1,6 +1,5 @@
 package mets_r;
 
-import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.Random;
 import java.util.concurrent.Callable;
@@ -15,6 +14,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import mets_r.behavior.Behaviors;
 import mets_r.routing.RoadEdge;
 import mets_r.routing.SimWeightedGraph;
 import mets_r.runtime.ModelContext;
@@ -389,6 +389,8 @@ public class ContextCreator {
 		GlobalVariables.validateNetworkConfiguration();
 		if (ownerThread != null) throw new IllegalStateException("Use reset to restart a running simulation");
 		start_time = System.currentTimeMillis();
+		// Using the models here lets an unknown name in Data.properties stop the run before anything starts.
+		logger.info("Driver models: " + Behaviors.carFollowing.name() + " and " + Behaviors.laneChanging.name());
 		mainContext = context;
 		ownerThread = Thread.currentThread();
 		// Opening files and starting workers here lets main unwind a partial
@@ -967,19 +969,6 @@ public class ContextCreator {
 		return ContextCreator.agentID++;
 	}
 
-	public static double convertToMeters(double dist) {
-		// One arc minute is one nautical mile, exactly 1852 metres.
-		return dist * 60 * 1852;
-	}
-
-	public static double sumOfArray(ArrayList<Double> arrayList, int n) {
-		double res = 0d;
-		for(int i = 0; i <= n; i++) {
-			res += arrayList.get(i);
-		}
-		return res;
-	}
-
 	public static VehicleContext getVehicleContext() {
 		return (VehicleContext) mainContext.findContext("VehicleContext");
 	}
@@ -1038,10 +1027,6 @@ public class ContextCreator {
 
 	public static Geography<Junction> getJunctionGeography() {
 		return getJunctionContext().getGeography();
-	}
-
-	public static DataCollectionContext getDataCollectionContext() {
-		return (DataCollectionContext) mainContext.findContext("DataCollectionContext");
 	}
 
 	public static int getCurrentTick() {

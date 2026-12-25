@@ -1648,84 +1648,39 @@ public class CityContext extends ModelContext<Object> {
 		return this.edgeRoadID_KeyEdge.get(edge);
 	}
 
-	public RoadEdge<Node> getEdgeFromIDNum(int id) {
-		return this.edgeIDEdge_KeyID.get(id);
+	// Swap between L2 and DCFC when the network has none of the requested type; -1 when neither exists.
+	private static int availableChargerType(int chargerType) {
+		var stations = ContextCreator.getChargingStationContext();
+		if (stations.hasCharger(chargerType)) return chargerType;
+		int other = chargerType == ChargingStation.L2 ? ChargingStation.L3
+				: chargerType == ChargingStation.L3 ? ChargingStation.L2 : -1;
+		return other >= 0 && stations.hasCharger(other) ? other : -1;
 	}
-	
+
 	// Return the cheapest charging station, no matter whether they are full or not
 	public ChargingStation findCheapestChargingStation(Coordinate coord, int chargerType) {
-		if(ContextCreator.getChargingStationContext().numCharger(chargerType) == 0){ // No such charger
-			switch(chargerType) {
-			  case ChargingStation.L2:
-				  if(ContextCreator.getChargingStationContext().numCharger(ChargingStation.L3) > 0){
-					  chargerType = ChargingStation.L3;
-					  break;
-				  }
-			  case ChargingStation.L3:
-				  if(ContextCreator.getChargingStationContext().numCharger(ChargingStation.L2) > 0){
-					  chargerType = ChargingStation.L2;
-					  break;
-				  }
-			  default:
-				  ContextCreator.logger.error("No charging station with type " + chargerType +" (0-L2, 1-DCFC, 2-BUS)");
-				  return null;
-			}
-		}
+		chargerType = availableChargerType(chargerType);
+		if (chargerType < 0) return null;
 		GeometryFactory geomFac = new GeometryFactory();
 		Geography<ChargingStation> csGeography = ContextCreator.getChargingStationGeography();
 		// Use a buffer for efficiency
 		Point point = geomFac.createPoint(coord);
 		double searchBuffer = 5 * GlobalVariables.SEARCHING_BUFFER; // Beyond this range is considered unreachable
 		Geometry buffer = point.buffer(searchBuffer);
-		ChargingStation cheapestChargingStation = null;
-		double minPrice = Double.MAX_VALUE;
-		// 1. Gather the raw, unordered results
-		List<ChargingStation> unorderedChargingStations = new ArrayList<>();
-		for (ChargingStation cs2 : csGeography.getObjectsWithin(buffer.getEnvelopeInternal(), ChargingStation.class)) {
-			unorderedChargingStations.add(cs2);
-		}
-
-		// 2. Sort the results deterministically by ID
-		unorderedChargingStations.sort((a, b) -> Integer.compare(a.getID(), b.getID()));
-
-		// 3. Process the sorted list
-		for (ChargingStation cs : unorderedChargingStations) {
-			if (isUsableChargingStation(cs, chargerType, true)) {
-				double thisPrice = cs.getPrice(chargerType);
-				if(cheapestChargingStation == null || thisPrice < minPrice
-						|| (thisPrice == minPrice && cs.getID() < cheapestChargingStation.getID())) {
-					minPrice = thisPrice;
-					cheapestChargingStation = cs;
-				}
-			}
-		}
+		ChargingStation cheapestChargingStation = findChargingStationIn(
+				csGeography.getObjectsWithin(buffer.getEnvelopeInternal(), ChargingStation.class),
+				coord, chargerType, true, true);
 		if (cheapestChargingStation == null) {
-			cheapestChargingStation = findCheapestChargingStationIn(
-					ContextCreator.getChargingStationContext().getAll(), chargerType, true);
+			cheapestChargingStation = findChargingStationIn(
+					ContextCreator.getChargingStationContext().getAll(), coord, chargerType, true, true);
 		}
 		return cheapestChargingStation;
 	}
 
 	// Return the closest charging station which has available chargers with specified charger type from the current location
 	public ChargingStation findNearestChargingStation(Coordinate coord, int chargerType) {
-		if(ContextCreator.getChargingStationContext().numCharger(chargerType) == 0){ // No such charger
-			switch(chargerType) {
-			  case ChargingStation.L2:
-				  if(ContextCreator.getChargingStationContext().numCharger(ChargingStation.L3) > 0){
-					  chargerType = ChargingStation.L3;
-					  break;
-				  }
-			  case ChargingStation.L3:
-				  if(ContextCreator.getChargingStationContext().numCharger(ChargingStation.L2) > 0){
-					  chargerType = ChargingStation.L2;
-					  break;
-				  }
-			  default:
-				  ContextCreator.logger.error("No charging station with type " + chargerType +" (0-L2, 1-DCFC, 2-BUS)");
-				  return null;
-			}
-		}
-
+		chargerType = availableChargerType(chargerType);
+		if (chargerType < 0) return null;
 		GeometryFactory geomFac = new GeometryFactory();
 		Geography<ChargingStation> csGeography = ContextCreator.getChargingStationGeography();
 		// Use a buffer for efficiency
@@ -1735,21 +1690,21 @@ public class CityContext extends ModelContext<Object> {
 		ChargingStation nearestChargingStation = null;
 		int num_tried = 0;
 		while (nearestChargingStation == null && num_tried < 5) {
-			nearestChargingStation = findNearestChargingStationIn(
+			nearestChargingStation = findChargingStationIn(
 					csGeography.getObjectsWithin(buffer.getEnvelopeInternal(), ChargingStation.class),
-					coord, chargerType, true);
+					coord, chargerType, true, false);
 			num_tried += 1;
 			searchBuffer *= 2;
 			buffer = point.buffer(searchBuffer);
 		}
 		
 		if (nearestChargingStation == null) {
-			nearestChargingStation = findNearestChargingStationIn(
-					ContextCreator.getChargingStationContext().getAll(), coord, chargerType, true);
+			nearestChargingStation = findChargingStationIn(
+					ContextCreator.getChargingStationContext().getAll(), coord, chargerType, true, false);
 		}
 		if (nearestChargingStation == null) { // Cannot find instant available charger, go the closest one and wait there
-			nearestChargingStation = findNearestChargingStationIn(
-					ContextCreator.getChargingStationContext().getAll(), coord, chargerType, false);
+			nearestChargingStation = findChargingStationIn(
+					ContextCreator.getChargingStationContext().getAll(), coord, chargerType, false, false);
 		}
 		if (nearestChargingStation == null) {
 			ContextCreator.logger.error(
@@ -1759,39 +1714,24 @@ public class CityContext extends ModelContext<Object> {
 		return nearestChargingStation;
 	}
 
-	private ChargingStation findCheapestChargingStationIn(Iterable<ChargingStation> chargingStations,
-			int chargerType, boolean requireCapacity) {
-		List<ChargingStation> orderedChargingStations = sortedChargingStations(chargingStations);
-		ChargingStation cheapestChargingStation = null;
+	/** The cheapest usable station if prices count, otherwise the nearest. Distance settles equal prices, then the lower ID. */
+	private ChargingStation findChargingStationIn(Iterable<ChargingStation> chargingStations, Coordinate coord,
+			int chargerType, boolean requireCapacity, boolean pricesCount) {
+		ChargingStation best = null;
 		double minPrice = Double.MAX_VALUE;
-		for (ChargingStation cs : orderedChargingStations) {
-			if (!isUsableChargingStation(cs, chargerType, requireCapacity)) continue;
-			double thisPrice = cs.getPrice(chargerType);
-			if (cheapestChargingStation == null || thisPrice < minPrice
-					|| (thisPrice == minPrice && cs.getID() < cheapestChargingStation.getID())) {
-				minPrice = thisPrice;
-				cheapestChargingStation = cs;
-			}
-		}
-		return cheapestChargingStation;
-	}
-
-	private ChargingStation findNearestChargingStationIn(Iterable<ChargingStation> chargingStations,
-			Coordinate coord, int chargerType, boolean requireCapacity) {
-		List<ChargingStation> orderedChargingStations = sortedChargingStations(chargingStations);
-		ChargingStation nearestChargingStation = null;
 		double minDist = Double.MAX_VALUE;
-		for (ChargingStation cs : orderedChargingStations) {
+		for (ChargingStation cs : sortedChargingStations(chargingStations)) {
 			if (!isUsableChargingStation(cs, chargerType, requireCapacity)) continue;
+			double thisPrice = pricesCount ? cs.getPrice(chargerType) : 0.0;
 			double thisDist = this.getDistance(coord, cs.getCoord());
 			if (Double.isNaN(thisDist) || Double.isInfinite(thisDist)) continue;
-			if (nearestChargingStation == null || thisDist < minDist
-					|| (thisDist == minDist && cs.getID() < nearestChargingStation.getID())) {
+			if (best == null || thisPrice < minPrice || (thisPrice == minPrice && thisDist < minDist)) {
+				minPrice = thisPrice;
 				minDist = thisDist;
-				nearestChargingStation = cs;
+				best = cs;
 			}
 		}
-		return nearestChargingStation;
+		return best;
 	}
 
 	private List<ChargingStation> sortedChargingStations(Iterable<ChargingStation> chargingStations) {
@@ -1905,11 +1845,6 @@ public class CityContext extends ModelContext<Object> {
 		return findRoadAtCoordinates(coord, toDest, null);
 	}
 
-	public Road findRoadBetweenNodeIDs(int node1, int node2) {
-		HashMap<Integer, Road> roadsByTarget = this.nodeIDRoad_KeyNodeID.get(node1);
-		return roadsByTarget == null ? null : roadsByTarget.get(node2);
-	}
-	
 	public Road findRoadWithOrigID(String origID) {
 		Integer roadID = this.origRoadID_RoadID.get(origID);
 		return roadID == null ? null : ContextCreator.getRoadContext().get(roadID);
@@ -1922,7 +1857,4 @@ public class CityContext extends ModelContext<Object> {
 		return Math.atan2(dy, dx);
 	}
 
-	public static double squaredEuclideanDistance(Coordinate p0, Coordinate p1) {
-		return (p0.x - p1.x) * (p0.x - p1.x) + (p0.y - p1.y) * (p0.y - p1.y);
-	}
 }

@@ -2,6 +2,9 @@ package mets_r.mobility;
 
 import org.locationtech.jts.geom.Coordinate;
 
+import mets_r.behavior.Behaviors;
+import mets_r.behavior.LaneChangingBehavior;
+import mets_r.behavior.lanechanging.LaneChangeState;
 import mets_r.ContextCreator;
 import mets_r.GlobalVariables;
 import mets_r.data.input.SumoXML;
@@ -25,7 +28,6 @@ import java.util.concurrent.atomic.DoubleAccumulator;
 
 import org.geotools.geometry.jts.JTS;
 import org.geotools.referencing.GeodeticCalculator;
-import org.geotools.api.referencing.operation.MathTransform;
 import org.geotools.api.referencing.operation.TransformException;
 
 /**
@@ -123,26 +125,16 @@ public class Vehicle {
 	public final static int CHARGING_TRIP = 4;
 	public final static int CRUISING_TRIP = 5;
 	public final static int PICKUP_TRIP = 6;
-	public final static int ACCESSIBLE_RELOCATION_TRIP = 7; // Vehicles are available to the zone that they travel through
-	public final static int PRIVATE_TRIP = 8;
+	public final static int PRIVATE_TRIP = 8; // 7 is retired
 	
 	public final static int NONE_OF_THE_ABOVE = -1;
-	private static final int LC_REASON_STRATEGIC = 1;
-	private static final int LC_REASON_COOPERATIVE = 2;
-	private static final int LC_REASON_SPEED_GAIN = 3;
-	private static final int LC_REASON_KEEP_RIGHT = 4;
-	private static final int LC_REASON_REGULATORY = 5;
 	private static final double COINCIDENT_WAYPOINT_TOLERANCE_METERS = 0.001;
 	private static final double AUTHORITATIVE_LANE_ENDPOINT_TOLERANCE_METERS = 0.05;
-	private static final double COSIM_LANE_OBSERVATION_DOWNSTREAM_TOLERANCE_METERS = 5.0;
-	// OpenDRIVE and SUMO lane centerlines are generated independently and may
-	// differ slightly even when their lane mapping is topologically exact.
-	private static final double COSIM_LANE_OBSERVATION_MAP_SLACK_METERS = 0.75;
 	private static final double MANDATORY_LANE_CHANGE_THRESHOLD_BUFFER_METERS = 0.1;
 	private static final int RECOVERY_LOOP_LOOKAHEAD_ROADS = 4;
 	private static final double STOP_LINE_WAIT_DISTANCE_METERS = 1.0;
 	/* Constants */
-	private static final double GRAVITY = 9.81; // m/sÂ², used for grade resistance
+	public static final double GRAVITY = 9.81; // m/sÂ², used for grade resistance
 	
 	/* Private variables that are not visible to descendant classes */
 	private Road destRoad_;
@@ -174,7 +166,6 @@ public class Vehicle {
 	private boolean accDecided_;
 	private double bearing_;
 	private double desiredSpeed_; // in meter/sec
-	private int regime_;
 	private double maxAcceleration_; // in meter/sec2
 	private double normalDeceleration_; // in meter/sec2
 	private double maxDeceleration_; // in meter/sec2
@@ -200,10 +191,6 @@ public class Vehicle {
 	/* Used only when rebinding a vehicle within the same connector segment. */
 	private boolean preserveConnectorMembershipOnLaneDetach;
 	
-	private double prevDistance;
-	private double prevSpeed;
-	private Road prevRoad_;
-	private Road prevNextRoad_;
 	
 	// Speed snapshot taken at the start of each move() tick, used to keep
 	// the speed unchanged within the tick a vehicle transitions onto a
@@ -224,14 +211,8 @@ public class Vehicle {
 	private Vehicle macroLeading_; // Leading vehicle on the road (with all lanes combined)
 	private Vehicle macroTrailing_; // Trailing vehicle on the road (with all lanes combined)
 	
-	// Variables for lane changing model
-	private boolean nosingFlag;// If a vehicle in MLC and it can't find gap acceptance then nosing is true.
-	private boolean yieldingFlag; // The vehicle need to yield if true
-	private double lcAccelerationAdvice_;
-	private double lcSpeedGainProbabilityLeft_;
-	private double lcSpeedGainProbabilityRight_;
-	private double lcKeepRightProbability_;
-	private int lcBlockedTicks_;
+	/** Working memory of the lane-changing behavior. */
+	public final LaneChangeState laneChange = new LaneChangeState();
 	private double wiedemann74Ax_;
 	private double wiedemann74Z_;
 	private double wiedemann99Z_;
@@ -355,14 +336,7 @@ public class Vehicle {
 		this.accRate_ = 0;
 		this.lane = null;
 		this.setNextLaneTarget(null);
-		this.nosingFlag = false;
-		this.yieldingFlag = false;
 		this.clearLaneChangeManeuverFields();
-		this.resetLaneChangeRuntimeState();
-		this.lcSpeedGainProbabilityLeft_ = 0;
-		this.lcSpeedGainProbabilityRight_ = 0;
-		this.lcKeepRightProbability_ = 0;
-		this.lcBlockedTicks_ = 0;
 		this.initializeWiedemannDriverState();
 		this.macroLeading_ = null;
 		this.macroTrailing_ = null;
@@ -391,17 +365,6 @@ public class Vehicle {
 		
 		// Start with parking
 		this.setState(Vehicle.PARKING);
-	}
-
-	/**
-	 * This is a constructor of the Vehicle class with customized parameters, used for define special vehicles like bus
-	 * @param maximumAcceleration maximum acceleration of this vehicle
-	 * @param maximumDeceleration minimum deceleration of this vehicle
-	 * @param vClass Vehicle type
-	 */
-	public Vehicle(double maximumAcceleration, double maximumDeceleration, int vClass, int vSensor) {
-		this(maximumAcceleration, maximumDeceleration, vClass, vSensor,
-				GlobalVariables.DEFAULT_VEHICLE_LENGTH);
 	}
 
 	public Vehicle(double maximumAcceleration, double maximumDeceleration,
@@ -522,16 +485,6 @@ public class Vehicle {
 		this.activityPlan.remove(0); // Remove current schedule
 	}
 	
-	public void setNextPlan(int delay) { // departure time is right away after a specific delay 
-		Plan next = this.activityPlan.get(1);
-		this.originID = this.destinationID;
-		this.destinationID = next.getDestZoneID();
-		this.deptime = Math.max((int) next.getDepartureTime(), ContextCreator.getCurrentTick() + delay);
-		this.destRoad_ = ContextCreator.getRoadContext().get(next.getDestRoadID());
-		this.atOrigin = true; // The vehicle will be rerouted to the new target when enters a new link.
-		this.activityPlan.remove(0); // Remove current schedule
-	}
-	
 	/**
 	 * Initialize the vehicle state 
 	 */
@@ -547,30 +500,6 @@ public class Vehicle {
 		this.setNextPlan(); // This will set the origin to the loc_id
 	}
 	
-	/**
-	 * Modify the current destination zone and location of the vehicle
-	 * @param dest_id Target zone ID
-	 * @param dest_road Target road
-	 * @return
-	 */
-	public boolean modifyPlan(int dest_id, Road road) {
-		if(this.isOnRoad()) {
-			if(this.activityPlan.size() > 1) {
-				ContextCreator.logger.error("Something went wrong, cannot modify the vehicle with multiple plans");
-			}
-			this.activityPlan.clear();
-			this.addPlan(dest_id, road.getID(), ContextCreator.getNextTick());
-			this.destinationID = dest_id;
-			this.destRoad_ = road;
-			// Reroute it
-			this.rerouteAndSetNextRoad();
-			return true;
-		}
-		else {
-			return false;
-		}
-	}
-
 	/** 
 	 * Vehicle enters the road, success when any lane on the road has enough space
 	 * @param The road that the vehicle enter
@@ -848,25 +777,25 @@ public class Vehicle {
 		}
 		if (isDeparturableRoad(this.lastDeparturableRoad_)) {
 //			ContextCreator.logger.warn("Vehicle " + this.getID() + " is on non-departurable road "
-//					+ roadLabel(this.road) + "; departing from last departurable road "
-//					+ roadLabel(this.lastDeparturableRoad_) + ".");
+//					+ Road.label(this.road) + "; departing from last departurable road "
+//					+ Road.label(this.lastDeparturableRoad_) + ".");
 			return this.lastDeparturableRoad_;
 		}
 		if (isDeparturableRoad(requestedRoad)) {
 //			ContextCreator.logger.warn("Vehicle " + this.getID() + " is on non-departurable road "
-//					+ roadLabel(this.road) + " and has no cached departurable road; using requested road "
-//					+ roadLabel(requestedRoad) + ".");
+//					+ Road.label(this.road) + " and has no cached departurable road; using requested road "
+//					+ Road.label(requestedRoad) + ".");
 			return requestedRoad;
 		}
 		Road fallbackRoad = this.departurableFallbackRoad(this.road);
 		if (fallbackRoad != null) {
 //			ContextCreator.logger.warn("Vehicle " + this.getID() + " is on non-departurable road "
-//					+ roadLabel(this.road) + "; using nearby departurable road "
-//					+ roadLabel(fallbackRoad) + ".");
+//					+ Road.label(this.road) + "; using nearby departurable road "
+//					+ Road.label(fallbackRoad) + ".");
 			return fallbackRoad;
 		}
 		ContextCreator.logger.warn("Vehicle " + this.getID() + " is departing from non-departurable road "
-				+ roadLabel(this.road) + " and has no viable fallback road.");
+				+ Road.label(this.road) + " and has no viable fallback road.");
 		return null;
 	}
 
@@ -876,20 +805,20 @@ public class Vehicle {
 		}
 		if (isDeparturableRoad(this.lastDeparturableRoad_)) {
 			ContextCreator.logger.warn("Vehicle " + this.getID() + " requested departure road "
-					+ roadLabel(requestedRoad) + " is not departurable; using last departurable road "
-					+ roadLabel(this.lastDeparturableRoad_) + ".");
+					+ Road.label(requestedRoad) + " is not departurable; using last departurable road "
+					+ Road.label(this.lastDeparturableRoad_) + ".");
 			return this.lastDeparturableRoad_;
 		}
 		Road fallbackRoad = this.departurableFallbackRoad(requestedRoad);
 		if (fallbackRoad != null) {
 			ContextCreator.logger.warn("Vehicle " + this.getID() + " requested departure road "
-					+ roadLabel(requestedRoad) + " is not departurable; using nearby departurable road "
-					+ roadLabel(fallbackRoad) + ".");
+					+ Road.label(requestedRoad) + " is not departurable; using nearby departurable road "
+					+ Road.label(fallbackRoad) + ".");
 			return fallbackRoad;
 		}
 		if (requestedRoad != null) {
 			ContextCreator.logger.warn("Vehicle " + this.getID() + " requested departure road "
-					+ roadLabel(requestedRoad) + " is not departurable and no viable fallback road is available.");
+					+ Road.label(requestedRoad) + " is not departurable and no viable fallback road is available.");
 		}
 		return null;
 	}
@@ -1108,11 +1037,6 @@ public class Vehicle {
 		return first == second || (first != null && second != null && first.getID() == second.getID());
 	}
 
-	private String roadLabel(Road road) {
-		if (road == null) return "null";
-		return road.getOrigID() + "(" + road.getID() + ")";
-	}
-
 	private String laneLabel(Lane lane) {
 		if (lane == null) return "null";
 		return lane.getOrigID() + "(" + lane.getID() + ")";
@@ -1148,7 +1072,7 @@ public class Vehicle {
 		return vehicle.getID()
 				+ ":class=" + vehicle.getVehicleClass()
 				+ ":state=" + vehicle.getState()
-				+ ":road=" + roadLabel(vehicle.getRoad())
+				+ ":road=" + Road.label(vehicle.getRoad())
 				+ ":lane=" + laneLabel(vehicle.getLane())
 				+ ":dist=" + formatDebugDouble(vehicle.getDistanceToNextJunction())
 				+ ":speed=" + formatDebugDouble(vehicle.currentSpeed_)
@@ -1172,13 +1096,13 @@ public class Vehicle {
 				.append(" reason=").append(reason)
 				.append(" originZone=").append(this.originID)
 				.append(" destZone=").append(this.destinationID)
-				.append(" currentRoad=").append(roadLabel(this.road))
+				.append(" currentRoad=").append(Road.label(this.road))
 				.append(" currentLane=").append(laneLabel(this.getLane()))
 				.append(" distToJunction=").append(formatDebugDouble(this.distance_))
 				.append(" speed=").append(formatDebugDouble(this.currentSpeed_))
-				.append(" nextRoad=").append(roadLabel(this.nextRoad_))
+				.append(" nextRoad=").append(Road.label(this.nextRoad_))
 				.append(" nextLane=").append(laneLabel(targetLane))
-				.append(" destRoad=").append(roadLabel(this.destRoad_))
+				.append(" destRoad=").append(Road.label(this.destRoad_))
 				.append(" pathSize=").append(this.roadPath == null ? -1 : this.roadPath.size())
 				.append(" junction=").append(junction == null ? "null" : junction.getID())
 				.append(" controlType=").append(junction == null ? "null" : junction.getControlType())
@@ -1275,15 +1199,15 @@ public class Vehicle {
 		Road fallbackRoad = departurableFallbackRoad();
 		if (fallbackRoad == null) {
 			ContextCreator.logger.warn(source + ": vehicle " + this.getID()
-					+ " is on non-departurable road " + roadLabel(this.road)
+					+ " is on non-departurable road " + Road.label(this.road)
 					+ " and has no departurable fallback road; skipping reroute.");
 			this.roadPath = null;
 			this.nextRoad_ = null;
 			return true;
 		}
 		ContextCreator.logger.warn(source + ": vehicle " + this.getID()
-				+ " is on non-departurable road " + roadLabel(this.road)
-				+ "; requeueing departure from " + roadLabel(fallbackRoad) + ".");
+				+ " is on non-departurable road " + Road.label(this.road)
+				+ "; requeueing departure from " + Road.label(fallbackRoad) + ".");
 		this.originRoad_ = fallbackRoad;
 		queueDepartureFromRoad(fallbackRoad);
 		return true;
@@ -1493,47 +1417,6 @@ public class Vehicle {
 	}
 
 	/**
-	 * Replace an unreachable route-prepared next lane with a lane on the same
-	 * planned road which is directly reachable from the vehicle's actual lane.
-	 * This method never changes {@code nextRoad_}, {@code roadPath}, or the
-	 * destination.
-	 *
-	 * @return the retained or adjusted next lane, or {@code null} when no direct
-	 *         successor exists on the planned target road
-	 */
-	public synchronized Lane adjustNextLaneToDirectSuccessor(Road plannedTargetRoad) {
-		if (this.road == null || this.getLane() == null
-				|| plannedTargetRoad == null || this.nextRoad_ == null
-				|| this.nextRoad_.getID() != plannedTargetRoad.getID()) {
-			return null;
-		}
-		if (this.getNextLane() != null && this.getNextLane().getRoad() == plannedTargetRoad
-				&& this.getLane().getDownStreamLanes().contains(this.getNextLane().getID())) {
-			return this.getNextLane();
-		}
-
-		ArrayList<Lane> directSuccessors = new ArrayList<Lane>();
-		for (Integer laneID : this.getLane().getDownStreamLanes()) {
-			if (laneID == null) continue;
-			Lane candidate = ContextCreator.getLaneContext().get(laneID);
-			if (candidate != null && candidate.getRoad() == plannedTargetRoad
-					&& !directSuccessors.contains(candidate)) {
-				directSuccessors.add(candidate);
-			}
-		}
-
-		// Reuse the normal route-aware tie breakers, but only across lanes which
-		// are legal from the actual source lane. This preserves the planned road
-		// and makes selection independent of loader insertion order.
-		Lane adjustedLane = this.selectRoutePreparedNextLane(directSuccessors);
-		if (adjustedLane == null) {
-			return null;
-		}
-		this.setNextLaneTarget(adjustedLane);
-		return adjustedLane;
-	}
-
-	/**
 	 * Select an externally asserted lane on the already-planned next road.
 	 * Validation is completed before {@code nextLane_} is changed. This method
 	 * never changes {@code nextRoad_}, {@code roadPath}, the destination, or lane
@@ -1669,7 +1552,7 @@ public class Vehicle {
 		this.accRate_ = 0.0;
 		this.accDecided_ = false;
 		this.hasAccelerationPlan_ = false;
-		this.resetLaneChangeRuntimeState();
+		this.laneChange.clearAdvice();
 		if (authoritativeBearing != null) {
 			this.bearing_ = authoritativeBearing.doubleValue();
 		}
@@ -1759,8 +1642,8 @@ public class Vehicle {
 					if (this.road.getDownStreamRoads().contains(r1.getID())) {
 						this.roadPath.add(0, this.road);
 					} else {
-						ContextCreator.logger.warn("rerouteAndSetNextRoad: fallback origin " + roadLabel(r1)
-								+ " is not connected from current road " + roadLabel(this.road)
+						ContextCreator.logger.warn("rerouteAndSetNextRoad: fallback origin " + Road.label(r1)
+								+ " is not connected from current road " + Road.label(this.road)
 								+ "; requeueing departure from fallback road.");
 						this.originRoad_ = r1;
 						this.isReachDest = false;
@@ -1788,103 +1671,6 @@ public class Vehicle {
 		this.setDistToTravelEstimate(this.routeDistanceFromCurrentPosition(this.roadPath));
 		
 	    if (this.roadPath.size() < 2) { // The origin and destination road is the same so this vehicle has arrived
-			this.nextRoad_ = null;
-		} else {
-			this.nextRoad_ = roadPath.get(1);
-			this.assignNextLane();
-		}
-	}
-	
-	/**
-	 * Reroute the vehicle in the middle of the road with a specified next road.
-	 * In co-sim scenarios the external simulator is authoritative about which road
-	 * the vehicle crosses into, so the path is updated even when nextRoad is not
-	 * a direct downstream neighbor of the vehicle's currently stored road.
-	 */
-	public void rerouteWithSpecifiedNextRoad(Road nextRoad) {
-		if (nextRoad == null) {
-			ContextCreator.logger.warn("rerouteWithSpecifiedNextRoad: vehicle " + this.getID()
-					+ " has null requested next road.");
-			this.nextRoad_ = null;
-			return;
-		}
-		if (this.road == null) {
-			ContextCreator.logger.warn("rerouteWithSpecifiedNextRoad: vehicle " + this.getID()
-					+ " has null current road, cannot reroute to " + nextRoad.getOrigID());
-			return;
-		}
-		if (this.destRoad_ == null) {
-			ContextCreator.logger.warn("rerouteWithSpecifiedNextRoad: vehicle " + this.getID()
-					+ " has null destination road, cannot reroute to " + nextRoad.getOrigID());
-			this.nextRoad_ = null;
-			return;
-		}
-		if (this.nextRoad_ == nextRoad) {
-			return; // Already heading to the specified road, nothing to do
-		}
-		if (!this.road.getDownStreamRoads().contains(nextRoad.getID())) {
-			ContextCreator.logger.warn("rerouteWithSpecifiedNextRoad: vehicle " + this.getID()
-					+ " current road " + this.road.getOrigID() + " is not directly connected to next road "
-					+ nextRoad.getOrigID() + " â€” updating path anyway for co-sim tracking.");
-		}
-		// A connected successor is traversed front first, even when it could
-		// never contain a newly spawned vehicle. Only recovery needs an origin.
-		if (!this.road.getDownStreamRoads().contains(nextRoad.getID()) && !isDeparturableRoad(nextRoad)) {
-			Road fallbackRoad = departurableFallbackRoad();
-			if (fallbackRoad == null) {
-				ContextCreator.logger.warn("rerouteWithSpecifiedNextRoad: requested next road " + roadLabel(nextRoad)
-						+ " is not departurable and vehicle " + this.getID()
-						+ " has no departurable fallback road; skipping reroute.");
-				this.nextRoad_ = null;
-				return;
-			}
-			ContextCreator.logger.warn("rerouteWithSpecifiedNextRoad: requested next road " + roadLabel(nextRoad)
-					+ " is not departurable; requeueing vehicle " + this.getID()
-					+ " from " + roadLabel(fallbackRoad) + ".");
-			this.originRoad_ = fallbackRoad;
-			this.isReachDest = false;
-			queueDepartureFromRoad(fallbackRoad);
-			return;
-		}
-
-		// Vehicle departed
-		this.atOrigin = false;
-		// Clear legacy impact
-		this.clearShadowImpact();
-		this.roadPath = RouteContext.shortestPathRoute(nextRoad, this.destRoad_, this.rand_route_only, this.getAccessCategory());
-		if (this.roadPath == null && mets_r.facility.LaneAccessControl.hasRestrictions()) {
-			this.waitingForLaneAccess = true;
-			this.accessRouteEpoch = mets_r.facility.LaneAccessControl.getEpoch();
-			// Keep the observed/explicit next segment; restrictions only affect subsequent native choices.
-			this.roadPath = RouteContext.shortestPathRouteIgnoringAccess(nextRoad, this.destRoad_, this.rand_route_only);
-			if (this.roadPath == null) { this.nextRoad_ = null; return; }
-		}
-
-		if (this.roadPath == null) {
-			// Fallback: destination road may be a dead-end; try nearest valid road
-			Road r2 = ContextCreator.getCityContext().findRoadAtCoordinates(this.destRoad_.getEndCoord(), true, this.destRoad_);
-			if (r2 != null) {
-				this.roadPath = RouteContext.shortestPathRoute(nextRoad, r2, this.rand_route_only, this.getAccessCategory());
-			}
-			if (this.roadPath == null) {
-				ContextCreator.logger.warn("Cannot find path from " + nextRoad.getOrigID() + " to the vehicle destination, gracefully removing this trip.");
-				this.nextRoad_ = null;
-				return;
-			} else {
-				this.destRoad_ = r2;
-			}
-		}
-		if (this.roadPath.isEmpty()) {
-			ContextCreator.logger.warn("Routing returned an empty path from " + nextRoad.getOrigID()
-					+ " to the vehicle destination, gracefully removing this trip.");
-			this.nextRoad_ = null;
-			return;
-		}
-
-		this.roadPath.add(0, this.road); // Prepend the current road
-		this.setShadowImpact();
-		this.setDistToTravelEstimate(this.routeDistanceFromCurrentPosition(this.roadPath));
-		if (this.roadPath.size() < 2) {
 			this.nextRoad_ = null;
 		} else {
 			this.nextRoad_ = roadPath.get(1);
@@ -1935,15 +1721,15 @@ public class Vehicle {
 		}
 		if(this.road != newPath.get(0)) {
 			ContextCreator.logger.warn("updateRoute skipped for vehicle " + this.getID()
-					+ " because route starts from " + roadLabel(newPath.get(0))
-					+ " but current road is " + roadLabel(this.road) + ".");
+					+ " because route starts from " + Road.label(newPath.get(0))
+					+ " but current road is " + Road.label(this.road) + ".");
 			return false;
 		}
 		Road terminalRoad = newPath.get(newPath.size() - 1);
 		if (this.destRoad_ != terminalRoad) {
 			ContextCreator.logger.info("updateRoute: vehicle " + this.getID()
-					+ " destination road changed from " + roadLabel(this.destRoad_)
-					+ " to " + roadLabel(terminalRoad) + ".");
+					+ " destination road changed from " + Road.label(this.destRoad_)
+					+ " to " + Road.label(terminalRoad) + ".");
 			this.destRoad_ = terminalRoad;
 			int terminalZone = terminalRoad.getNeighboringZone(true);
 			if (terminalZone >= 0 && ContextCreator.getZoneContext().get(terminalZone) != null) {
@@ -1953,7 +1739,7 @@ public class Vehicle {
 					this.activityPlan.set(0, new Plan(terminalZone, terminalRoad.getID(), departureTime));
 				}
 			} else {
-				ContextCreator.logger.warn("updateRoute: terminal road " + roadLabel(terminalRoad)
+				ContextCreator.logger.warn("updateRoute: terminal road " + Road.label(terminalRoad)
 						+ " has no valid arrival zone; destination zone remains " + this.destinationID + ".");
 			}
 		}
@@ -2047,46 +1833,6 @@ public class Vehicle {
 		return result;
 	}
 
-	static NormalizedArcPosition interpolateNormalizedArc(ArrayList<Coordinate> coordinates,
-			double[] cumulative, double geometricLength, double downstreamFraction) {
-		if (coordinates == null || cumulative == null || coordinates.size() < 2
-				|| cumulative.length != coordinates.size() || !Double.isFinite(geometricLength)
-				|| geometricLength <= COINCIDENT_WAYPOINT_TOLERANCE_METERS
-				|| !Double.isFinite(downstreamFraction)) return null;
-		double fraction = Math.max(0.0, Math.min(1.0, downstreamFraction));
-		double fromUpstream = (1.0 - fraction) * geometricLength;
-		int segmentIndex = -1;
-		for (int i = 0; i < coordinates.size() - 1; i++) {
-			double segmentLength = cumulative[i + 1] - cumulative[i];
-			if (segmentLength <= COINCIDENT_WAYPOINT_TOLERANCE_METERS) continue;
-			if (fromUpstream <= cumulative[i + 1] + 1e-9) {
-				segmentIndex = i;
-				break;
-			}
-		}
-		if (segmentIndex < 0) {
-			for (int i = coordinates.size() - 2; i >= 0; i--) {
-				if (cumulative[i + 1] - cumulative[i]
-						> COINCIDENT_WAYPOINT_TOLERANCE_METERS) {
-					segmentIndex = i;
-					break;
-				}
-			}
-		}
-		if (segmentIndex < 0) return null;
-		double segmentLength = cumulative[segmentIndex + 1] - cumulative[segmentIndex];
-		double param = Math.max(0.0, Math.min(1.0,
-				(fromUpstream - cumulative[segmentIndex]) / segmentLength));
-		Coordinate upstream = coordinates.get(segmentIndex);
-		Coordinate downstream = coordinates.get(segmentIndex + 1);
-		double upstreamZ = Double.isFinite(upstream.z) ? upstream.z : 0.0;
-		double downstreamZ = Double.isFinite(downstream.z) ? downstream.z : upstreamZ;
-		return new NormalizedArcPosition(new Coordinate(
-				upstream.x + param * (downstream.x - upstream.x),
-				upstream.y + param * (downstream.y - upstream.y),
-				upstreamZ + param * (downstreamZ - upstreamZ)), segmentIndex);
-	}
-
 	private double laneChangeDurationSeconds(double lateralDistanceMeters) {
 		double lateralSpeed = GlobalVariables.LANE_CHANGE_LATERAL_SPEED;
 		if (!Double.isFinite(lateralSpeed) || lateralSpeed <= 0.0) lateralSpeed = 1.0;
@@ -2136,7 +1882,7 @@ public class Vehicle {
 	 * Exact preparation boundary requested for mandatory multi-lane maneuvers:
 	 * exclusion threshold + 0.1 m + speed times every remaining maneuver duration.
 	 */
-	private double mandatoryLaneChangePreparationDistance() {
+	public double mandatoryLaneChangePreparationDistance() {
 		double preparation = GlobalVariables.NO_LANECHANGING_LENGTH
 				+ MANDATORY_LANE_CHANGE_THRESHOLD_BUFFER_METERS;
 		if (this.road == null || this.getLane() == null) return preparation;
@@ -2182,7 +1928,7 @@ public class Vehicle {
 	 * configured endpoint buffer and the distance needed for the remaining
 	 * physical lateral maneuvers.
 	 */
-	private boolean isWithinNoLaneChangingArea() {
+	public boolean isWithinNoLaneChangingArea() {
 		return this.getLane() != null && Double.isFinite(this.distance_)
 				&& this.distance_ <= this.mandatoryLaneChangePreparationDistance();
 	}
@@ -2192,7 +1938,7 @@ public class Vehicle {
 	 * Active lane changes count as occupants even though their vehicles remain in
 	 * their source-lane lists until the physical maneuver completes.
 	 */
-	private boolean isLaneClear(Lane targetLane) {
+	public boolean isLaneClear(Lane targetLane) {
 		Road targetRoad = targetLane == null ? null : targetLane.getRoad();
 		return targetRoad != null
 				&& targetLane.nVehicles() == 0
@@ -2411,8 +2157,8 @@ public class Vehicle {
 		this.installLanePosition(targetLane, targetGeometry, targetPosition);
 		this.insertToLane(targetLane);
 		this.recheckNextLaneAfterManeuver();
-		this.nosingFlag = false;
-		this.lcBlockedTicks_ = 0;
+		this.laneChange.nosing = false;
+		this.laneChange.blockedTicks = 0;
 	}
 
 	/**
@@ -2469,15 +2215,6 @@ public class Vehicle {
 		this.laneChangeTargetGeometry_ = null;
 	}
 
-	static final class NormalizedArcPosition {
-		final Coordinate coordinate;
-		final int segmentIndex;
-
-		NormalizedArcPosition(Coordinate coordinate, int segmentIndex) {
-			this.coordinate = coordinate;
-			this.segmentIndex = segmentIndex;
-		}
-	}
 	private static final class LanePosition {
 		double logicalDistance;
 		final Coordinate coordinate = new Coordinate();
@@ -2708,19 +2445,6 @@ public class Vehicle {
 		}
 	}
 	
-	public void resetLaneChangeRuntimeState() {
-		this.lcAccelerationAdvice_ = Double.POSITIVE_INFINITY;
-	}
-
-	private void addLaneChangeAccelerationAdvice(double acc, int reason, boolean ownAdvice) {
-		if (Double.isNaN(acc)) {
-			return;
-		}
-		if (acc < this.lcAccelerationAdvice_) {
-			this.lcAccelerationAdvice_ = acc;
-		}
-	}
-
 	/**
 	 * Phase 1: evaluate and execute lane-changing decisions.
 	 * Must run for ALL vehicles on the road before acceleration decisions,
@@ -2746,7 +2470,7 @@ public class Vehicle {
 			this.desiredSpeed_ = this.getLane().getRandomFreeSpeed(rand_car_follow_only.nextGaussian());
 		}
 		if (this.road.getNumberOfLanes() > 1 && this.isOnLane()) {
-			this.makeLaneChangingDecision();
+			Behaviors.laneChanging.decide(this);
 		}
 	}
 
@@ -2779,31 +2503,23 @@ public class Vehicle {
 		double aZ = this.accRate_; /* car-following */
 		double acc = this.maxAcceleration_; /* returned rate */
 		if (this.isOnLane()) {
-			/*
-			 * Vehicle will have acceleration rate based on car following if it is not
-			 * in yielding or nosing state
-			 */
-			if (!this.nosingFlag && !this.yieldingFlag) {
+			LaneChangingBehavior laneChanging = Behaviors.laneChanging;
+			if (laneChanging.controlsSpeed(this)) {
+				aZ = laneChanging.acceleration(this);
+			} else {
 				aZ = this.road != null && this.road.isRealizingMovement()
-						? followingRate(stepLeader()) : calcCarFollowingRate(vehicleAhead());
-			} else if (this.nosingFlag) {
-				aZ = this.nosing();
-			} else if (this.yieldingFlag) {
-				aZ = this.yielding();
+						? Behaviors.carFollowing.acceleration(this, stepLeader()) : calcCarFollowingRate(vehicleAhead());
 			}
+			aZ = laneChanging.limit(this, aZ);
 
-		if ("LC2013".equals(GlobalVariables.LANE_CHANGING_MODEL) && this.lcAccelerationAdvice_ < aZ) {
-			aZ = this.lcAccelerationAdvice_;
-		}
+			if (aZ < acc)
+				acc = aZ; // car-following rate
 
-		if (aZ < acc)
-			acc = aZ; // car-following rate
-
-		double effMaxDec = effectiveModelMaxDeceleration();
-		if (acc < effMaxDec) {
-			acc = effMaxDec;
-		}
-	} else {
+			double effMaxDec = Behaviors.carFollowing.maxDeceleration(this);
+			if (acc < effMaxDec) {
+				acc = effMaxDec;
+			}
+		} else {
 			// Vehicle is at an intersection, handle it with a different (here simplified)
 			// process
 			acc = 0;
@@ -2864,7 +2580,7 @@ public class Vehicle {
 		}
 		if (!Double.isFinite(limit)) return requested;
 		double bound = (limit - this.currentSpeed_) / GlobalVariables.SIMULATION_STEP_SIZE;
-		return Math.min(requested, Math.max(effectiveModelMaxDeceleration(), bound));
+		return Math.min(requested, Math.max(Behaviors.carFollowing.maxDeceleration(this), bound));
 	}
 	
 	/**
@@ -2927,7 +2643,8 @@ public class Vehicle {
 	 * @return acc Vehicle acceleration
 	 */
 	public double calcCarFollowingRate(Vehicle front) {
-		return followingRate(front == null ? null : front.followingLeader(gapDistance(front)));
+		return Behaviors.carFollowing.acceleration(this,
+				front == null ? null : front.followingLeader(gapDistance(front)));
 	}
 
 	/** Kinematics by value so a worker never dereferences another road's moving vehicle.
@@ -2942,333 +2659,12 @@ public class Vehicle {
 		return new FollowingLeader(gap, currentSpeed_, accRate_, Math.max(0.1, -effectiveNormalDeceleration()));
 	}
 
-	private double followingRate(FollowingLeader front) {
-		String model = GlobalVariables.CAR_FOLLOWING_MODEL;
-		if ("KRAUSS".equals(model)) {
-			return calcKraussCarFollowingRate(front);
-		}
-		if ("IDM".equals(model)) {
-			return calcIdmCarFollowingRate(front);
-		}
-		if ("WIEDEMANN74".equals(model) || "WIEDEMANN_74".equals(model) || "W74".equals(model)) {
-			return calcWiedemann74CarFollowingRate(front);
-		}
-		if ("WIEDEMANN99".equals(model) || "WIEDEMANN_99".equals(model) || "W99".equals(model)) {
-			return calcWiedemann99CarFollowingRate(front);
-		}
-		return calcHermanCarFollowingRate(front);
-	}
-
-	private double calcHermanCarFollowingRate(FollowingLeader front) {
-		// If there is no front vehicle the car will be in free flow regime and have max
-		// acceleration if not reaching the
-		// desired speed
-		double acc;
-		double space = front == null ? Double.MAX_VALUE : front.gap();
-		double speed = currentSpeed_ == 0f ? 0.00001f : currentSpeed_;
-		double headway = 2.0f * space / (speed + currentSpeed_); // time headway
-		double hupper, hlower;
-
-		double AlphaDec = GlobalVariables.ALPHA_DEC;
-		double BetaDec = GlobalVariables.BETA_DEC;
-		double GammaDec = GlobalVariables.GAMMA_DEC;
-
-		double AlphaAcc = GlobalVariables.ALPHA_ACC;
-		double BetaAcc = GlobalVariables.BETA_ACC;
-		double GammaAcc = GlobalVariables.GAMMA_ACC;
-
-		hupper = GlobalVariables.H_UPPER;
-		hlower = GlobalVariables.H_LOWER;
-
-		double effNormalDec = effectiveNormalDeceleration();
-		
-		// There will be three regimes emergency/free-flow/car-following regime
-		// depending on headway
-		// Emergency regime
-		if (headway < hlower) {
-			double dv = currentSpeed_ - front.speed();
-			if (dv < 0.0f) { // the leader is decelerating
-				acc = front.acceleration() + 0.25f * effNormalDec;
-			} else {
-				if(space <= 0) {
-					space = 0.01f;
-				}
-				acc = front.acceleration() - 0.5f * dv * dv / space;
-			}
-			acc = Math.min(effNormalDec, acc);
-			regime_ = GlobalVariables.STATUS_REGIME_EMERGENCY;
-		}
-		// Free-flow regime
-		else if (headway > hupper) { // desired speed model will do
-			acc = calcFreeFlowRate();
-			regime_ = GlobalVariables.STATUS_REGIME_FREEFLOWING;
-		}
-		// We are using Herman model
-		else {
-			double dv = front.speed() - currentSpeed_;
-			if (dv < 0) {
-				acc = dv * AlphaDec *  Math.pow(currentSpeed_, BetaDec) /  (Math.pow(space, GammaDec));
-			} else if (dv > 0) {
-				acc = dv * AlphaAcc *  Math.pow(currentSpeed_, BetaAcc) /  (Math.pow(space, GammaAcc));
-			} else { // uniform speed
-				acc = 0.0f;
-			}
-			regime_ = GlobalVariables.STATUS_REGIME_CARFOLLOWING;
-		}
-		return acc;
-	}
-
-	private double calcKraussCarFollowingRate(FollowingLeader front) {
-		if (front == null) {
-			regime_ = GlobalVariables.STATUS_REGIME_FREEFLOWING;
-			return calcFreeFlowRate();
-		}
-
-		double step = GlobalVariables.SIMULATION_STEP_SIZE;
-		double tau = kraussHeadwayTime();
-		double decel = kraussDecelMagnitude();
-		double emergencyDecel = kraussEmergencyDecelMagnitude();
-		double rawGap = front.gap();
-		double leaderSpeed = Math.max(0.0, front.speed());
-		double leaderApparentDecel = positiveOr(GlobalVariables.KRAUSS_APPARENT_DECEL, front.deceleration());
-		double safeSpeed = safeFollowSpeed(rawGap, leaderSpeed, leaderApparentDecel,
-				decel, tau, GlobalVariables.KRAUSS_MIN_GAP);
-
-		double freeFlowSpeed = Math.max(0.0, currentSpeed_ + calcFreeFlowRate() * step);
-		double maxNextSpeed = Math.max(0.0, currentSpeed_ + this.maxAcceleration() * step);
-		double minNextSpeed = Math.max(0.0, currentSpeed_ - emergencyDecel * step);
-		double targetSpeed = Math.min(Math.min(Math.min(freeFlowSpeed, maxNextSpeed), safeSpeed),
-				Math.max(0.0, desiredSpeed_));
-		if (GlobalVariables.KRAUSS_SIGMA > 0) {
-			double imperfection = GlobalVariables.KRAUSS_SIGMA * maxAcceleration_ * rand_car_follow_only.nextDouble() * step;
-			targetSpeed = Math.max(0.0, targetSpeed - imperfection);
-		}
-		targetSpeed = Math.max(minNextSpeed, targetSpeed);
-
-		double acc = (targetSpeed - currentSpeed_) / step;
-		regime_ = (rawGap <= secureGap(currentSpeed_, leaderSpeed, decel, leaderApparentDecel,
-				tau, GlobalVariables.KRAUSS_MIN_GAP))
-				? GlobalVariables.STATUS_REGIME_EMERGENCY
-				: GlobalVariables.STATUS_REGIME_CARFOLLOWING;
-		if (acc < -decel) {
-			regime_ = GlobalVariables.STATUS_REGIME_EMERGENCY;
-		}
-		return clampAcceleration(acc);
-	}
-
-	private double calcIdmCarFollowingRate(FollowingLeader front) {
-		double step = Math.max(GlobalVariables.SIMULATION_STEP_SIZE, 1e-6);
-		double desiredSpeed = Math.max(0.0, desiredSpeed_);
-		if (desiredSpeed <= 1e-6) {
-			regime_ = front == null ? GlobalVariables.STATUS_REGIME_FREEFLOWING
-					: GlobalVariables.STATUS_REGIME_CARFOLLOWING;
-			return clampAcceleration(-idmDecelMagnitude());
-		}
-
-		double leaderSpeed = front == null ? desiredSpeed : Math.max(0.0, front.speed());
-		double gap = front == null ? 1.0e6 : front.gap();
-		double idmSpeed = idmNextSpeed(gap, currentSpeed_, leaderSpeed, desiredSpeed, front != null);
-		double freeFlowSpeed = Math.max(0.0, currentSpeed_ + calcFreeFlowRate() * step);
-		double targetSpeed = Math.min(Math.min(idmSpeed, freeFlowSpeed), desiredSpeed);
-		double acc = (Math.max(0.0, targetSpeed) - currentSpeed_) / step;
-
-		if (front == null) {
-			regime_ = GlobalVariables.STATUS_REGIME_FREEFLOWING;
-		} else if (gap <= Math.max(0.1, GlobalVariables.IDM_MIN_GAP) || acc < -idmDecelMagnitude()) {
-			regime_ = GlobalVariables.STATUS_REGIME_EMERGENCY;
-		} else {
-			regime_ = GlobalVariables.STATUS_REGIME_CARFOLLOWING;
-		}
-		return clampAcceleration(acc);
-	}
-
-	private double idmNextSpeed(double gap, double egoSpeed, double leaderSpeed,
-			double desiredSpeed, boolean hasLeader) {
-		double step = Math.max(GlobalVariables.SIMULATION_STEP_SIZE, 1e-6);
-		int iterations = Math.max(1, (int) (step / positiveOr(GlobalVariables.IDM_STEPPING, 0.25) + 0.5));
-		double dt = step / iterations;
-		double newSpeed = Math.max(0.0, egoSpeed);
-		double remainingGap = hasLeader ? Math.max(0.0, gap) : 1.0e6;
-
-		for (int i = 0; i < iterations; i++) {
-			double acc = idmAcceleration(newSpeed, leaderSpeed, remainingGap, desiredSpeed, hasLeader);
-			newSpeed = Math.max(0.0, newSpeed + acc * dt);
-			if (hasLeader) {
-				remainingGap -= Math.max(0.0, (newSpeed - leaderSpeed) * dt);
-			}
-		}
-		return newSpeed;
-	}
-
-	private double idmAcceleration(double speed, double leaderSpeed, double gap,
-			double desiredSpeed, boolean hasLeader) {
-		double speedRatio = Math.max(0.0, speed) / Math.max(1e-6, desiredSpeed);
-		double delta = Math.max(0.0, GlobalVariables.IDM_DELTA);
-		double interaction = 0.0;
-		if (hasLeader) {
-			double desiredGap = idmDesiredGap(speed, leaderSpeed);
-			double effectiveGap = Math.max(1e-6, gap);
-			interaction = desiredGap * desiredGap / (effectiveGap * effectiveGap);
-		}
-		return maxAcceleration_ * (1.0 - Math.pow(speedRatio, delta) - interaction)
-				- GRAVITY * currentLaneSlope_;
-	}
-
-	private double idmDesiredGap(double speed, double leaderSpeed) {
-		double twoSqrtAccelDecel = 2.0 * Math.sqrt(Math.max(0.1, maxAcceleration_)
-				* idmDecelMagnitude());
-		double closingSpeed = Math.max(0.0, speed) - Math.max(0.0, leaderSpeed);
-		double dynamicGap = speed * Math.max(0.0, GlobalVariables.IDM_TAU)
-				+ speed * closingSpeed / twoSqrtAccelDecel;
-		return Math.max(0.0, GlobalVariables.IDM_MIN_GAP) + Math.max(0.0, dynamicGap);
-	}
-
-	private double idmDecelMagnitude() {
-		return positiveOr(GlobalVariables.IDM_DECEL, Math.max(0.1, -effectiveNormalDeceleration()));
-	}
-
-	private double calcWiedemann74CarFollowingRate(FollowingLeader front) {
-		if (front == null) {
-			regime_ = GlobalVariables.STATUS_REGIME_FREEFLOWING;
-			return applyWiedemannJerkLimit(calcFreeFlowRate());
-		}
-
-		double gap = front.gap();
-		double closingSpeed = currentSpeed_ - front.speed();
-		double tau = Math.max(GlobalVariables.SIMULATION_STEP_SIZE, GlobalVariables.WIEDEMANN74_TAU);
-		double desiredGap = wiedemann74DesiredDistance();
-		double upperFollowingGap = desiredGap * Math.max(1.0,
-				GlobalVariables.WIEDEMANN74_FOLLOWING_DISTANCE_FACTOR);
-		double leaderSpeed = Math.max(0.0, front.speed());
-		double leaderApparentDecel = front.deceleration();
-		double normalDecel = Math.max(0.1, -effectiveNormalDeceleration());
-		double emergencyDecel = wiedemannEmergencyDecelMagnitude();
-		double safeSpeed = safeFollowSpeed(gap, leaderSpeed, leaderApparentDecel,
-				normalDecel, tau, wiedemann74Ax_);
-		double requiredDecel = requiredFollowerDecel(gap, currentSpeed_, leaderSpeed,
-				leaderApparentDecel, tau, wiedemann74Ax_);
-
-		if (gap <= Math.max(0.1, wiedemann74Ax_) || requiredDecel > emergencyDecel) {
-			regime_ = GlobalVariables.STATUS_REGIME_EMERGENCY;
-			return clampAcceleration(-Math.min(requiredDecel, emergencyDecel));
-		}
-
-		if (closingSpeed > 0.0) {
-			double timeToDesiredGap = (gap - desiredGap) / Math.max(0.1, closingSpeed);
-			if (gap <= desiredGap || timeToDesiredGap <= tau) {
-				regime_ = GlobalVariables.STATUS_REGIME_CARFOLLOWING;
-				double targetSpeed = Math.min(leaderSpeed, safeSpeed);
-				return applyWiedemannJerkLimit(accelerationToSpeed(targetSpeed, tau));
-			}
-		}
-
-		if (gap <= upperFollowingGap) {
-			regime_ = GlobalVariables.STATUS_REGIME_CARFOLLOWING;
-			double ratio = (gap - desiredGap) / Math.max(0.1, upperFollowingGap - desiredGap);
-			ratio = Math.max(0.0, Math.min(1.0, ratio));
-			double targetSpeed = leaderSpeed + ratio * (Math.min(desiredSpeed_, this.road.getSpeedLimit()) - leaderSpeed);
-			targetSpeed = Math.min(targetSpeed, safeSpeed);
-			return applyWiedemannJerkLimit(accelerationToSpeed(targetSpeed, tau));
-		}
-
-		if (closingSpeed > 0.0 && gap <= upperFollowingGap + closingSpeed * tau) {
-			regime_ = GlobalVariables.STATUS_REGIME_CARFOLLOWING;
-			double targetSpeed = Math.min(safeSpeed, leaderSpeed + (gap - upperFollowingGap) / tau);
-			return applyWiedemannJerkLimit(accelerationToSpeed(targetSpeed, tau));
-		}
-
-		if (currentSpeed_ < desiredSpeed_) {
-			regime_ = GlobalVariables.STATUS_REGIME_FREEFLOWING;
-			return applyWiedemannJerkLimit(calcFreeFlowRate());
-		}
-		regime_ = GlobalVariables.STATUS_REGIME_CARFOLLOWING;
-		return applyWiedemannJerkLimit(accelerationToSpeed(Math.min(desiredSpeed_, safeSpeed), tau));
-	}
-
-	private double calcWiedemann99CarFollowingRate(FollowingLeader front) {
-		if (front == null) {
-			regime_ = GlobalVariables.STATUS_REGIME_FREEFLOWING;
-			return applyWiedemannJerkLimit(wiedemann99FreeAcceleration());
-		}
-
-		double gap = front.gap();
-		double leaderSpeed = Math.max(0.0, front.speed());
-		double relativeSpeed = leaderSpeed - currentSpeed_;
-		double closingSpeed = Math.max(0.0, -relativeSpeed);
-		double tau = Math.max(GlobalVariables.SIMULATION_STEP_SIZE, GlobalVariables.WIEDEMANN99_CC1);
-		double desiredGap = wiedemann99DesiredSafetyDistance();
-		double upperFollowingGap = desiredGap + GlobalVariables.WIEDEMANN99_CC2;
-		double leaderApparentDecel = front.deceleration();
-		double normalDecel = Math.max(0.1, -effectiveNormalDeceleration());
-		double emergencyDecel = wiedemannEmergencyDecelMagnitude();
-		double safeSpeed = safeFollowSpeed(gap, leaderSpeed, leaderApparentDecel,
-				normalDecel, tau, GlobalVariables.WIEDEMANN99_CC0);
-		double requiredDecel = requiredFollowerDecel(gap, currentSpeed_, leaderSpeed,
-				leaderApparentDecel, tau, GlobalVariables.WIEDEMANN99_CC0);
-
-		if (gap <= Math.max(0.1, GlobalVariables.WIEDEMANN99_CC0) || requiredDecel > emergencyDecel) {
-			regime_ = GlobalVariables.STATUS_REGIME_EMERGENCY;
-			return clampAcceleration(-Math.min(requiredDecel, emergencyDecel));
-		}
-
-		double oscillation = Math.max(0.0, GlobalVariables.WIEDEMANN99_CC7);
-		double responseTime = Math.max(1.0, 1.0 / Math.max(0.01, GlobalVariables.WIEDEMANN99_CC6));
-		// In the braking half-cycle the steady speed would be vLeader - CC7 * responseTime.
-		// Restrict this exception to low speeds even for long response times (small CC6).
-		boolean slowLeader = leaderSpeed <= Math.min(oscillation * responseTime,
-				Math.max(0.0, GlobalVariables.WIEDEMANN99_CC5));
-		double brakeEntryTime = Math.max(0.0, -GlobalVariables.WIEDEMANN99_CC3);
-		if (closingSpeed > 0.0 && gap > upperFollowingGap
-				&& (gap - upperFollowingGap) / Math.max(0.1, closingSpeed) <= brakeEntryTime) {
-			regime_ = GlobalVariables.STATUS_REGIME_CARFOLLOWING;
-			// At low speeds, targeting the outer edge can leave the follower stopped
-			// just outside the oscillation band. Approach at most at the safe speed.
-			double approachGap = slowLeader ? desiredGap : upperFollowingGap;
-			double targetSpeed = leaderSpeed + (gap - approachGap) / Math.max(tau, 0.1);
-			double acc = accelerationToSpeed(Math.min(safeSpeed, targetSpeed), tau);
-			return applyWiedemannJerkLimit(slowLeader ? Math.min(acc, wiedemann99FreeAcceleration()) : acc);
-		}
-
-		if (gap <= desiredGap || requiredDecel > normalDecel) {
-			regime_ = GlobalVariables.STATUS_REGIME_CARFOLLOWING;
-			return applyWiedemannJerkLimit(accelerationToSpeed(Math.min(leaderSpeed, safeSpeed), tau));
-		}
-
-		if (gap <= upperFollowingGap) {
-			regime_ = GlobalVariables.STATUS_REGIME_CARFOLLOWING;
-			double gapOffset = Math.max(0.0, gap - desiredGap);
-			double distanceImpact = GlobalVariables.WIEDEMANN99_CC6 * gapOffset * gapOffset;
-			double lowerSpeedThreshold = GlobalVariables.WIEDEMANN99_CC4 - distanceImpact;
-			double upperSpeedThreshold = GlobalVariables.WIEDEMANN99_CC5 + distanceImpact;
-			double acc;
-			if (slowLeader) {
-				// A stopped queue needs a stable approach to the desired gap.
-				// Match the leader speed and close the excess spacing over one headway.
-				wiedemannOscillationSign_ = 1.0;
-				acc = relativeSpeed / tau + gapOffset / (tau * tau);
-				acc = Math.min(acc, wiedemann99FreeAcceleration());
-			} else if (relativeSpeed < lowerSpeedThreshold) {
-				acc = accelerationToSpeed(Math.min(leaderSpeed, safeSpeed), tau);
-				wiedemannOscillationSign_ = -1.0;
-			} else if (relativeSpeed > upperSpeedThreshold) {
-				acc = Math.min(wiedemann99FreeAcceleration(), oscillation);
-				wiedemannOscillationSign_ = 1.0;
-			} else {
-				if (gap <= desiredGap + 0.1 * Math.max(0.1, GlobalVariables.WIEDEMANN99_CC2)) {
-					wiedemannOscillationSign_ = -1.0;
-				} else if (gap >= desiredGap + 0.9 * Math.max(0.1, GlobalVariables.WIEDEMANN99_CC2)) {
-					wiedemannOscillationSign_ = 1.0;
-				}
-				acc = wiedemannOscillationSign_ * oscillation;
-				acc += relativeSpeed / responseTime;
-			}
-			return applyWiedemannJerkLimit(Math.min(acc, accelerationToSpeed(safeSpeed, tau)));
-		}
-
-		regime_ = GlobalVariables.STATUS_REGIME_FREEFLOWING;
-		return applyWiedemannJerkLimit(Math.min(wiedemann99FreeAcceleration(),
-				accelerationToSpeed(safeSpeed, tau)));
-	}
+	public double baseMaxAcceleration() { return maxAcceleration_; }
+	public double wiedemann74Ax() { return wiedemann74Ax_; }
+	public double wiedemann74Z() { return wiedemann74Z_; }
+	public double wiedemann99Z() { return wiedemann99Z_; }
+	public double wiedemannOscillationSign() { return wiedemannOscillationSign_; }
+	public void setWiedemannOscillationSign(double sign) { wiedemannOscillationSign_ = sign; }
 
 	/** Preserve sampled driver parameters as well as choices already made at a paused tick. */
 	public void saveDrivingState(Map<String, Object> state) {
@@ -3319,51 +2715,6 @@ public class Vehicle {
 		this.wiedemannOscillationSign_ = rand_car_follow_only.nextBoolean() ? 1.0 : -1.0;
 	}
 
-	private double wiedemann74DesiredDistance() {
-		double speed = Math.sqrt(Math.max(0.1, currentSpeed_));
-		double bx = GlobalVariables.WIEDEMANN74_BX_ADD
-				+ GlobalVariables.WIEDEMANN74_BX_MULT * this.wiedemann74Z_;
-		return Math.max(0.1, this.wiedemann74Ax_ + bx * speed);
-	}
-
-	private double wiedemann99DesiredSafetyDistance() {
-		return Math.max(0.1, GlobalVariables.WIEDEMANN99_CC0
-				+ GlobalVariables.WIEDEMANN99_CC1 * Math.max(0.0, currentSpeed_));
-	}
-
-	private double wiedemann99FreeAcceleration() {
-		double step = Math.max(GlobalVariables.SIMULATION_STEP_SIZE, 0.1);
-		if (currentSpeed_ >= desiredSpeed_) {
-			return calcFreeFlowRate();
-		}
-		double v80 = 80.0 / 3.6;
-		double ratio = Math.min(1.0, Math.max(0.0, currentSpeed_) / v80);
-		double acc = GlobalVariables.WIEDEMANN99_CC8
-				+ (GlobalVariables.WIEDEMANN99_CC9 - GlobalVariables.WIEDEMANN99_CC8) * ratio
-				+ this.wiedemann99Z_;
-		double desiredBound = (desiredSpeed_ - currentSpeed_) / step;
-		return clampAcceleration(Math.min(Math.min(acc, maxAcceleration()), desiredBound));
-	}
-
-	private double wiedemannEmergencyDecelMagnitude() {
-		return Math.max(0.1, -effectiveMaxDeceleration());
-	}
-
-	private double accelerationToSpeed(double targetSpeed, double horizon) {
-		double dt = Math.max(GlobalVariables.SIMULATION_STEP_SIZE, horizon);
-		return clampAcceleration((Math.max(0.0, targetSpeed) - currentSpeed_) / dt);
-	}
-
-	private double applyWiedemannJerkLimit(double acc) {
-		if (GlobalVariables.WIEDEMANN_JERK_LIMIT <= 0.0 || Double.isNaN(acc)) {
-			return clampAcceleration(acc);
-		}
-		double maxDelta = GlobalVariables.WIEDEMANN_JERK_LIMIT
-				* Math.max(GlobalVariables.SIMULATION_STEP_SIZE, 0.1);
-		double limited = Math.max(accRate_ - maxDelta, Math.min(accRate_ + maxDelta, acc));
-		return clampAcceleration(limited);
-	}
-
 	private double clippedGaussian(double mean, double std, double min, double max) {
 		if (std <= 0.0) {
 			return Math.max(min, Math.min(max, mean));
@@ -3372,78 +2723,6 @@ public class Vehicle {
 		return Math.max(min, Math.min(max, value));
 	}
 
-	private double kraussHeadwayTime() {
-		double actionStep = Math.max(GlobalVariables.SIMULATION_STEP_SIZE,
-				positiveOr(GlobalVariables.KRAUSS_ACTION_STEP_LENGTH, GlobalVariables.SIMULATION_STEP_SIZE));
-		return Math.max(actionStep, positiveOr(GlobalVariables.KRAUSS_TAU, actionStep));
-	}
-
-	private double kraussDecelMagnitude() {
-		return positiveOr(GlobalVariables.KRAUSS_DECEL, Math.max(0.1, -effectiveNormalDeceleration()));
-	}
-
-	private double kraussEmergencyDecelMagnitude() {
-		return positiveOr(GlobalVariables.KRAUSS_EMERGENCY_DECEL,
-				Math.max(kraussDecelMagnitude(), Math.max(0.1, -effectiveMaxDeceleration())));
-	}
-
-	private double apparentDecelMagnitude(Vehicle veh) {
-		if (veh == null) {
-			return positiveOr(GlobalVariables.KRAUSS_APPARENT_DECEL, kraussDecelMagnitude());
-		}
-		return positiveOr(GlobalVariables.KRAUSS_APPARENT_DECEL,
-				Math.max(0.1, -veh.effectiveNormalDeceleration()));
-	}
-
-	private double safeFollowSpeed(double gap, double leaderSpeed, double leaderApparentDecel,
-			double followerDecel, double tau, double minGap) {
-		if (Double.isInfinite(gap) || gap == Double.MAX_VALUE) {
-			return Math.max(0.0, desiredSpeed_);
-		}
-		double availableGap = Math.max(0.0, gap - Math.max(0.0, minGap));
-		double leaderStoppingDistance = leaderSpeed * leaderSpeed
-				/ (2.0 * Math.max(0.1, leaderApparentDecel));
-		double brakeTerm = Math.max(0.1, followerDecel) * tau;
-		double radicand = brakeTerm * brakeTerm
-				+ 2.0 * Math.max(0.1, followerDecel) * (availableGap + leaderStoppingDistance);
-		return Math.max(0.0, -brakeTerm + Math.sqrt(Math.max(0.0, radicand)));
-	}
-
-	private double secureGap(double followerSpeed, double leaderSpeed, double followerDecel,
-			double leaderApparentDecel, double tau, double minGap) {
-		double followerStoppingDistance = followerSpeed * tau
-				+ followerSpeed * followerSpeed / (2.0 * Math.max(0.1, followerDecel));
-		double leaderStoppingDistance = leaderSpeed * leaderSpeed
-				/ (2.0 * Math.max(0.1, leaderApparentDecel));
-		return Math.max(minGap, minGap + followerStoppingDistance - leaderStoppingDistance);
-	}
-
-	private double requiredFollowerDecel(double gap, double followerSpeed, double leaderSpeed,
-			double leaderApparentDecel, double tau, double minGap) {
-		double usable = gap - Math.max(0.0, minGap) - followerSpeed * tau
-				+ leaderSpeed * leaderSpeed / (2.0 * Math.max(0.1, leaderApparentDecel));
-		if (usable <= 0.0) {
-			return Double.POSITIVE_INFINITY;
-		}
-		return followerSpeed * followerSpeed / (2.0 * usable);
-	}
-
-	private double clampAcceleration(double acc) {
-		if (Double.isNaN(acc)) return 0.0;
-		return Math.max(effectiveModelMaxDeceleration(), Math.min(maxAcceleration_, acc));
-	}
-
-	private double effectiveModelMaxDeceleration() {
-		if ("KRAUSS".equals(GlobalVariables.CAR_FOLLOWING_MODEL)) {
-			return -kraussEmergencyDecelMagnitude();
-		}
-		return effectiveMaxDeceleration();
-	}
-
-	private double positiveOr(double value, double fallback) {
-		return value > 0.0 ? value : fallback;
-	}
-	
 	/**
 	 * Follow the first occupant on the actual lane, or along its continuation if
 	 * the lane is empty ahead. During a lane change consider both occupied lanes.
@@ -3605,371 +2884,6 @@ public class Vehicle {
 		}
 		return Double.MAX_VALUE;
 	}
-	/**
-	 * The Lane-Changing model for calculating the lane changing decisions
-	 */
-	public boolean makeLaneChangingDecision() {
-		if ("LC2013".equals(GlobalVariables.LANE_CHANGING_MODEL)) {
-			return makeLC2013LaneChangingDecision();
-		}
-		return makeAhmedLaneChangingDecision();
-	}
-
-	// Ahmed (1999) lane changing model.
-	private boolean makeAhmedLaneChangingDecision() {
-		double distanceFraction = this.distFraction();
-		if (distanceFraction < 0.5
-				|| this.distance_ <= this.mandatoryLaneChangePreparationDistance()) {
-			// Halfway to the downstream intersection, only mantatory LC allowed, check the
-			// correct lane.
-			if (!this.isInCorrectLane()) { // change lane if not in correct
-				// lane
-				Lane tarLane = this.tempLane();
-				if (tarLane != null) {
-					return this.mandatoryLC(tarLane);
-				}
-			}
-			// Do not make a discretionary change away from a route-correct lane in the
-			// mandatory lane-changing portion of the approach.
-			return false;
-		} else if(distanceFraction < 1.0){
-			if (distanceFraction > 0.75) {
-				// First 25% in the road, do discretionary LC
-				double laneChangeProb1 = rand_car_follow_only.nextDouble();
-				// The vehicle is at beginning of the lane, it is free to change lane
-				Lane tarLane = this.findBetterLane();
-				if (tarLane != null) {
-					if (laneChangeProb1 < GlobalVariables.LANE_CHANGING_PROB_PART1) {
-						return this.discretionaryLC(tarLane);
-					}
-				}
-			} else {
-				// First 25%-50% in the road, we do discretionary LC but only to correct lanes
-				double laneChangeProb2 = rand_car_follow_only.nextDouble();
-				// The vehicle is at beginning of the lane, it is free to change lane
-				Lane tarLane = this.findBetterCorrectLane();
-				if (tarLane != null) {
-					if (laneChangeProb2 < GlobalVariables.LANE_CHANGING_PROB_PART2) {
-						return this.discretionaryLC(tarLane);
-					}
-				}
-
-			}
-		}
-		return false;
-	}
-
-	private boolean makeLC2013LaneChangingDecision() {
-		LaneChangeIntent intent = lc2013ChooseIntent();
-		if (intent == null || intent.targetLane == null) {
-			lc2013DecayPersistentMotivation();
-			return false;
-		}
-
-		LaneChangeSafety safety = lc2013EvaluateSafety(intent);
-		if (safety.accepted) {
-			lc2013ApplySafetyAdvice(safety, intent.reason);
-			boolean changedLane = this.changeLane(intent.targetLane);
-			if (changedLane) {
-				this.nosingFlag = false;
-				this.lcBlockedTicks_ = 0;
-				return true;
-			}
-		}
-
-		this.lcBlockedTicks_++;
-		if (safety.egoAdvice < Double.POSITIVE_INFINITY) {
-			addLaneChangeAccelerationAdvice(safety.egoAdvice, intent.reason, true);
-		}
-		return false;
-	}
-
-	private LaneChangeIntent lc2013ChooseIntent() {
-		LaneChangeIntent best = null;
-
-		LaneChangeIntent regulatory = lc2013RegulatoryIntent();
-		best = lc2013BetterIntent(best, regulatory);
-
-		LaneChangeIntent strategic = lc2013StrategicIntent();
-		best = lc2013BetterIntent(best, strategic);
-
-		Lane leftLane = this.leftLane();
-		Lane rightLane = this.rightLane();
-		best = lc2013BetterIntent(best, lc2013SpeedGainIntent(leftLane, false));
-		best = lc2013BetterIntent(best, lc2013SpeedGainIntent(rightLane, true));
-		best = lc2013BetterIntent(best, lc2013KeepRightIntent(rightLane));
-
-		return best;
-	}
-
-	private LaneChangeIntent lc2013BetterIntent(LaneChangeIntent current, LaneChangeIntent candidate) {
-		if (candidate == null || candidate.targetLane == null) {
-			return current;
-		}
-		if (current == null || candidate.urgent && !current.urgent || candidate.score > current.score) {
-			return candidate;
-		}
-		return current;
-	}
-
-	private LaneChangeIntent lc2013RegulatoryIntent() {
-		if (GlobalVariables.LC2013_REGULATORY_PARAM <= 0 || this.getNextLane() == null
-				|| this.getLane() == null || this.getLane().isConnectToLane(this.getNextLane())) {
-			return null;
-		}
-		Lane targetLane = lc2013RouteLaneTowardTarget();
-		if (targetLane == null) {
-			return null;
-		}
-		double lookahead = lc2013StrategicLookaheadDistance(targetLane);
-		if (this.distance_ > lookahead) {
-			return null;
-		}
-		double urgency = lc2013Urgency(lookahead);
-		return new LaneChangeIntent(targetLane, LC_REASON_REGULATORY,
-				GlobalVariables.LC2013_REGULATORY_PARAM * (1.0 + urgency), urgency >= 1.0);
-	}
-
-	private LaneChangeIntent lc2013StrategicIntent() {
-		if (GlobalVariables.LC2013_STRATEGIC_PARAM < 0 || this.getNextLane() == null || this.isInCorrectLane()) {
-			return null;
-		}
-		Lane targetLane = lc2013RouteLaneTowardTarget();
-		if (targetLane == null) {
-			return null;
-		}
-		double lookahead = lc2013StrategicLookaheadDistance(targetLane);
-		if (this.distance_ > lookahead) {
-			return null;
-		}
-		double urgency = lc2013Urgency(lookahead);
-		return new LaneChangeIntent(targetLane, LC_REASON_STRATEGIC,
-				GlobalVariables.LC2013_STRATEGIC_PARAM * (1.0 + urgency), urgency >= 1.0);
-	}
-
-	private Lane lc2013RouteLaneTowardTarget() {
-		Lane targetLane = this.targetLane();
-		if (targetLane == null || targetLane == this.getLane()) {
-			return null;
-		}
-		int targetIndex = this.road.getLaneIndex(targetLane);
-		int currentIndex = this.road.getLaneIndex(this.getLane());
-		if (targetIndex < 0 || currentIndex < 0) {
-			return null;
-		}
-		if (targetIndex < currentIndex) {
-			return this.leftLane();
-		}
-		if (targetIndex > currentIndex) {
-			return this.rightLane();
-		}
-		return null;
-	}
-
-	private LaneChangeIntent lc2013SpeedGainIntent(Lane candidateLane, boolean right) {
-		if (candidateLane == null || GlobalVariables.LC2013_SPEED_GAIN_PARAM <= 0) {
-			return null;
-		}
-		double newDistance = this.distanceInNewLane(candidateLane);
-		Vehicle leadVehicle = this.leadVehicle(candidateLane, newDistance);
-		double candidateLaneSpeed = lc2013ExpectedLaneSpeed(candidateLane, newDistance, leadVehicle);
-		if (lc2013RemainingTime(newDistance, candidateLaneSpeed) < GlobalVariables.LC2013_SPEED_GAIN_REMAIN_TIME) {
-			return null;
-		}
-		double currentLaneSpeed = lc2013ExpectedLaneSpeed(this.getLane(), this.distance_, this.leading_);
-		double relativeGain = (candidateLaneSpeed - currentLaneSpeed) / Math.max(1.0, desiredSpeed_);
-		double asymmetry = right ? Math.max(0.01, GlobalVariables.LC2013_SPEED_GAIN_RIGHT) : 1.0;
-		double score = GlobalVariables.LC2013_SPEED_GAIN_PARAM * relativeGain * asymmetry;
-		double threshold = GlobalVariables.LC2013_SPEED_GAIN_THRESHOLD;
-
-		if (right) {
-			this.lcSpeedGainProbabilityRight_ = lc2013UpdatedProbability(this.lcSpeedGainProbabilityRight_, score);
-			score += this.lcSpeedGainProbabilityRight_;
-		} else {
-			this.lcSpeedGainProbabilityLeft_ = lc2013UpdatedProbability(this.lcSpeedGainProbabilityLeft_, score);
-			score += this.lcSpeedGainProbabilityLeft_;
-		}
-
-		if (score <= threshold) {
-			return null;
-		}
-		boolean urgent = score >= GlobalVariables.LC2013_SPEED_GAIN_URGENCY;
-		return new LaneChangeIntent(candidateLane, LC_REASON_SPEED_GAIN, score, urgent);
-	}
-
-	private LaneChangeIntent lc2013KeepRightIntent(Lane rightLane) {
-		if (rightLane == null || GlobalVariables.LC2013_KEEP_RIGHT_PARAM <= 0) {
-			return null;
-		}
-		double newDistance = this.distanceInNewLane(rightLane);
-		double currentLaneSpeed = lc2013ExpectedLaneSpeed(this.getLane(), this.distance_, this.leading_);
-		Vehicle leadVehicle = this.leadVehicle(rightLane, newDistance);
-		double rightLaneSpeed = lc2013ExpectedLaneSpeed(rightLane, newDistance, leadVehicle);
-		double unobstructedTime = rightLaneSpeed <= 0.1 ? 0.0
-				: Math.max(0.0, this.distance_) / rightLaneSpeed;
-		double acceptanceTime = Math.max(0.0, GlobalVariables.LC2013_KEEP_RIGHT_ACCEPTANCE_TIME);
-		if (rightLaneSpeed + 0.1 < currentLaneSpeed || unobstructedTime < acceptanceTime) {
-			this.lcKeepRightProbability_ = lc2013UpdatedProbability(this.lcKeepRightProbability_, -1.0);
-			return null;
-		}
-		double score = GlobalVariables.LC2013_KEEP_RIGHT_PARAM
-				* (1.0 + Math.min(1.0, unobstructedTime / Math.max(1.0, acceptanceTime + 1.0)));
-		this.lcKeepRightProbability_ = lc2013UpdatedProbability(this.lcKeepRightProbability_, score);
-		return new LaneChangeIntent(rightLane, LC_REASON_KEEP_RIGHT, score + this.lcKeepRightProbability_, false);
-	}
-
-	private double lc2013UpdatedProbability(double previous, double score) {
-		double step = Math.max(GlobalVariables.SIMULATION_STEP_SIZE, 0.1);
-		if (score > 0.0) {
-			return Math.min(1.0, previous + score * step);
-		}
-		return Math.max(0.0, previous - 0.5 * step);
-	}
-
-	private void lc2013DecayPersistentMotivation() {
-		this.lcSpeedGainProbabilityLeft_ = lc2013UpdatedProbability(this.lcSpeedGainProbabilityLeft_, -1.0);
-		this.lcSpeedGainProbabilityRight_ = lc2013UpdatedProbability(this.lcSpeedGainProbabilityRight_, -1.0);
-		this.lcKeepRightProbability_ = lc2013UpdatedProbability(this.lcKeepRightProbability_, -1.0);
-	}
-
-	private LaneChangeSafety lc2013EvaluateSafety(LaneChangeIntent intent) {
-		LaneChangeSafety safety = new LaneChangeSafety();
-		boolean routeRequired = intent.reason == LC_REASON_STRATEGIC
-				|| intent.reason == LC_REASON_REGULATORY;
-		if (routeRequired && this.isWithinNoLaneChangingArea()) {
-			safety.accepted = this.isLaneClear(intent.targetLane);
-			return safety;
-		}
-		double newDistance = this.distanceInNewLane(intent.targetLane);
-		Vehicle leadVehicle = this.leadVehicle(intent.targetLane, newDistance);
-		Vehicle lagVehicle = this.lagVehicle(intent.targetLane, newDistance);
-		double leadGap = this.leadGap(leadVehicle, newDistance);
-		double lagGap = this.lagGap(lagVehicle, newDistance);
-		double assertive = Math.max(0.1, GlobalVariables.LC2013_ASSERTIVE
-				* (1.0 + Math.max(-0.5, Math.min(0.5, GlobalVariables.LC2013_IMPATIENCE))));
-		if (this.lcBlockedTicks_ > 0) {
-			assertive *= 1.0 + Math.min(0.5, 0.05 * this.lcBlockedTicks_);
-		}
-		double tau = Math.max(kraussHeadwayTime(), GlobalVariables.LC2013_HEADWAY_TIME);
-		double minGap = Math.max(GlobalVariables.KRAUSS_MIN_GAP, GlobalVariables.LC2013_MIN_GAP_LAT);
-		double egoDecel = kraussDecelMagnitude();
-
-		if (leadVehicle != null) {
-			double leaderApparentDecel = apparentDecelMagnitude(leadVehicle);
-			double requiredLeadGap = secureGap(currentSpeed_, leadVehicle.currentSpeed_, egoDecel,
-					leaderApparentDecel, tau, minGap) / assertive;
-			if (leadGap < requiredLeadGap) {
-				double safeSpeed = safeFollowSpeed(leadGap, leadVehicle.currentSpeed_,
-						leaderApparentDecel, egoDecel, tau, minGap);
-				safety.egoAdvice = (safeSpeed - currentSpeed_) / Math.max(GlobalVariables.SIMULATION_STEP_SIZE, 0.1);
-				safety.accepted = false;
-				return safety;
-			}
-		}
-
-		if (lagVehicle != null) {
-			double lagDecel = lagVehicle.kraussDecelMagnitude();
-			double egoApparentDecel = apparentDecelMagnitude(this);
-			double requiredLagGap = secureGap(lagVehicle.currentSpeed_, currentSpeed_, lagDecel,
-					egoApparentDecel, tau, minGap) / assertive;
-			if (lagGap < requiredLagGap) {
-				double requiredLagDecel = requiredFollowerDecel(lagGap, lagVehicle.currentSpeed_,
-						currentSpeed_, egoApparentDecel, tau, minGap);
-				double cooperativeDecel = Math.max(0.0, GlobalVariables.LC2013_COOPERATIVE_PARAM)
-						* Math.max(GlobalVariables.LC2013_SAFE_DECEL, lagDecel);
-				boolean cooperative = requiredLagDecel <= cooperativeDecel
-						&& (intent.urgent || intent.reason == LC_REASON_STRATEGIC
-								|| intent.reason == LC_REASON_REGULATORY
-								|| rand_car_follow_only.nextDouble() < Math.min(1.0,
-										GlobalVariables.LC2013_COOPERATIVE_PARAM));
-				if (!cooperative) {
-					safety.accepted = false;
-					return safety;
-				}
-				safety.blockingFollower = lagVehicle;
-				safety.followerAdvice = -requiredLagDecel * Math.max(0.0,
-						Math.min(1.0, GlobalVariables.LC2013_COOPERATIVE_SPEED));
-			}
-		}
-
-		safety.accepted = true;
-		return safety;
-	}
-
-	private void lc2013ApplySafetyAdvice(LaneChangeSafety safety, int reason) {
-		if (safety.egoAdvice < Double.POSITIVE_INFINITY) {
-			addLaneChangeAccelerationAdvice(safety.egoAdvice, reason, true);
-		}
-		if (safety.blockingFollower != null && safety.followerAdvice < Double.POSITIVE_INFINITY) {
-			safety.blockingFollower.addLaneChangeAccelerationAdvice(safety.followerAdvice,
-					LC_REASON_COOPERATIVE, false);
-		}
-	}
-
-	private double lc2013ExpectedLaneSpeed(Lane laneToCheck, double projectedDistance, Vehicle leadVehicle) {
-		if (laneToCheck == null) return 0.0;
-		double laneDesiredSpeed = Math.min(desiredSpeed_, laneToCheck.getRoad().getSpeedLimit());
-		if (leadVehicle == null) {
-			return laneDesiredSpeed;
-		}
-		double leaderDistance = leadVehicle.getDistanceOnLaneForSafety(laneToCheck);
-		if (!Double.isFinite(leaderDistance)) leaderDistance = leadVehicle.distance_;
-		double gap = Math.max(0.0, projectedDistance - leaderDistance - leadVehicle.length());
-		double lookaheadTime = Math.max(GlobalVariables.SIMULATION_STEP_SIZE,
-				GlobalVariables.LC2013_SPEED_GAIN_LOOKAHEAD);
-		double safeSpeed = safeFollowSpeed(gap, leadVehicle.currentSpeed_, apparentDecelMagnitude(leadVehicle),
-				kraussDecelMagnitude(), Math.max(kraussHeadwayTime(), lookaheadTime),
-				GlobalVariables.KRAUSS_MIN_GAP);
-		return Math.min(laneDesiredSpeed, safeSpeed);
-	}
-
-	private double lc2013RemainingTime(double projectedDistance, double expectedSpeed) {
-		double speed = Math.max(0.1, expectedSpeed);
-		return Math.max(0.0, projectedDistance) / speed;
-	}
-
-	private double lc2013LookaheadDistance() {
-		return Math.max(0.0, currentSpeed_)
-				* Math.max(GlobalVariables.SIMULATION_STEP_SIZE,
-						GlobalVariables.LC2013_LOOKAHEAD_TIME);
-	}
-
-	private double lc2013StrategicLookaheadDistance(Lane targetLane) {
-		double configured = Math.max(0.0, GlobalVariables.LC2013_STRATEGIC_LOOKAHEAD);
-		double dynamic = lc2013LookaheadDistance() * Math.max(0.0, GlobalVariables.LC2013_STRATEGIC_PARAM);
-		double leftFactor = targetLane == this.leftLane() ? Math.max(0.0, GlobalVariables.LC2013_LOOKAHEAD_LEFT) : 1.0;
-		return Math.max(this.mandatoryLaneChangePreparationDistance(),
-				Math.max(dynamic, configured) * leftFactor);
-	}
-
-	private double lc2013Urgency(double lookaheadDistance) {
-		if (lookaheadDistance <= 0.0) {
-			return 1.0;
-		}
-		return Math.max(0.0, Math.min(1.0, 1.0 - this.distance_ / lookaheadDistance));
-	}
-
-	private static class LaneChangeIntent {
-		final Lane targetLane;
-		final int reason;
-		final double score;
-		final boolean urgent;
-
-		LaneChangeIntent(Lane targetLane, int reason, double score, boolean urgent) {
-			this.targetLane = targetLane;
-			this.reason = reason;
-			this.score = score;
-			this.urgent = urgent;
-		}
-	}
-
-	private static class LaneChangeSafety {
-		boolean accepted = false;
-		double egoAdvice = Double.POSITIVE_INFINITY;
-		Vehicle blockingFollower = null;
-		double followerAdvice = Double.POSITIVE_INFINITY;
-	}
-
 	/**
 	 * Record the vehicle snapshot for visualization. 
 	 * 
@@ -4407,43 +3321,12 @@ public class Vehicle {
 	
 	
 	/**
-	 * This function makes the vehicle follow the turning curve to get to the next lane.
-	 */
-	public void enterNextLane(Lane plane) {
-		this.coordMap.clear();
-		Lane currlane = this.getLane();
-		double turningDistance = currlane == null ? 0.0 : currlane.getTurningDist(plane.getID());
-		ArrayList<Coordinate> turningCoordinates = currlane == null
-				? new ArrayList<Coordinate>() : currlane.getTurningCoords(plane.getID());
-		if (turningDistance > 0.0 && !turningCoordinates.isEmpty()) {
-			this.distance_ = turningDistance;
-			this.coordMap.addAll(turningCoordinates);
-			this.updateBearingAndNextDistanceToCoordMap(null);
-		}
-		else {
-			Coordinate targetCoord = plane.getStartCoord();
-			this.nextDistance_ = ContextCreator.getCityContext().getDistance(this.getCurrentCoord(), targetCoord);
-			this.distance_ = this.nextDistance_;
-			this.coordMap.add(targetCoord);
-		}
-	}
-
-	/**
 	 * This function changes the vehicle from its current road to the next road.
 	 * 
 	 * @return 0-fail , 1-success to change the road
 	 */
 	public synchronized boolean changeRoad() {
 		return this.changeRoadWithOutcome(false).completesSourceTraversal();
-	}
-
-	/**
-	 * Change road while optionally preserving an externally asserted exact lane.
-	 * Exact mode keeps all normal gates but disables reroute and alternate-lane
-	 * gridlock recovery.
-	 */
-	public synchronized boolean changeRoad(boolean exactTargetLane) {
-		return this.changeRoadWithOutcome(exactTargetLane).completesSourceTraversal();
 	}
 
 	public synchronized RoadTransitionOutcome changeRoadWithOutcome() {
@@ -5218,7 +4101,7 @@ public class Vehicle {
 		this.accRate_ = 0.0;
 		this.accDecided_ = false;
 		this.hasAccelerationPlan_ = false;
-		this.resetLaneChangeRuntimeState();
+		this.laneChange.clearAdvice();
 		this.coordMap.clear();
 		this.coordMap.add(new Coordinate(pose));
 		this.nextDistance_ = 0.0;
@@ -5283,320 +4166,6 @@ public class Vehicle {
 	}
 
 	/**
-	 * Synchronize the lane-list representation of a vehicle on a
-	 * COSIM road with an authoritative external pose. Validation is completed
-	 * before the vehicle is detached, so a rejected observation leaves position,
-	 * lane membership, distance, speed, bearing, and route state unchanged.
-	 *
-	 * @return projected distance from the observed lane's downstream endpoint
-	 * @throws IllegalArgumentException when the observation is inconsistent with
-	 *         the current co-simulation state or is too far from the asserted lane
-	 */
-	public synchronized double synchronizeCoSimLaneObservation(Road observedRoad,
-			Lane observedLane, Coordinate authoritativePose, double authoritativeBearing,
-			double authoritativeSpeed) {
-		if (this.road == null) {
-			throw new IllegalArgumentException("Vehicle has no current road");
-		}
-		if (this.getLane() == null) {
-			throw new IllegalArgumentException("Vehicle has no retained current lane");
-		}
-		boolean reattachingFromJunction = !this.onLane;
-		if (reattachingFromJunction) {
-			if (!this.onRoad || this.isDormantOnRoad() || this.nextRoad_ == null
-					|| this.getLane().getRoad() != this.road) {
-				throw new IllegalArgumentException(
-						"Vehicle is not in a recoverable active lane-end handoff state");
-			}
-			if (this.currentCoord_ == null) {
-				throw new IllegalArgumentException(
-						"Off-lane vehicle has no retained lane-end pose");
-			}
-			double laneEndDistance = ContextCreator.getCityContext().getDistance(
-					this.currentCoord_, this.getLane().getEndCoord());
-			if (!Double.isFinite(this.distance_)
-					|| Math.abs(this.distance_) > COINCIDENT_WAYPOINT_TOLERANCE_METERS
-					|| !Double.isFinite(laneEndDistance)
-					|| laneEndDistance > AUTHORITATIVE_LANE_ENDPOINT_TOLERANCE_METERS) {
-				throw new IllegalArgumentException(
-						"Off-lane vehicle is not at its retained lane endpoint: distance="
-								+ this.distance_ + ", endpointErrorMeters=" + laneEndDistance);
-			}
-		}
-		if (observedRoad == null || observedRoad.getID() != this.road.getID()) {
-			throw new IllegalArgumentException("Observed road does not match the vehicle's current road");
-		}
-		if (this.road.getControlType() != Road.COSIM) {
-			throw new IllegalArgumentException("Observed lane synchronization requires a COSIM road");
-		}
-		if (observedLane == null || observedLane.getRoad() != observedRoad) {
-			throw new IllegalArgumentException("Observed lane does not belong to the current road");
-		}
-		if (authoritativePose == null || !Double.isFinite(authoritativePose.x)
-				|| !Double.isFinite(authoritativePose.y)
-				|| !Double.isFinite(authoritativePose.z)) {
-			throw new IllegalArgumentException("Observed lane synchronization requires a finite pose");
-		}
-		if (!Double.isFinite(authoritativeBearing) || !Double.isFinite(authoritativeSpeed)) {
-			throw new IllegalArgumentException(
-					"Observed lane synchronization requires finite bearing and speed");
-		}
-
-		Lane previousLane = this.getLane();
-		boolean laneChanged = observedLane != previousLane;
-		if (reattachingFromJunction && laneChanged) {
-			throw new IllegalArgumentException(
-					"A lane-end handoff may only reattach to its retained source lane");
-		}
-		int previousLaneIndex = observedRoad.getLaneIndex(previousLane);
-		int observedLaneIndex = observedRoad.getLaneIndex(observedLane);
-		if (previousLaneIndex < 0 || observedLaneIndex < 0) {
-			throw new IllegalArgumentException(
-					"Current or observed lane is missing from the asserted road");
-		}
-		if (laneChanged && Math.abs(observedLaneIndex - previousLaneIndex) != 1) {
-			throw new IllegalArgumentException(
-					"Observed lane rebind must be adjacent on the same road: currentLaneIndex="
-							+ previousLaneIndex + ", observedLaneIndex=" + observedLaneIndex);
-		}
-
-		LaneProjection projection = this.projectPoseToLane(authoritativePose, observedLane);
-		double configuredLaneWidth = Math.max(0.0, GlobalVariables.LANE_WIDTH);
-		// Near trimmed road ends Town06's topologically matching OpenDRIVE and
-		// SUMO centerlines diverge by nearly one lane width. The external adapter
-		// has already asserted the exact current mapped lane; retain the strict
-		// same-road/adjacent-lane topology checks above and bound only geometry here.
-		double lateralTolerance = Math.max(COINCIDENT_WAYPOINT_TOLERANCE_METERS,
-				configuredLaneWidth + COSIM_LANE_OBSERVATION_MAP_SLACK_METERS);
-		double lateralDistance = projection == null
-				? Double.NaN : projection.lateralDistanceMeters;
-		double upstreamOvershoot = projection == null
-				? Double.NaN : projection.upstreamOvershootMeters;
-		double downstreamOvershoot = projection == null
-				? Double.NaN : projection.downstreamOvershootMeters;
-		double downstreamDistance = projection == null
-				? Double.NaN : projection.downstreamDistance;
-		if (projection == null || !Double.isFinite(projection.lateralDistanceMeters)
-				|| projection.lateralDistanceMeters > lateralTolerance
-				|| !Double.isFinite(projection.upstreamOvershootMeters)
-				|| projection.upstreamOvershootMeters
-						> AUTHORITATIVE_LANE_ENDPOINT_TOLERANCE_METERS
-				|| !Double.isFinite(projection.downstreamOvershootMeters)
-				|| projection.downstreamOvershootMeters
-						> COSIM_LANE_OBSERVATION_DOWNSTREAM_TOLERANCE_METERS
-				|| !Double.isFinite(projection.downstreamDistance)) {
-			throw new IllegalArgumentException(
-					"Authoritative pose is not within the asserted current lane: road="
-							+ observedRoad.getOrigID() + ", currentLaneIndex=" + previousLaneIndex
-							+ ", observedLaneIndex=" + observedLaneIndex + ", laneChanged="
-							+ laneChanged + ", pose=(" + authoritativePose.x + ","
-							+ authoritativePose.y + "," + authoritativePose.z + ")"
-							+ ", lateralDistanceMeters=" + lateralDistance
-							+ ", lateralToleranceMeters=" + lateralTolerance
-							+ ", configuredLaneWidthMeters=" + configuredLaneWidth
-							+ ", mapSlackMeters=" + COSIM_LANE_OBSERVATION_MAP_SLACK_METERS
-							+ ", upstreamOvershootMeters=" + upstreamOvershoot
-							+ ", upstreamToleranceMeters="
-							+ AUTHORITATIVE_LANE_ENDPOINT_TOLERANCE_METERS
-							+ ", downstreamOvershootMeters=" + downstreamOvershoot
-							+ ", downstreamToleranceMeters="
-							+ COSIM_LANE_OBSERVATION_DOWNSTREAM_TOLERANCE_METERS
-							+ ", downstreamDistanceMeters=" + downstreamDistance);
-		}
-
-		// Road.teleportVehicle rebuilds both lane-level and road-level ordering.
-		// The road never changes here, so road counts and the route are preserved.
-		double previousDistance = this.distance_;
-		boolean previousOnLane = this.onLane;
-		Coordinate previousPose = new Coordinate(this.currentCoord_);
-		Coordinate previousEpochPose = new Coordinate(this.previousEpochCoord);
-		double snapshotBearing = this.previousEpochBearing;
-		double snapshotSlope = this.previousEpochSlope;
-		double previousBearing = this.bearing_;
-		double previousSpeed = this.currentSpeed_;
-		Lane previousNextLane = this.getNextLane();
-		boolean previousNextLaneFromRoute = this.nextLaneFromRoute_;
-		double previousNextDistance = this.nextDistance_;
-		int previousSegmentIndex = this.currentSegmentIdx_;
-		double previousLaneSlope = this.currentLaneSlope_;
-		ArrayList<Coordinate> previousCoordMap = new ArrayList<Coordinate>();
-		for (Coordinate coordinate : this.coordMap) {
-			previousCoordMap.add(new Coordinate(coordinate));
-		}
-		try {
-			this.removeFromCurrentLane();
-			observedRoad.teleportVehicle(this, observedLane, projection.downstreamDistance);
-			this.setCurrentCoord(new Coordinate(authoritativePose));
-			this.bearing_ = authoritativeBearing;
-			this.currentSpeed_ = authoritativeSpeed;
-			// Road.teleportVehicle snapshots the projected centerline pose. Replace
-			// that snapshot only after restoring the externally authoritative pose.
-			this.syncPreviousEpochCoord();
-			// Only a real lane rebind can change the legal route-prepared target.
-			// Same-lane pose updates must not mutate route state.
-			if (laneChanged) this.assignNextLane();
-			this.updateNativeConnectorMembership();
-			return projection.downstreamDistance;
-		} catch (RuntimeException ex) {
-			// Every expected rejection occurs above. Still make an unexpected
-			// insertion failure best-effort atomic before propagating it.
-			try {
-				if (this.getLane() != null) this.removeFromCurrentLane();
-				double rollbackDistance = Math.max(0.0,
-						Math.min(previousLane.getLength(), previousDistance));
-				observedRoad.teleportVehicle(this, previousLane, rollbackDistance);
-				this.setCurrentCoord(previousPose);
-				this.previousEpochCoord = previousEpochPose;
-				this.previousEpochBearing = snapshotBearing;
-				this.previousEpochSlope = snapshotSlope;
-				this.bearing_ = previousBearing;
-				this.currentSpeed_ = previousSpeed;
-				this.setNextLaneTarget(previousNextLane, previousNextLaneFromRoute);
-				this.nextDistance_ = previousNextDistance;
-				this.currentSegmentIdx_ = previousSegmentIndex;
-				this.currentLaneSlope_ = previousLaneSlope;
-				this.coordMap.clear();
-				for (Coordinate coordinate : previousCoordMap) {
-					this.coordMap.add(new Coordinate(coordinate));
-				}
-				this.onLane = previousOnLane;
-			} catch (RuntimeException rollbackFailure) {
-				ex.addSuppressed(rollbackFailure);
-			}
-			throw ex;
-		}
-	}
-
-	private LaneProjection projectPoseToLane(Coordinate pose, Lane targetLane) {
-		if (targetLane == null || pose == null) return null;
-		ArrayList<Coordinate> coordinates = targetLane.getCoords();
-		if (coordinates == null || coordinates.size() < 2) return null;
-
-		// Select against the finite polyline first. Testing only perpendicular
-		// projections leaves gaps around interior vertices: the nearest point can
-		// be a shared endpoint while both adjacent raw parameters are out of range.
-		double bestClampedDistanceMeters = Double.POSITIVE_INFINITY;
-		double bestRawParam = Double.NaN;
-		double bestClampedParam = Double.NaN;
-		double bestSegmentDistance = Double.NaN;
-		double bestAccumulatedDownstreamDistance = Double.NaN;
-		double bestDx = Double.NaN;
-		double bestDy = Double.NaN;
-		Coordinate bestSegmentUpstream = null;
-		int bestCoordinateIndex = -1;
-		int firstUsableCoordinateIndex = -1;
-		int lastUsableCoordinateIndex = -1;
-		double accumulatedDownstreamDistance = 0.0;
-		for (int i = coordinates.size() - 1; i > 0; i--) {
-			Coordinate upstream = coordinates.get(i - 1);
-			Coordinate downstream = coordinates.get(i);
-			double dx = downstream.x - upstream.x;
-			double dy = downstream.y - upstream.y;
-			double squaredLength = dx * dx + dy * dy;
-			double segmentDistance = ContextCreator.getCityContext().getDistance(upstream, downstream);
-			if (!Double.isFinite(squaredLength) || squaredLength <= 0.0
-					|| !Double.isFinite(segmentDistance) || segmentDistance <= 0.0) {
-				continue;
-			}
-
-			if (lastUsableCoordinateIndex < 0) lastUsableCoordinateIndex = i;
-			firstUsableCoordinateIndex = i;
-			double rawParam = ((pose.x - upstream.x) * dx
-					+ (pose.y - upstream.y) * dy) / squaredLength;
-			if (!Double.isFinite(rawParam)) {
-				accumulatedDownstreamDistance += segmentDistance;
-				continue;
-			}
-			double clampedParam = Math.max(0.0, Math.min(1.0, rawParam));
-			double nearestX = upstream.x + clampedParam * dx;
-			double nearestY = upstream.y + clampedParam * dy;
-			// Vehicle coordinates are stored in the lane geography CRS, which can
-			// be geographic (degrees). Convert every candidate projection to meters
-			// before ranking it or comparing it with meter-valued lane tolerances.
-			// Use the authoritative pose elevation so this remains a horizontal
-			// lateral distance, matching the terminal-extension calculation below.
-			Coordinate clampedProjection = new Coordinate(nearestX, nearestY, pose.z);
-			double clampedDistanceMeters = this.distance(pose, clampedProjection);
-			if (Double.isFinite(clampedDistanceMeters)
-					&& clampedDistanceMeters < bestClampedDistanceMeters) {
-				bestClampedDistanceMeters = clampedDistanceMeters;
-				bestRawParam = rawParam;
-				bestClampedParam = clampedParam;
-				bestSegmentDistance = segmentDistance;
-				bestAccumulatedDownstreamDistance = accumulatedDownstreamDistance;
-				bestDx = dx;
-				bestDy = dy;
-				bestSegmentUpstream = upstream;
-				bestCoordinateIndex = i;
-			}
-			accumulatedDownstreamDistance += segmentDistance;
-		}
-
-		if (bestCoordinateIndex < 0 || bestSegmentUpstream == null
-				|| firstUsableCoordinateIndex < 0 || lastUsableCoordinateIndex < 0) return null;
-
-		double bestLateralDistance = bestClampedDistanceMeters;
-		double bestUpstreamOvershoot = 0.0;
-		double bestDownstreamOvershoot = 0.0;
-		boolean beyondUpstream = bestCoordinateIndex == firstUsableCoordinateIndex
-				&& bestRawParam < 0.0;
-		boolean beyondDownstream = bestCoordinateIndex == lastUsableCoordinateIndex
-				&& bestRawParam > 1.0;
-		if (beyondUpstream || beyondDownstream) {
-			// For true terminal extensions, keep lateral and longitudinal error
-			// independent. Pending connector callers rely on this decomposition.
-			Coordinate lineProjection = new Coordinate(
-					bestSegmentUpstream.x + bestRawParam * bestDx,
-					bestSegmentUpstream.y + bestRawParam * bestDy, pose.z);
-			bestLateralDistance = this.distance(pose, lineProjection);
-			if (beyondUpstream) {
-				bestUpstreamOvershoot = -bestRawParam * bestSegmentDistance;
-			} else {
-				bestDownstreamOvershoot = (bestRawParam - 1.0) * bestSegmentDistance;
-			}
-		}
-		double bestDownstreamDistance = bestAccumulatedDownstreamDistance
-				+ (1.0 - bestClampedParam) * bestSegmentDistance;
-		if (!Double.isFinite(bestLateralDistance)
-				|| !Double.isFinite(bestDownstreamDistance)) return null;
-
-		double laneLength = Math.max(0.0, targetLane.getLength());
-		bestDownstreamDistance = targetLane.toLogicalDistance(bestDownstreamDistance);
-		bestDownstreamDistance = Math.max(0.0, Math.min(laneLength, bestDownstreamDistance));
-		return new LaneProjection(bestDownstreamDistance, bestLateralDistance,
-				bestUpstreamOvershoot, bestDownstreamOvershoot);
-	}
-
-	private static final class LaneProjection {
-		final double downstreamDistance;
-		final double lateralDistanceMeters;
-		final double upstreamOvershootMeters;
-		final double downstreamOvershootMeters;
-
-		LaneProjection(double downstreamDistance, double lateralDistanceMeters,
-				double upstreamOvershootMeters, double downstreamOvershootMeters) {
-			this.downstreamDistance = downstreamDistance;
-			this.lateralDistanceMeters = lateralDistanceMeters;
-			this.upstreamOvershootMeters = upstreamOvershootMeters;
-			this.downstreamOvershootMeters = downstreamOvershootMeters;
-		}
-	}
-	/**
-	 * Check if the vehicle is close to a road, used when the vehicle attempts to depart from its closest road
-	 * 
-	 * @param road The closest road to the vehicle
-	 * @return 0-not close enough to the road , 1-close enough to the road
-	 */
-	public boolean closeToRoad(Road road) {
-		Coordinate currentCoord = this.getCurrentCoord();
-		Coordinate nextCoord = road.getStartCoord();
-		if (distance(currentCoord, nextCoord) < GlobalVariables.TRAVEL_PER_TURN) {
-			return true;
-		} else
-			return false;
-	}
-	
-	/**
 	 * Max acceleration based on IDM model, adjusted for road grade.
 	 * Uphill (positive slope) reduces available acceleration; downhill increases it.
 	 * @return effective maximum acceleration in m/sÂ²
@@ -5613,7 +4182,7 @@ public class Vehicle {
 	 * More negative uphill (gravity assists braking); less negative downhill (gravity opposes braking).
 	 * @return effective normal deceleration in m/sÂ² (negative value)
 	 */
-	private double effectiveNormalDeceleration() {
+	public double effectiveNormalDeceleration() {
 		return normalDeceleration_ - GRAVITY * currentLaneSlope_;
 	}
 	
@@ -5622,7 +4191,7 @@ public class Vehicle {
 	 * More negative uphill; less negative downhill.
 	 * @return effective maximum deceleration in m/sÂ² (negative value)
 	 */
-	private double effectiveMaxDeceleration() {
+	public double effectiveMaxDeceleration() {
 		return maxDeceleration_ - GRAVITY * currentLaneSlope_;
 	}
 	
@@ -5692,13 +4261,6 @@ public class Vehicle {
 		road.changeNumberOfVehicles(1);
 		ContextCreator.getRoadContext().markRoadActive(road);
 		this.onRoad = true;
-	}
-	
-	/**
-	 * Get front vehicle in the same road
-	 */
-	public Vehicle macroLeading() {
-		return macroLeading_;
 	}
 	
 	/**
@@ -5787,13 +4349,6 @@ public class Vehicle {
 		return this.deptime;
 	}
 	
-	/**
-	 * Get the finished time of the last trip
-	 */
-	public int getEndTime() {
-		return this.endTime;
-	}
-	
 	public Road getRoad() {
 		return road;
 	}
@@ -5874,13 +4429,6 @@ public class Vehicle {
 	}
 	
 	/**
-	 * Remove a specific plan in the current trip plans
-	 */
-	public void removePlan(Plan p) {
-		this.activityPlan.remove(p);
-	}
-	
-	/**
 	 * Add a new plan to the end of the plan list
 	 * @param dest_id Destination zone ID
 	 * @param  road_id Destination road ID
@@ -5891,14 +4439,6 @@ public class Vehicle {
 		this.activityPlan.add(p);
 	}
 	
-	
-	/**
-	 * Add multiple plans to the end of the plan list
-	 * @param activityPlan to-add plans
-	 */
-	public void addPlan(List<Plan> activityPlan) {
-		this.activityPlan.addAll(activityPlan);
-	}
 	
 	/**
 	 * Get origin location
@@ -5988,19 +4528,6 @@ public class Vehicle {
 	}
 	
 	/**
-	 * Copy of the same front bumper reference in the original coordinate system.
-	 */
-	public synchronized Coordinate getCurrentCoord(MathTransform transform) {
-		Coordinate coord = getCurrentCoord();
-		try {
-			JTS.transform(coord, coord, transform.inverse());
-		} catch (TransformException e) {
-			e.printStackTrace();
-		}
-		return coord;
-	}
-	
-	/**
 	 * Set the front bumper midpoint when driving, or the off-road location.
 	 * @param coord New location
 	 */
@@ -6024,19 +4551,6 @@ public class Vehicle {
 		this.currentCoord_.y = y;
 		this.currentCoord_.z = z;
 		this.refreshConnectorPoseState();
-	}
-
-	/**
-	 * Set the vehicle location using coordinates from the original coordinate system
-	 * @param coord New location
-	 */
-	public synchronized void setCurrentCoord(Coordinate coord, MathTransform transform) {
-		try {
-			JTS.transform(coord, coord, transform);
-		} catch (TransformException e) {
-			e.printStackTrace();
-		}
-		this.setCurrentCoord(coord);
 	}
 
 	private void refreshConnectorPoseState() {
@@ -6084,7 +4598,7 @@ public class Vehicle {
 		this.roadPath = null;
 		this.movingFlag = false;
 		this.resetStuckStateForSegment();
-		this.resetLaneChangeRuntimeState();
+		this.laneChange.clearAdvice();
 	}
 	
 	/**
@@ -6136,10 +4650,8 @@ public class Vehicle {
 		this.atOrigin = true;
 		this.accRate_ = 0;
 		this.setNextLaneTarget(null);
-		this.nosingFlag = false;
-		this.yieldingFlag = false;
 		this.clearLaneChangeManeuverFields();
-		this.resetLaneChangeRuntimeState();
+		this.laneChange.leaveRoad();
 		this.macroLeading_ = null;
 		this.macroTrailing_ = null;
 		this.leading_ = null;
@@ -6154,21 +4666,6 @@ public class Vehicle {
 		// For adaptive network partitioning
 		this.Nshadow = 0;
 		this.futureRoutingRoad = new ArrayList<Road>();
-	}
-
-	public boolean getParked(Road road) {
-		if (road == null || !road.tryAddParkedVehicle()) {
-			return false;
-		}
-		int zoneID = road.getNeighboringZone(true);
-		if (ContextCreator.getZoneContext().get(zoneID) == null) {
-			zoneID = road.getNeighboringZone(false);
-		}
-		this.onParkedOnRoad(road, zoneID);
-		this.currentParkingRoad = road.getID();
-		this.leaveNetwork();
-		this.setState(Vehicle.PARKING);
-		return true;
 	}
 
 	protected void onParkedOnRoad(Road road, int zoneID) {
@@ -6447,30 +4944,6 @@ public class Vehicle {
 		}
 		return this.getNextLane().getRoad() == this.nextRoad_
 				&& this.isDirectLaneTransition(this.getLane(), this.getNextLane());
-	}
-
-	/**
-	 * Find if the potential next road and current lane are connected
-	 * @param nextRoad
-	 * @return Boolean connected
-	 */
-	public boolean checkNextLaneConnected(Road nextRoad) {
-		boolean connected = false;
-		Lane curLane = this.getLane();
-
-		if (nextRoad != null && curLane != null) {
-			for (int dl : curLane.getDownStreamLanes()) {
-				Lane downStreamLane = ContextCreator.getLaneContext().get(dl);
-				if (downStreamLane != null && downStreamLane.getRoad() == nextRoad) {
-					// if this lane already connects to downstream road then
-					// assign to the connected lane
-					connected = true;
-					break;
-				}
-			}
-		}
-
-		return connected;
 	}
 
 	/**
@@ -6889,10 +5362,8 @@ public class Vehicle {
 		this.macroTrailing_ = null;
 		this.leading_ = null;
 		this.trailing_ = null;
-		this.nosingFlag = false;
-		this.yieldingFlag = false;
 		this.clearLaneChangeManeuverFields();
-		this.resetLaneChangeRuntimeState();
+		this.laneChange.leaveRoad();
 	}
 
 	/**
@@ -7255,176 +5726,6 @@ public class Vehicle {
 	}
 
 	/**
-	 * Mandatory lane changing. The input parameter is the
-	 * temporary lane.
-	 */
-	public boolean mandatoryLC(Lane plane) {
-		if (plane == null) {
-			return false;
-		}
-		if (this.isWithinNoLaneChangingArea()) {
-			this.nosingFlag = false;
-			return this.isLaneClear(plane) && this.changeLane(plane);
-		}
-		double newDistance = this.distanceInNewLane(plane);
-		Vehicle leadVehicle = this.leadVehicle(plane, newDistance);
-		Vehicle lagVehicle = this.lagVehicle(plane, newDistance);
-		/*
-		 * Consider the condition to change the lane as follow: If there are leading and
-		 * trailing vehicle then the vehicle will check for gap acceptance as usual.
-		 * However, if there is no leading or no trailing, the leadGap or the lagGap
-		 * should be neglected. In the case the vehicle cannot change the lane and the
-		 * distance to downstream is less than some threshold then the vehicle starts
-		 * nosing.
-		 */
-		if (leadVehicle != null) {
-			if (lagVehicle != null) {
-				if (this.leadGap(leadVehicle, newDistance) >= this.critLeadGapMLC(leadVehicle, plane)
-						&& this.lagGap(lagVehicle, newDistance) >= this.critLagGapMLC(lagVehicle, plane)) {
-					boolean changedLane = this.changeLane(plane);
-					if (changedLane) {
-						this.nosingFlag = false;
-					}
-					return changedLane;
-				} else if (this.distFraction() < GlobalVariables.critDisFraction) {
-					this.nosingFlag = true;
-				}
-			} else {
-				if (this.leadGap(leadVehicle, newDistance) >= this.critLeadGapMLC(leadVehicle, plane)) {
-					boolean changedLane = this.changeLane(plane);
-					if (changedLane) {
-						this.nosingFlag = false;
-					}
-					return changedLane;
-				} else if (this.distFraction() < GlobalVariables.critDisFraction) {
-					this.nosingFlag = true;
-				}
-
-			}
-		} else {
-			if (lagVehicle != null) {
-				if (this.lagGap(lagVehicle, newDistance) >= this.critLagGapMLC(lagVehicle, plane)) {
-					boolean changedLane = this.changeLane(plane);
-					if (changedLane) {
-						this.nosingFlag = false;
-					}
-					return changedLane;
-				} else if (this.distFraction() < GlobalVariables.critDisFraction) {
-					this.nosingFlag = true;
-				}
-			} else {
-				boolean changedLane = this.changeLane(plane);
-				if (changedLane) {
-					this.nosingFlag = false;
-				}
-				return changedLane;
-			}
-		}
-		return false;
-	}
-
-	/**
-	 * If the vehicle with MLC state can't change the lane after some distance. The
-	 * vehicle need to nose and yield the lag Vehicle of the target lane in order to
-	 * have enough gap to change the lane This function is called only when
-	 * nosingFlag is true and must be recalled until nosingFlag receive false value
-	 * after the vehicle nosed, tag the lag vehicle in target lane to yielding
-	 * status. This function will be called in makeAccelerationDecision
-	 */
-	public double nosing() {
-		double acc = 0;
-		double lagGap;
-		Lane tarLane = this.tempLane();
-		if(tarLane != null) {
-			double newDistance = this.distanceInNewLane(tarLane);
-			Vehicle leadVehicle = this.leadVehicle(tarLane, newDistance);
-			Vehicle lagVehicle = this.lagVehicle(tarLane, newDistance);
-			/*
-			 * 0. If there is a lag vehicle in the target lane, the vehicle will yield that
-			 * lag vehicle however, the yielding is only true if the distance is less than
-			 * some threshold
-			 */
-			lagGap = this.lagGap(lagVehicle, newDistance);
-			if (lagVehicle != null  && lagGap < GlobalVariables.MIN_LAG) {
-				lagVehicle.yieldingFlag = true;
-			}
-			Vehicle front = this.leading();
-			/*
-			 * 1. If there is a lead and a lag vehicle in the target lane. the vehicle will
-			 * check the lead gap before decide to decelerate. if the lead gap is large,
-			 * then the subject vehicle will be assigned with the accelerate rate as in car
-			 * following. 2. if there is no lead vehicle in the target lane. the subject
-			 * vehicle will max accelerate.
-			 */
-			if (leadVehicle != null) {
-				if (this.leadGap(leadVehicle, newDistance) < this.critLeadGapMLC(leadVehicle, tarLane)) {
-					if (this.currentSpeed_ > 12.2f) {
-						acc = -1.47f;// meters/sec^2
-					} else if (this.currentSpeed_ > 6.1f)
-						acc = -2.04f;
-					else
-						acc = -2.4f;
-				} else {
-					if (front != null)
-						acc = this.calcCarFollowingRate(front);
-					else
-						acc = this.calcFreeFlowRate();
-				}
-			} else {
-				if (front != null)
-					acc = this.calcCarFollowingRate(front);
-				else
-					acc = this.calcFreeFlowRate();
-			}
-		}
-		this.nosingFlag = false;
-
-		return acc;
-	}
-
-	/**
-	 * While moving, the vehicle will checks if the vehicles in adjection lanes are
-	 * nosing to its lane or not after some distance to the downstream node If the
-	 * nosing is true then it will be tagged in yielding state to slow down.
-	 */
-	public double yielding() {
-		double acc = 0;
-		if (this.currentSpeed_ > 24.3f)
-			acc = -2.44f;
-		else if (this.currentSpeed_ > 18.3f)
-			acc = -2.6f;
-		else if (this.currentSpeed_ > 12.2f)
-			acc = -2.74f;
-		else if (this.currentSpeed_ > 6.1f)
-			acc = -2.9f;
-		else
-			acc = -3.05f;
-		this.yieldingFlag = false;
-		return acc;
-	}
-	
-	/**
-	 * Calculate critical lead gap of the vehicle with the lead vehicle in the target lane.
-	 * @param leadVehicle Lead vehicle
-	 * @param plane Target lane
-	 * @return double critLead
-	 */
-	public double critLeadGapMLC(Vehicle leadVehicle, Lane plane) {
-		double critLead = 0;
-		double minLead_ = GlobalVariables.MIN_LEAD;
-		double betaLead01 = GlobalVariables.betaLeadMLC01;
-		double betaLead02 = GlobalVariables.betaLeadMLC02;
-		double gama = GlobalVariables.MLCgamma;
-		if (leadVehicle != null)
-			critLead = minLead_ + (betaLead01 * this.currentSpeed()
-					+ betaLead02 * (this.currentSpeed() - leadVehicle.currentSpeed()))
-					* (1 - Math.exp(-gama * this.distFraction() * plane.getLength()));
-		if (critLead < minLead_)
-			critLead = minLead_;
-		return critLead;
-	}
-
-	/**
 	 * Calculate lead gap of the vehicle with the lead vehicle in the target lane
 	 * @param leadVehicle Lead vehicle
 	 * @param plane Target lane
@@ -7437,28 +5738,6 @@ public class Vehicle {
 				: leadVehicle.getDistanceOnLaneForSafety(projectedLane);
 		if (!Double.isFinite(leadDistance)) leadDistance = leadVehicle.distance_;
 		return newDistance - leadDistance - leadVehicle.length();
-	}
-
-	/** 
-	 * Calculate critical lag gap of the vehicle with the lag vehicle in the target lane.
-	 * @param lagVehicle
-	 * @param plane
-	 * @return double critLag
-	 */
-	public double critLagGapMLC(Vehicle lagVehicle, Lane plane) {
-		double critLag = 0;
-		double betaLag01 = GlobalVariables.betaLagMLC01;
-		double betaLag02 = GlobalVariables.betaLagMLC02;
-		double gama = GlobalVariables.MLCgamma;
-		double minLag_ = GlobalVariables.MIN_LAG;
-		if (lagVehicle != null) {
-			critLag = minLag_
-					+ (betaLag01 * this.currentSpeed() + betaLag02 * (this.currentSpeed() - lagVehicle.currentSpeed()))
-							* (1 - Math.exp(-gama * this.distFraction() * plane.getLength()));
-		}
-		if (critLag < minLag_)
-			critLag = minLag_;
-		return critLag;
 	}
 
 	/** 
@@ -7566,129 +5845,6 @@ public class Vehicle {
 		if (!secondBehind) return first;
 		return secondDistance < firstDistance ? second : first;
 	}
-	/**
-	 * Discretionary LC model at current stage.
-	 * The DLC is implementing as follow: 1. If the vehicle is not close to downstream node
-	 * 2. and it finds a correct lane with better traffic condition -> then it will
-	 * change lane. If the vehicle is in correct lane then we find a better lane that is also
-	 * connected to downstream line this function is called at the
-	 * makeLaneChangingDecision
-	 */
-	public Lane findBetterLane() {
-		Lane curLane = this.getLane();
-		Lane targetLane = null;
-		Lane rightLane = this.rightLane();
-		Lane leftLane = this.leftLane();
-		// If left and right lane exist then check if they are both connect to
-		// next lane or not
-		if (this.equals(curLane.firstVehicle())) {
-			return null;
-		} else {
-			if (leftLane != null && rightLane != null) {
-				Lane tempLane = leftLane.betterLane(rightLane);
-				targetLane = curLane.betterLane(tempLane); // Get the lane that
-				// has best traffic condition
-			} else if (leftLane != null)
-				targetLane = curLane.betterLane(leftLane);
-			else if (rightLane != null) {
-				targetLane = curLane.betterLane(rightLane);
-			}
-			return targetLane;
-		}
-	}
-	
-	/**
-	 * Find either the correct lane for connecting to the downstream road or a faster lane based on vehicles' current loc
-	 * @return Lane targetLane
-	 */
-	public Lane findBetterCorrectLane() {
-		Lane curLane = this.getLane();
-		Lane targetLane = null;
-		Lane rightLane = this.rightLane();
-		Lane leftLane = this.leftLane();
-		// If left and right lane exist then check if they are both connect to
-		// next lane or not
-		if (this.equals(curLane.firstVehicle())) { // This is the first veh, no need to change lane
-			return null;
-		} else {
-			if (leftLane != null && rightLane != null) {
-				// if both left and right lanes are connected to downstream lane
-				if (leftLane.isConnectToLane(this.getNextLane()) && rightLane.isConnectToLane(this.getNextLane())) {
-					Lane tempLane = leftLane.betterLane(rightLane);
-					targetLane = curLane.betterLane(tempLane); // get the lane that
-					// has best traffic condition
-				}
-				// if only left lane connects to downstream lane
-				else if (leftLane.isConnectToLane(this.getNextLane())) {
-					targetLane = curLane.betterLane(leftLane);
-				}
-				// if only right lane connects to downstream lane
-				else if (rightLane.isConnectToLane(this.getNextLane())) {
-					targetLane = curLane.betterLane(rightLane);
-				}
-			} else if (leftLane != null && leftLane.isConnectToLane(this.getNextLane()))
-				targetLane = curLane.betterLane(leftLane);
-			else if (rightLane != null && rightLane.isConnectToLane(this.getNextLane())) {
-				targetLane = curLane.betterLane(rightLane);
-			}
-			return targetLane;
-		}
-
-	}
-
-	/**
-	 * Given a target lane, ask vehicle to change to that lane discretionarily.
-	 * @param plane Target lane
-	 */
-	public boolean discretionaryLC(Lane plane) {
-		if (plane == null) {
-			return false;
-		}
-		double newDistance = this.distanceInNewLane(plane);
-		Vehicle leadVehicle = this.leadVehicle(plane, newDistance);
-		Vehicle lagVehicle = this.lagVehicle(plane, newDistance);
-		double leadGap = this.leadGap(leadVehicle, newDistance);
-		double lagGap = this.lagGap(lagVehicle, newDistance);
-		double critLead = this.criticalLeadDLC(leadVehicle);
-		double critLag = this.criticalLagDLC(lagVehicle);
-		if (leadGap > critLead && lagGap > critLag) { // there exists enough space for lane changing
-			return this.changeLane(plane);
-		}
-		return false;
-	}
-	
-	/**
-	 * Get critical lead gap for DLC (discretional lane changing)
-	 * @param pv
-	 * @return double critLead
-	 */
-	public double criticalLeadDLC(Vehicle pv) {
-		double critLead = 0;
-		double minLead = GlobalVariables.minLeadDLC;
-		if (pv != null) {
-			critLead = minLead + GlobalVariables.betaLeadDLC01 * this.currentSpeed_
-					+ GlobalVariables.betaLeadDLC02 * (this.currentSpeed_ - pv.currentSpeed_);
-		}
-		critLead = Math.max(minLead, critLead);
-		return critLead;
-	}
-	
-	/**
-	 * Get critical lag gap for DLC (discretional lane changing)
-	 * @param pv
-	 * @return double critLag
-	 */
-	public double criticalLagDLC(Vehicle pv) {
-		double critLag = 0;
-		double minLag = GlobalVariables.minLagDLC;
-		if (pv != null) {
-			critLag = minLag + GlobalVariables.betaLagDLC01 * this.currentSpeed_
-					+ GlobalVariables.betaLagDLC02 * (this.currentSpeed_ - pv.currentSpeed_);
-		}
-		critLag = Math.max(minLag, critLag);
-		return critLag;
-	}
-	
 	/**
 	 * Whether the vehicle is on a lane
 	 * @return boolean onLane
@@ -7999,31 +6155,6 @@ public class Vehicle {
 				&& !this.isDormantOnRoad();
 	}
 
-	/**
-	 *  Reset link travel time once a vehicle has passed a link
-	 */
-	public void resetLinkTravelTime() {
-		this.linkTravelTime = 0;
-	}
-	
-	/**
-	 * Get car following regime of the vehicle
-	 */
-	public int getRegime() {
-		return regime_;
-	}
-	
-	/**
-	 * Get current route
-	 */
-	public List<String> getRoute(){
-		List<String> res = new ArrayList<String>();
-		for(Road r: this.getRoadPathSnapshot()) {
-			res.add(r.getOrigID());
-		}
-		return res;
-	}
-
 	/** Return a detached snapshot of the currently assigned remaining route. */
 	public List<Road> getRoadPathSnapshot() {
 		List<Road> path = this.roadPath;
@@ -8050,36 +6181,7 @@ public class Vehicle {
 				+ this.currentRoadDistanceToTravel());
 	}
 	
-	/**
-	 * Extend the coordMap by attaching a coordinate to its starting place
-	 */
-	public void extendCoordMap(Coordinate newCoord) {
-		double newdist =  this.distance(newCoord, this.currentCoord_); 
-		if(newdist > 0.0) {
-			this.coordMap.add(0, this.currentCoord_);
-			this.currentCoord_ = newCoord;
-			this.distance_ += newdist;
-			this.nextDistance_ = newdist;
-		}
-	}
 	
-	
-	/**
-	 * Print the coordMap (subroute within a road) of the vehicle
-	 */
-	public void printCoordMap() {
-		for(Coordinate coord: this.coordMap) {
-			ContextCreator.logger.info(coord);
-		}
-	}
-	
-	/**
-	 * Return the list of the most recent (up to numPt) to be visited coordinates
-	 */
-	public ArrayList<ArrayList<Double>> getRecentCoordMap(int numPt, boolean transformCoord) {
-		return getRecentCoordMap(numPt, transformCoord, 0.0);
-	}
-
 	/** Trail waypoints have no individual headings, so use the current body attitude. */
 	public ArrayList<ArrayList<Double>> getRecentCoordMap(int numPt, boolean transformCoord, double behindFront) {
 		ArrayList<ArrayList<Double>> res = new ArrayList<ArrayList<Double>>();
@@ -8117,34 +6219,9 @@ public class Vehicle {
 	}
 	
 	/**
-	 * Check if the current vehicle is about to enter a next Road
-	 */
-	public boolean aboutToEnterRoad(Road dsRoad) {
-		if(isSameRoad(this.prevNextRoad_, dsRoad)) {
-			if(this.prevDistance < (this.prevSpeed + 0.5 * this.maxAcceleration_) * GlobalVariables.SIMULATION_STEP_SIZE) return true;
-		}
-		return false;
-	}
-
-	public boolean wasPreviouslyOnRoad(Road road) {
-		return isSameRoad(this.prevRoad_, road);
-	}
-
-	private boolean isSameRoad(Road r1, Road r2) {
-		if(r1 == r2) return true;
-		if(r1 == null || r2 == null) return false;
-		return r1.getID() == r2.getID();
-	}
-	
-	/**
 	 * Record the prevState for thread safe check of aboutToEnterRoad
 	 */
-	public void recordPrevState() {
-		this.prevDistance = this.distance_;
-		this.prevSpeed = this.currentSpeed_;
-		this.prevRoad_ = this.road;
-		this.prevNextRoad_ = this.nextRoad_;
-	}
+
 	
 	public int getStuckTime() {
 		return this.stuckTime;
@@ -8191,14 +6268,10 @@ public class Vehicle {
 		this.refreshConnectorPoseState();
 	}
 	public void setAccRate(double acc) { this.accRate_ = acc; }
-	public void setDistance(double dist) { this.distance_ = dist; }
 	public void setMovingFlag(boolean flag) { this.movingFlag = flag; }
-	public void setOnRoad(boolean flag) { this.onRoad = flag; }
-	public void setOnLane(boolean flag) { this.onLane = flag; }
 	public void setOriginID(int id) { this.originID = id; }
 	public void setDestID(int id) { this.destinationID = id; }
 	public void setDepTime(int t) { this.deptime = t; }
-	public void setEndTime(int t) { this.endTime = t; }
 	public void setAccumulatedDistance(double d) { this.accummulatedDistance_ = d; }
 	public void setNumTrips(int n) { this.numTrips = n; }
 	public void setLinkTravelTime(double t) { this.linkTravelTime = t; }

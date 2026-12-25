@@ -242,7 +242,7 @@ public class AggregatedLogger {
 		if (v.isOnRoad()) {
 			return "ON_ROAD";
 		}
-		if (v.getState() == Vehicle.CHARGING_TRIP && v instanceof ElectricVehicle) {
+		if (v instanceof ElectricVehicle && ((ElectricVehicle) v).isOnChargingRoute()) {
 			return "CHARGING_OR_WAITING";
 		}
 		if (v.getDepTime() > tick) {

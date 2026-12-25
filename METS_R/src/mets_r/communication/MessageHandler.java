@@ -15,13 +15,6 @@ public abstract class MessageHandler {
 		HashMap<String, Object> handle(JSONObject jsonMsg);
 	}
 	
-	// The refactored handleMessage method using the command map
-    public abstract String handleMessage(String msgType, JSONObject jsonMsg);
-
-	public int getCount() {
-		return count;
-	}
-
 	/** Return whether this handler exposes the supplied operation name. */
 	public boolean supports(String msgType) {
 		return msgType != null && this.messageHandlers.containsKey(msgType);

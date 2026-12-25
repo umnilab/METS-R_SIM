@@ -387,15 +387,6 @@ public class TravelDemand {
 		return 0d;
 	}
 	
-	public ArrayList<Double> getPublicTravelDemand(int originID, int destID) {
-		if (publicTravelDemand.containsKey(originID)) {
-			if (publicTravelDemand.get(originID).containsKey(destID)) {
-				return publicTravelDemand.get(originID).get(destID);
-			}
-		}
-		return new ArrayList<Double>(Collections.nCopies(GlobalVariables.HOUR_OF_DEMAND, 0.0d));
-	}
-	
 	public double getSharableRate(int originID, int destID, int hour) {
 		TreeMap<Integer, ArrayList<Double>> destinations = sharePercentage.get(originID);
 		if (destinations != null) {

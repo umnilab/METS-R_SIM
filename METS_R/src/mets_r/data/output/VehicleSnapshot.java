@@ -1,6 +1,5 @@
 package mets_r.data.output;
 
-import org.locationtech.jts.geom.Coordinate;
 
 import mets_r.mobility.Vehicle;
 
@@ -31,20 +30,6 @@ public class VehicleSnapshot {
 	final public int vehicleClass;
 	final public int roadID;
 	
-	public VehicleSnapshot(Vehicle vehicle, Coordinate coordinate) throws Throwable {
-		this(vehicle.getID(), vehicle.getpreviousEpochCoord().x, vehicle.getpreviousEpochCoord().y, coordinate.x,
-				coordinate.y, vehicle.getSnapshotBearing(vehicle.getpreviousEpochCoord().x,
-				vehicle.getpreviousEpochCoord().y, coordinate), vehicle.currentSpeed(), vehicle.getOriginCoord().x, vehicle.getOriginCoord().y,
-				vehicle.getDestCoord().x, vehicle.getDestCoord().y, vehicle.getVehicleClass(),
-				vehicle.getRoad() == null ? -1 : vehicle.getRoad().getID());
-	}
-
-	public VehicleSnapshot(int id, double prev_x, double prev_y, double x, double y, double bearing, double speed, double originX,
-			double originY, double destX, double destY, int vehicleClass)
-			throws Throwable {
-		this(id, prev_x, prev_y, x, y, bearing, speed, originX, originY, destX, destY, vehicleClass, -1);
-	}
-
 	public VehicleSnapshot(int id, double prev_x, double prev_y, double x, double y, double bearing, double speed, double originX,
 			double originY, double destX, double destY, int vehicleClass, int roadID)
 			throws Throwable {

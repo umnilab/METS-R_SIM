@@ -5,6 +5,7 @@ import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.function.Predicate;
 
 import org.jgrapht.Graph;
 import org.jheaps.AddressableHeap.Handle;
@@ -17,6 +18,7 @@ import mets_r.facility.Node;
  * under the shared graph lock. Travel times are always read from live edges.
  * Preserve JGraphT's adjacency order, pairing heap, alternating expansion and
  * strict comparisons so equal-cost paths select the same sequence of roads.
+ * KShortestPaths searches the same index, for restricted routes as well.
  */
 final class IndexedRouting {
 	final long topologyVersion;
@@ -26,6 +28,7 @@ final class IndexedRouting {
 	// Searches can run concurrently. Retain only a bounded number of workspaces,
 	// all owned by this topology so workers never keep an old model alive.
 	private final ArrayBlockingQueue<Search> idle = new ArrayBlockingQueue<>(16);
+	private final ArrayBlockingQueue<KShortestPaths> idleForPaths = new ArrayBlockingQueue<>(16);
 
 	IndexedRouting(Graph<Node, RoadEdge<Node>> graph, long topologyVersion) {
 		this.topologyVersion = topologyVersion;
@@ -36,7 +39,7 @@ final class IndexedRouting {
 		incoming = new Adjacency(graph, nodes, ids, true);
 	}
 
-	private static final class Adjacency {
+	static final class Adjacency {
 		final int[] offsets;
 		// Reuse the same boxed vertex numbers as heap payloads across searches.
 		final Integer[] neighbors;
@@ -72,6 +75,19 @@ final class IndexedRouting {
 			search.forward.clear();
 			search.backward.clear();
 			idle.offer(search);
+		}
+	}
+
+	/** Up to k loopless paths, shortest first. Hidden edges are not used; null hides none. */
+	List<KShortestPaths.Path> findPaths(Node source, Node target, int k, Predicate<RoadEdge<Node>> hidden) {
+		Integer from = ids.get(source), to = ids.get(target);
+		if (from == null || to == null) throw new IllegalArgumentException("Unknown routing endpoint");
+		KShortestPaths search = idleForPaths.poll();
+		if (search == null) search = new KShortestPaths(outgoing, incoming);
+		try {
+			return search.find(from, to, k, hidden);
+		} finally {
+			idleForPaths.offer(search);
 		}
 	}
 
