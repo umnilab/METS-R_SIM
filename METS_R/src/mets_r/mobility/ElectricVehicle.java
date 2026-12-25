@@ -231,6 +231,15 @@ public class ElectricVehicle extends Vehicle {
 		this.goCharging(this.charging().chargerType(this));
 	}
 	
+	/** Head for the station first, then for the given destination, then for any trips queued behind it. */
+	public void planCharging(ChargingStation station, int nextZone, int nextRoad) {
+		this.onChargingRoute_ = true;
+		this.setState(Vehicle.CHARGING_TRIP);
+		this.activityPlan.add(1, new Plan(station.getID(), station.getClosestRoad(true), ContextCreator.getNextTick()));
+		this.activityPlan.add(2, new Plan(nextZone, nextRoad, ContextCreator.getNextTick()));
+		this.setNextPlan();
+	}
+
 	// Find a station with the given charger type and update the activity plan
 	public void goCharging(int chargerType) {
 		// Sanity check
@@ -244,11 +253,7 @@ public class ElectricVehicle extends Vehicle {
 		// Add a charging activity
 		ChargingStation cs = this.charging().selectStation(this, chargerType);
 		if(cs != null) {
-			this.onChargingRoute_ = true;
-			this.setState(Vehicle.CHARGING_TRIP);
-			this.addPlan(cs.getID(), cs.getClosestRoad(true), ContextCreator.getNextTick());
-			this.setNextPlan();
-			this.addPlan(current_dest_zone, current_dest_road, ContextCreator.getNextTick());
+			this.planCharging(cs, current_dest_zone, current_dest_road);
 			this.departure();
 			ContextCreator.logger.debug("Vehicle " + this.getID() + " is on route to charging.");
 		}

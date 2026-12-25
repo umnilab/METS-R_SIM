@@ -8,6 +8,7 @@ import java.nio.file.Path;
 import java.util.Random;
 import java.util.List;
 import java.util.ArrayList;
+import java.util.function.BooleanSupplier;
 import org.json.simple.JSONObject;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
@@ -27,7 +28,11 @@ import org.locationtech.jts.geom.Coordinate;
 import mets_r.ContextCreator;
 import mets_r.GlobalVariables;
 import mets_r.SnapshotUtil;
+import mets_r.behavior.Behaviors;
+import mets_r.behavior.CarFollowingBehavior;
+import mets_r.behavior.ChargingVehicleBehavior;
 import mets_r.communication.BSMDataStream;
+import mets_r.facility.ChargingStation;
 import mets_r.facility.ChargingStationContext;
 import mets_r.facility.SignalContext;
 import mets_r.data.input.SumoXML;
@@ -53,7 +58,8 @@ class VehiclePositionTest {
 	private final SumoXML sumo = SumoXML.data;
 	private final CityContext city = ContextCreator.cityContext;
 	private final int initTick = ContextCreator.initTick;
-	private final mets_r.behavior.CarFollowingBehavior followingModel = mets_r.behavior.Behaviors.carFollowing;
+	private final CarFollowingBehavior followingModel = Behaviors.carFollowing;
+	private final ChargingVehicleBehavior privateCharging = Behaviors.privateCharging;
 	private final float step = GlobalVariables.SIMULATION_STEP_SIZE;
 	private Field contextField, agentField;
 	private Object previousContext;
@@ -92,7 +98,8 @@ class VehiclePositionTest {
 		contextField.set(null, previousContext);
 		agentField.setInt(null, previousAgent);
 		ContextCreator.initTick = initTick;
-		mets_r.behavior.Behaviors.carFollowing = followingModel;
+		Behaviors.carFollowing = followingModel;
+		Behaviors.privateCharging = privateCharging;
 		GlobalVariables.SIMULATION_STEP_SIZE = step;
 		GlobalVariables.RandomGenerator = random;
 		GlobalVariables.NETWORK_FILE = network;
@@ -482,7 +489,7 @@ class VehiclePositionTest {
 	void accelerationUsesReservationsFromEitherRoadOrder(boolean sourceFirst) {
 		installVehicleContext();
 		GlobalVariables.SIMULATION_STEP_SIZE = 0.2f;
-		mets_r.behavior.Behaviors.carFollowing = mets_r.behavior.Behaviors.carFollowing("WIEDEMANN99");
+		Behaviors.carFollowing = Behaviors.carFollowing("WIEDEMANN99");
 		Lane target = connectTo(100);
 		Road down = target.getRoad();
 		Lane other = addLane(down, 202, 102, 3.5, 100);
@@ -1094,6 +1101,33 @@ class VehiclePositionTest {
 	}
 
 	@Test
+	void chargingComesBeforeTripsAlreadyQueued() {
+		var station = new ChargingStation(-1, 1, 1, 0, 0.3, 0.5);
+		station.setClosestRoad(road.getID(), true);
+		Behaviors.privateCharging = new ChargingVehicleBehavior() {
+			@Override
+			public String name() { return "TEST"; }
+			@Override
+			public boolean needsCharging(ElectricVehicle ev, BooleanSupplier canBeSpared) { return true; }
+			@Override
+			public int chargerType(ElectricVehicle ev) { return ChargingStation.L3; }
+			@Override
+			public ChargingStation selectStation(ElectricVehicle ev, int chargerType) { return station; }
+		};
+		var car = new ElectricVehicle(Vehicle.EV, 0);
+		car.initializePlan(1, road.getID(), 0);
+		car.addPlan(2, road.getID(), 0);
+		car.setNextPlan();
+		car.addPlan(3, road.getID(), 0); // requested during the trip to zone 2
+		assertTrue(car.enterNetwork(road, lane));
+
+		car.goCharging();
+		assertTrue(car.isOnChargingRoute());
+		assertEquals(-1, car.getDestID());
+		assertEquals(List.of(-1, 2, 3), car.getPlan().stream().map(Plan::getDestZoneID).toList());
+	}
+
+	@Test
 	@SuppressWarnings("unchecked")
 	void taxiIdListsAcceptMixedReferencesAndUseActualLength() {
 		installVehicleContext();
@@ -1171,7 +1205,7 @@ class VehiclePositionTest {
 	}
 
 	private Vehicle w99Car(double remaining, double speed) {
-		mets_r.behavior.Behaviors.carFollowing = mets_r.behavior.Behaviors.carFollowing("WIEDEMANN99");
+		Behaviors.carFollowing = Behaviors.carFollowing("WIEDEMANN99");
 		GlobalVariables.SIMULATION_STEP_SIZE = 0.2f;
 		Vehicle car = new Vehicle(Vehicle.GV, 0, 5.5);
 		road.teleportVehicle(car, lane, remaining);

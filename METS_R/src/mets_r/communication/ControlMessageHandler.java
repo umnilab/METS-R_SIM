@@ -6688,13 +6688,7 @@ public class ControlMessageHandler extends MessageHandler {
 		}
 
 		removeVehicleFromEnteringQueues(veh);
-		veh.setOnChargingRoute(true);
-		veh.setState(Vehicle.CHARGING_TRIP);
-		List<Plan> plans = veh.getPlan();
-		int chargeInsertIndex = Math.min(1, plans.size());
-		plans.add(chargeInsertIndex, new Plan(cs.getID(), chargingArrivalRoad.getID(), ContextCreator.getNextTick()));
-		plans.add(chargeInsertIndex + 1, new Plan(returnZoneID, returnRoadID, ContextCreator.getNextTick()));
-		veh.setNextPlan();
+		veh.planCharging(cs, returnZoneID, returnRoadID);
 		veh.departure(departureRoad);
 		return true;
 	}
