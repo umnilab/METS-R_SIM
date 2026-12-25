@@ -37,22 +37,32 @@ SCENARIOS = {
     "charging_without_dc": {**CHARGING, "minutes": 24, "without": "num_DC"},
     "charging_without_l2": {**CHARGING, "minutes": 24, "without": "num_L2"},
     "charging_without_bus": {**CHARGING, "minutes": 24, "without": "num_Bus"},
+    # Builds without mets_r.behavior crash in the first of these and take hours in the second.
+    # The optimistic range estimate lets EVs depart that cannot arrive without charging.
+    "queued_ev_trips": {**CHARGING, "minutes": 24, "queued": True, "EV_METERS_PER_KWH": 9000},
+    "k_shortest_paths": {**DENSE, "K_SHORTEST_PATH": "true"},
 }
 
 
-def private_inputs(folder, trips, window, zone_count):
-    """Write repeatable private EV and gasoline trips between Manhattan zones."""
+def private_inputs(folder, trips, window, zone_count, queued):
+    """Write repeatable private EV and gasoline trips between Manhattan zones.
+
+    A third of the EV trips use EVs with little charge. They make one trip each and charge
+    first or, with queued set, make two and often run short with the second trip waiting.
+    """
     rng = random.Random(7)
     names = (NYC / "zone/zone_centroid.csv").read_text(encoding="utf-8").splitlines()[1:]
     zones = [i for i, row in enumerate(names) if row.startswith("Manhattan")][:zone_count]
-    single = trips // 3  # these EVs start with little charge and make one trip each
-    ev = [(rng.randrange(window), v if v < single else single + rng.randrange(trips // 2)) for v in range(trips)]
+    low = trips // 3
+    level, thresholds = ((5, 25), "5,80") if queued else ((0.5, 2.2), "0.3,0.8")  # percent of capacity
+    ev = [(rng.randrange(window), v % (low // 2 if queued else low) if v < low else low + rng.randrange(trips // 2))
+          for v in range(trips)]
     gv = [(rng.randrange(window), 100000 + rng.randrange(trips * 2 // 3)) for _ in range(trips)]
     for name, rows in (("ev.csv", ev), ("gv.csv", gv)):
         (folder / name).write_text("vid,time_ind,origin,destination\n" + "".join(
             f"{v},{t},{rng.choice(zones)},{rng.choice(zones)}\n" for t, v in sorted(rows)), encoding="utf-8")
     (folder / "preference.csv").write_text("vehID,BatteryCapacity,BatteryLevel,LowerThres,UpperThres\n" + "".join(
-        f"{v},8,{round(rng.uniform(0.5, 2.2), 3)},0.3,0.8\n" if v < single else f"{v},60,55,0.1,0.8\n"
+        f"{v},8,{round(rng.uniform(*level), 3)},{thresholds}\n" if v < low else f"{v},60,55,0.1,0.8\n"
         for v in range(trips * 2)), encoding="utf-8")
 
 
@@ -67,7 +77,8 @@ def prepare(folder, name):
     (folder / "data").mkdir(parents=True)
     settings = dict(SCENARIOS[name])
     text = scenario(settings.pop("minutes"))
-    private_inputs(folder, settings.pop("trips"), settings.pop("window"), settings.pop("zones"))
+    private_inputs(folder, settings.pop("trips"), settings.pop("window"), settings.pop("zones"),
+                   settings.pop("queued", False))
     settings = {"RH_DEMAND_FACTOR": 1.5, "EV_DEMAND_FILE": (folder / "ev.csv").as_posix(),
                 "GV_DEMAND_FILE": (folder / "gv.csv").as_posix(),
                 "EV_CHARGING_PREFERENCE": (folder / "preference.csv").as_posix(), **settings}

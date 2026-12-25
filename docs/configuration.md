@@ -30,10 +30,15 @@ connections on `NETWORK_LISTEN_PORT = 51671`. Assign a different port to each co
 | `EV_BATTERY`, `TAXI_BATTERY`, `BUS_BATTERY` | Battery capacities in kWh for private EVs, taxis and buses. |
 | `CAR_FOLLOWING_MODEL` | Select `HERMAN`, `KRAUSS`, `IDM`, `WIEDEMANN74` or `WIEDEMANN99`. |
 | `LANE_CHANGING_MODEL` | Select `AHMED` or `LC2013`. |
+| `K_SHORTEST_PATH` | With `true`, drivers choose among the `K_VALUE` fastest routes by a logit model with scale `THETA_LOGIT` (per second). With `false`, they take the fastest route. |
+
+An unknown car-following or lane-changing model stops the run at startup.
 
 A controller can take over dispatching, repositioning or charging through
 `DISPATCHING_CONTROLLED_BY_CONTROL_APIS`, `REPOSITIONING_CONTROLLED_BY_CONTROL_APIS`
 or `CHARGING_CONTROLLED_BY_CONTROL_APIS`. Enable only the decisions the controller will make.
+Under controller charging, taxis and buses never charge on their own. A private EV still
+does when its battery cannot cover a trip.
 
 ## Charging stations
 
