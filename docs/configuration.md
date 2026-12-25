@@ -65,6 +65,7 @@ it fits within the rated energy for the update.
 
 Private EVs choose between Level 2 and DC fast charging when they pick a station.
 They weigh cost, charging time and the queues there, and keep that choice on arrival.
+Among stations with a free charger they prefer the cheapest, then the nearest.
 Taxis go to the nearest station with a fast charger. If it also has Level 2 chargers,
 the station assigns them one by the same criteria.
 

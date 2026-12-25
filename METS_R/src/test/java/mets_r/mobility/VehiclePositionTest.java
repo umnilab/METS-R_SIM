@@ -1307,6 +1307,19 @@ class VehiclePositionTest {
 	}
 
 	@Test
+	void theNearestOfTheCheapestStationsIsChosen() {
+		var near = station(-1, 1, 1);
+		var far = station(-2, 1, 1);
+		far.setCoord(at(5000, 0));
+		installStations(near, far);
+		var city = ContextCreator.getCityContext();
+		assertSame(near, city.findCheapestChargingStation(at(0, 0), ChargingStation.L2));
+		far.setPrice(ChargingStation.L2, 0.1);
+		assertSame(far, city.findCheapestChargingStation(at(0, 0), ChargingStation.L2));
+		assertSame(near, city.findNearestChargingStation(at(0, 0), ChargingStation.L2));
+	}
+
+	@Test
 	void stationsAddedOrRemovedDuringTheRunCount() {
 		installStations();
 		var stations = ContextCreator.getChargingStationContext();

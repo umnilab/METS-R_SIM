@@ -10,8 +10,8 @@ import mets_r.mobility.ElectricVehicle;
 
 /**
  * Private EVs charge once the battery is low or too weak for the trip. They
- * prefer the cheapest station in range, and weigh L2 against fast charging by
- * cost, time and the queues at the stations they would use.
+ * prefer the cheapest station in range, then the nearest, and weigh L2 against
+ * fast charging by cost, time and the queues at the stations they would use.
  */
 public final class PrivateCharging implements ChargingVehicleBehavior {
 	@Override
