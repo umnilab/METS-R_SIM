@@ -30,7 +30,9 @@ import mets_r.GlobalVariables;
 import mets_r.SnapshotUtil;
 import mets_r.behavior.Behaviors;
 import mets_r.behavior.CarFollowingBehavior;
+import mets_r.behavior.ChargingStationBehavior;
 import mets_r.behavior.ChargingVehicleBehavior;
+import mets_r.behavior.charging.PrivateCharging;
 import mets_r.communication.BSMDataStream;
 import mets_r.facility.ChargingStation;
 import mets_r.facility.ChargingStationContext;
@@ -60,6 +62,7 @@ class VehiclePositionTest {
 	private final int initTick = ContextCreator.initTick;
 	private final CarFollowingBehavior followingModel = Behaviors.carFollowing;
 	private final ChargingVehicleBehavior privateCharging = Behaviors.privateCharging;
+	private final ChargingStationBehavior stationBehavior = Behaviors.chargingStation;
 	private final boolean controlledCharging = GlobalVariables.CHARGING_CONTROLLED_BY_CONTROL_APIS;
 	private final float step = GlobalVariables.SIMULATION_STEP_SIZE;
 	private Field contextField, agentField;
@@ -101,6 +104,7 @@ class VehiclePositionTest {
 		ContextCreator.initTick = initTick;
 		Behaviors.carFollowing = followingModel;
 		Behaviors.privateCharging = privateCharging;
+		Behaviors.chargingStation = stationBehavior;
 		GlobalVariables.CHARGING_CONTROLLED_BY_CONTROL_APIS = controlledCharging;
 		GlobalVariables.SIMULATION_STEP_SIZE = step;
 		GlobalVariables.RandomGenerator = random;
@@ -1183,6 +1187,67 @@ class VehiclePositionTest {
 		car.reachDest();
 		assertFalse(car.isOnRoad());
 		assertEquals(Vehicle.NONE_OF_THE_ABOVE, car.getState());
+	}
+
+	private static int queueJoined(ChargingStation station, int chosen) {
+		var car = new ElectricVehicle(Vehicle.EV, 0);
+		car.setChargerType(chosen);
+		station.receiveEV(car);
+		station.processToAddEV();
+		return station.getQueuedL2Count() == 1 ? ChargingStation.L2 : ChargingStation.L3;
+	}
+
+	@ParameterizedTest
+	@CsvSource({"0", "1"})
+	void stationAssignsAChargerOnlyIfTheChosenTypeIsMissing(int chosen) {
+		int other = 1 - chosen;
+		Behaviors.chargingStation = new ChargingStationBehavior() {
+			@Override
+			public String name() { return "TEST"; }
+			@Override
+			public int assignCharger(ChargingStation station, ElectricVehicle ev, Random random) { return other; }
+			@Override
+			public double chargedSoc(double soc, double capacityKWh, double powerKW, double hours) { return soc; }
+		};
+		assertEquals(chosen, queueJoined(station(-1, 1, 1), chosen));
+		assertEquals(other, queueJoined(station(-1, 1, 1), ChargingStation.NONE_OF_THE_ABOVE));
+		assertEquals(other, queueJoined(station(-1, chosen, other), chosen));
+	}
+
+	@ParameterizedTest
+	@CsvSource({"0", "1"})
+	void privateCarsAvoidTheTypeWithALongQueue(int busy) {
+		var slow = station(-1, 1, 0);
+		var fast = station(-2, 0, 1);
+		installStations(slow, fast);
+		for (int i = 0; i < 100; i++) {
+			(busy == ChargingStation.L2 ? slow.getQueueL2() : fast.getQueueL3()).add(new ElectricVehicle(Vehicle.EV, 0));
+		}
+		var car = new ElectricVehicle(Vehicle.EV, 0);
+		car.setCurrentCoord(at(0, 0));
+		for (int i = 0; i < 20; i++) assertEquals(1 - busy, new PrivateCharging().chargerType(car));
+	}
+
+	@Test
+	void controllerChoosesTheChargerAndCannotPickAStationWithoutOne() {
+		var busOnly = new ChargingStation(-2, 0, 0, 1, 0.3, 0.5);
+		busOnly.setCoord(at(50, 0));
+		busOnly.setClosestRoad(road.getID(), true);
+		installStations(station(-1, 1, 1), busOnly);
+		var car = carToZone1(80);
+		ContextCreator.getVehicleContext().registerPrivateEV(42, car);
+		String request = "[{\"vehicleId\":42,\"isPrivate\":true,\"chargingStationId\":%d%s}]";
+
+		var refused = message(true, "goCharging", request.formatted(-2, ",\"chargerLevel\":1"));
+		assertEquals("error", refused.getAsJsonArray("data").get(0).getAsJsonObject().get("status").getAsString());
+		assertFalse(car.isOnChargingRoute());
+		for (String level : List.of(",\"chargerLevel\":1", "")) {
+			car.setOnChargingRoute(false);
+			var reply = message(true, "goCharging", request.formatted(-1, level));
+			assertEquals("ok", reply.getAsJsonArray("data").get(0).getAsJsonObject().get("status").getAsString(), reply.toString());
+			assertEquals(level.isEmpty() ? ChargingStation.NONE_OF_THE_ABOVE : ChargingStation.L3, car.getChargerType());
+			car.setDestID(1);
+		}
 	}
 
 	@Test

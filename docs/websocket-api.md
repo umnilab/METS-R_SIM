@@ -240,6 +240,26 @@ remain unchanged. `metersPerKwh` affects charging plans only.
 Changing capacity preserves the recharge thresholds and the default random
 initial charge fractions unless you specify `initialSoc`.
 
+## Charging commands
+
+Send `goCharging` to interrupt a vehicle's trip for a charging stop.
+It then continues that trip.
+
+```json
+{
+  "messageType": "goCharging",
+  "data": [{"vehicleId": 42, "isPrivate": true, "chargerLevel": 1, "chargingStationId": 0}]
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `chargerLevel` | `0` for Level 2, `1` for DC fast or `2` for a bus charger. The vehicle uses this type on arrival if the station has it. Without the field, the vehicle chooses for itself, or a given station assigns a charger. |
+| `chargingStationId` | `0` lets the simulator pick a station. Station IDs are negative. |
+
+A record fails if no suitable station exists or the given station has no charger
+for the vehicle.
+
 ## Lane access
 
 Send `setAccessControlledLane` with the [lane policy array](configuration.md) in `data`.

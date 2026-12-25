@@ -215,18 +215,21 @@ public class ChargingStation {
 	public void processToAddEV() {
 		List<ElectricVehicle> pending = Inbox.drain(this.toAddChargingEV, ElectricVehicle::getID);
 		for (ElectricVehicle ev : pending) {
-			if ((numL2 > 0) && (numL3 > 0)) {
-				if (Behaviors.chargingStation.assignCharger(this, ev, rand) == L2) {
-					queueChargingL2.add(ev);
-				} else {
-					queueChargingL3.add(ev);
-				}
-			} else if (numL2 > 0) {
-				queueChargingL2.add(ev);
-			} else if (numL3 > 0) {
-				queueChargingL3.add(ev);
-			}
+			(chargerTypeFor(ev) == L2 ? queueChargingL2 : queueChargingL3).add(ev);
 		}
+	}
+
+	/** The type the vehicle chose, if this station has it. */
+	private int chargerTypeFor(ElectricVehicle ev) {
+		if (numL2 <= 0) return L3;
+		if (numL3 <= 0) return L2;
+		int chosen = ev.getChargerType();
+		return chosen == L2 || chosen == L3 ? chosen : Behaviors.chargingStation.assignCharger(this, ev, rand);
+	}
+
+	/** Whether this station has a charger that fits the vehicle. */
+	public boolean canCharge(ElectricVehicle ev) {
+		return ev instanceof ElectricBus ? numBusCharger > 0 : numL2 > 0 || numL3 > 0;
 	}
 
 	// The three queues share the same energy limit and completion rule.

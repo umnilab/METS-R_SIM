@@ -63,10 +63,15 @@ at rated power throughout. With a `1.0` target, the exponential curve approaches
 full charge gradually. The station fills the last millionth of capacity once
 it fits within the rated energy for the update.
 
-The vehicle and station use the taper start for the high-charge preference
-when choosing a charger. Charging-time estimates use the target and rated
-power. The `RECHARGE_LEVEL_LOW` and `RECHARGE_LEVEL_HIGH` settings and their
-taxi and bus equivalents govern when vehicles seek charging.
+Private EVs choose between Level 2 and DC fast charging when they pick a station.
+They weigh cost, charging time and the queues there, and keep that choice on arrival.
+Taxis go to the nearest station with a fast charger. If it also has Level 2 chargers,
+the station assigns them one by the same criteria.
+
+Both choices use the taper start for the high-charge preference. Charging-time
+estimates use the target and rated power. The `RECHARGE_LEVEL_LOW` and
+`RECHARGE_LEVEL_HIGH` settings and their taxi and bus equivalents govern when
+vehicles seek charging.
 
 Loading a snapshot restores the saved charging thresholds. A reset to the
 in-memory starting state restores the original run settings.

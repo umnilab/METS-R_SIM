@@ -10,7 +10,8 @@ import mets_r.mobility.ElectricVehicle;
 
 /**
  * Private EVs charge once the battery is low or too weak for the trip. They
- * weigh L2 against fast charging and prefer the cheapest station in range.
+ * prefer the cheapest station in range, and weigh L2 against fast charging by
+ * cost, time and the queues at the stations they would use.
  */
 public final class PrivateCharging implements ChargingVehicleBehavior {
 	@Override
@@ -30,8 +31,16 @@ public final class PrivateCharging implements ChargingVehicleBehavior {
 
 	@Override
 	public int chargerType(ElectricVehicle ev) {
-		return ev.getRandom().nextDouble() < ChargerLogit.shareOfL2(ev, 0.0, 0.0)
-				? ChargingStation.L2 : ChargingStation.L3;
+		double shareOfL2 = ChargerLogit.shareOfL2(ev,
+				expectedWait(ev, ChargingStation.L2), expectedWait(ev, ChargingStation.L3));
+		return ev.getRandom().nextDouble() < shareOfL2 ? ChargingStation.L2 : ChargingStation.L3;
+	}
+
+	/** Hours. Zero if no station has this type of charger. */
+	private static double expectedWait(ElectricVehicle ev, int chargerType) {
+		ChargingStation station = cheapestThenNearest(ev, chargerType);
+		if (station == null) return 0.0;
+		return Math.max(0.0, chargerType == ChargingStation.L2 ? station.waitingTimeL2() : station.waitingTimeL3());
 	}
 
 	@Override

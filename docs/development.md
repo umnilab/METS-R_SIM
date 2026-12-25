@@ -56,7 +56,7 @@ holds the implementation in use, chosen once at startup.
 | `PassengerBehavior` | Bus or taxi, ride sharing and how long to wait | `LogitPassenger` |
 | `TaxiBehavior` | Matching requests to taxis and relocating idle taxis | `ZoneBasedTaxi` |
 | `ChargingVehicleBehavior` | When, where and with which charger to charge | `PrivateCharging`, `FleetCharging` |
-| `ChargingStationBehavior` | Which charger a car gets and how fast it charges | `TaperedCharging` |
+| `ChargingStationBehavior` | Which charger a car gets if it has not chosen one, and how fast it charges | `TaperedCharging` |
 
 To add a rule, implement the interface and select the new class in `Behaviors`.
 Add a setting to choose between rules once there are two.

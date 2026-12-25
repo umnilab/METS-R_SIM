@@ -298,6 +298,7 @@ public class SnapshotUtil {
 			m.put("batteryLevel", ev.getBatteryLevel());
 			m.put("batteryCapacity", ev.getBatteryCapacity());
 			m.put("onChargingRoute", ev.isOnChargingRoute());
+			m.put("chargerType", ev.getChargerType());
 			m.put("totalConsume", ev.getTotalConsume());
 			m.put("tripConsume", ev.getTripConsume());
 			m.put("linkConsume", ev.getLinkConsume());
@@ -1928,6 +1929,7 @@ public class SnapshotUtil {
 		if (vs.containsKey("batteryLevel")) ev.setBatteryLevelDirectly(toDouble(vs.get("batteryLevel")));
 		if (vs.containsKey("batteryCapacity")) ev.setBatteryCapacity(toDouble(vs.get("batteryCapacity")));
 		if (vs.containsKey("onChargingRoute")) ev.setOnChargingRoute(toBool(vs.get("onChargingRoute")));
+		if (vs.containsKey("chargerType")) ev.setChargerType(toInt(vs.get("chargerType")));
 		if (vs.containsKey("totalConsume")) ev.setTotalConsume(toDouble(vs.get("totalConsume")));
 		if (vs.containsKey("tripConsume")) ev.setTripConsume(toDouble(vs.get("tripConsume")));
 		if (vs.containsKey("linkConsume")) ev.setLinkConsume(toDouble(vs.get("linkConsume")));

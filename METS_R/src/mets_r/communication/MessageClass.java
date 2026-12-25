@@ -437,12 +437,12 @@ public class MessageClass{
     }
 
     // isPrivate: true = private vehicle (EV/GV), false = public vehicle (taxi)
-    // chargerLevel: 0 = L2, 1 = L3, 2 = BUS
+    // chargerLevel: 0 = L2, 1 = L3, 2 = BUS; without it the vehicle chooses, or the given station assigns one
     // chargingStationId: 0 = auto-select nearest/cheapest; negative integer = specific charging station ID
     class VehIDVehTypeChargerTypeCSID {
 	int vehicleId;
 	boolean isPrivate;
-	int chargerLevel;
+	Integer chargerLevel;
 	int chargingStationId;
 
     }

@@ -8,7 +8,7 @@ final class ChargerLogit {
 	private ChargerLogit() {
 	}
 
-	/** Probability of choosing L2. Pass zero waits (h) when no station has been chosen yet. */
+	/** Probability of choosing L2, given the expected waits in hours. */
 	static double shareOfL2(ElectricVehicle ev, double waitL2, double waitL3) {
 		double hoursL2 = hoursToTarget(ev, GlobalVariables.CHARGING_SPEED_L2);
 		double hoursL3 = hoursToTarget(ev, GlobalVariables.CHARGING_SPEED_DCFC);

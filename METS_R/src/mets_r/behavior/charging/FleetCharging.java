@@ -10,14 +10,16 @@ import mets_r.facility.CityContext;
 import mets_r.mobility.ElectricVehicle;
 
 /**
- * Taxis and buses use one type of charger at the nearest station. With
- * PROACTIVE_CHARGING they also charge earlier while the fleet can spare them.
+ * Taxis and buses go to the nearest station with one type of charger and take
+ * the charger it assigns. With PROACTIVE_CHARGING they also charge earlier
+ * while the fleet can spare them.
  */
 public final class FleetCharging implements ChargingVehicleBehavior {
-	private final int chargerType;
+	private final int stationType;
 
-	public FleetCharging(int chargerType) {
-		this.chargerType = chargerType;
+	/** @param stationType type of charger a station must have, ChargingStation.L3 or BUS */
+	public FleetCharging(int stationType) {
+		this.stationType = stationType;
 	}
 
 	@Override
@@ -33,11 +35,12 @@ public final class FleetCharging implements ChargingVehicleBehavior {
 
 	@Override
 	public int chargerType(ElectricVehicle ev) {
-		return this.chargerType;
+		return ChargingStation.NONE_OF_THE_ABOVE;
 	}
 
 	@Override
 	public ChargingStation selectStation(ElectricVehicle ev, int chargerType) {
+		if (chargerType == ChargingStation.NONE_OF_THE_ABOVE) chargerType = this.stationType;
 		CityContext city = ContextCreator.getCityContext();
 		ChargingStation station = city.findNearestChargingStation(ev.getCurrentCoord(), chargerType);
 		return station == null && chargerType == ChargingStation.L3

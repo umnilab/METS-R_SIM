@@ -80,6 +80,8 @@ public class ElectricVehicle extends Vehicle {
 	protected double batteryLevel; // current battery level, unit KWh
 	protected double mass; // mass of the vehicle in kg
 	protected boolean onChargingRoute_ = false;
+	/** Charger type chosen for this stop, or NONE_OF_THE_ABOVE to take what the station assigns. */
+	private int chargerType_ = ChargingStation.NONE_OF_THE_ABOVE;
 	protected double totalConsume; // Total energy consumption by this vehicle
 	protected double tripConsume; // Energy consumption for the latest accomplished trip
 	protected double linkConsume; // Parameters for storing energy consumptions
@@ -230,19 +232,21 @@ public class ElectricVehicle extends Vehicle {
 			ContextCreator.logger.warn("Vehicle " + this.getID() + " is already on route to charging.");
 			return false;
 		}
-		ChargingStation station = this.charging().selectStation(this, this.charging().chargerType(this));
+		int chargerType = this.charging().chargerType(this);
+		ChargingStation station = this.charging().selectStation(this, chargerType);
 		if (station == null) {
 			ContextCreator.logger.warn("Vehicle " + this.getID() + " cannot find charging station at coordinate: " + this.getCurrentCoord());
 			return false;
 		}
-		this.planCharging(station, this.getDestID(), this.getDestRoad());
+		this.planCharging(station, chargerType, this.getDestID(), this.getDestRoad());
 		this.departure();
 		ContextCreator.logger.debug("Vehicle " + this.getID() + " is on route to charging.");
 		return true;
 	}
 	
 	/** Head for the station first, then for the given destination, then for any trips queued behind it. */
-	public void planCharging(ChargingStation station, int nextZone, int nextRoad) {
+	public void planCharging(ChargingStation station, int chargerType, int nextZone, int nextRoad) {
+		this.chargerType_ = chargerType;
 		this.onChargingRoute_ = true;
 		this.setState(Vehicle.CHARGING_TRIP);
 		this.activityPlan.add(1, new Plan(station.getID(), station.getClosestRoad(true), ContextCreator.getNextTick()));
@@ -457,6 +461,8 @@ public class ElectricVehicle extends Vehicle {
 	/* Getters and setters for save/load support */
 	public boolean isOnChargingRoute() { return this.onChargingRoute_; }
 	public void setOnChargingRoute(boolean v) { this.onChargingRoute_ = v; }
+	public int getChargerType() { return this.chargerType_; }
+	public void setChargerType(int v) { this.chargerType_ = v; }
 	public void setTotalConsume(double v) { this.totalConsume = v; }
 	public void setTripConsume(double v) { this.tripConsume = v; }
 	public void setLinkConsume(double v) { this.linkConsume = v; }
