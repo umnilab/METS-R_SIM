@@ -6710,6 +6710,9 @@ public class ControlMessageHandler extends MessageHandler {
 			return true;
 		}
 
+		// Keep the trips queued behind this one. Taxis plan theirs again from their requests.
+		List<Plan> laterTrips = veh.getVehicleClass() == Vehicle.EV && veh.getPlan().size() > 1
+				? new ArrayList<Plan>(veh.getPlan().subList(1, veh.getPlan().size())) : List.of();
 		veh.getPlan().clear();
 		veh.setOriginID(anchorZoneID);
 		veh.setDestID(anchorZoneID);
@@ -6717,6 +6720,7 @@ public class ControlMessageHandler extends MessageHandler {
 		veh.setDestRoad(departureRoad);
 		veh.setCurrentCoord(departureRoad.getStartCoord());
 		veh.addPlan(anchorZoneID, departureRoad.getID(), ContextCreator.getCurrentTick());
+		veh.getPlan().addAll(laterTrips);
 		return true;
 	}
 

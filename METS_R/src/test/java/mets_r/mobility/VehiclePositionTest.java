@@ -1222,6 +1222,18 @@ class VehiclePositionTest {
 	}
 
 	@ParameterizedTest
+	@CsvSource({"true", "false"})
+	void chargingOnRequestKeepsLaterTrips(boolean onRoad) {
+		installStations(station(-1, 1, 1));
+		var car = carToZone1(80);
+		ContextCreator.getVehicleContext().registerPrivateEV(42, car);
+		if (!onRoad) car.leaveNetwork(); // still waiting to depart
+		car.addPlan(7, road.getID(), 0);
+		message(true, "goCharging", "[{\"vehicleId\":42,\"isPrivate\":true,\"chargingStationId\":-1}]");
+		assertEquals(List.of(-1, 1, 7), car.getPlan().stream().map(Plan::getDestZoneID).toList());
+	}
+
+	@ParameterizedTest
 	@CsvSource({"false", "true"})
 	void lowCarFinishesItsTripIfNoChargerIsUsable(boolean stationOffTheNetwork) {
 		var remote = new ChargingStation(-1, 1, 1, 0, 0.3, 0.5);
