@@ -103,7 +103,6 @@ public class ControlMessageHandler extends MessageHandler {
 		messageHandlers.put("releaseCoSimRoad", this::releaseCoSimRoad);
 		messageHandlers.put("initializeCoSimVeh", this::initializeCoSimVeh);
 		messageHandlers.put("teleportCoSimVeh", this::teleportCoSimVeh);
-		messageHandlers.put("cancelCoSimVeh", this::cancelCoSimVeh);
 		messageHandlers.put("teleportDigitalTwinVeh", this::teleportDigitalTwinVeh);
 		messageHandlers.put("enterRoadFromQueue", this::enterRoadFromQueue);
 
@@ -1936,69 +1935,6 @@ public class ControlMessageHandler extends MessageHandler {
 		} catch (Exception ex) {
 			ContextCreator.logger.error("Error processing teleportCoSimVeh: "
 					+ ex.toString(), ex);
-			jsonAns.put("status", "error");
-			jsonAns.put("message", ex.getMessage());
-		}
-		return jsonAns;
-	}
-
-	/**
-	 * Return vehicles from the external simulator to METS-R. Their segments stay under
-	 * external control, so each vehicle leaves them and enters the next native road on
-	 * its route through the normal entry queue. Vehicles METS-R already controls stay
-	 * as they are.
-	 *
-	 * <p>Input DATA: list of {@code {vehicleId, isPrivate}}.
-	 */
-	private synchronized HashMap<String, Object> cancelCoSimVeh(JSONObject jsonMsg) {
-		HashMap<String, Object> jsonAns = new HashMap<String, Object>();
-		if (!jsonMsg.containsKey("data")) {
-			jsonAns.put("message", "No DATA field found in the control message");
-			jsonAns.put("status", "error");
-			return jsonAns;
-		}
-		try {
-			TypeToken<Collection<VehIDVehType>> collectionType = new TypeToken<Collection<VehIDVehType>>() {};
-			Collection<VehIDVehType> requests = new Gson().fromJson(
-					jsonMsg.get("data").toString(), collectionType.getType());
-			ArrayList<Object> jsonData = new ArrayList<Object>();
-			int successCount = 0;
-			for (VehIDVehType request : requests) {
-				Vehicle vehicle = request.isPrivate
-						? ContextCreator.getVehicleContext().getPrivateVehicle(request.vehicleId)
-						: ContextCreator.getVehicleContext().getPublicVehicle(request.vehicleId);
-				boolean external = vehicle != null && vehicle.isUnderCoSimControl();
-				Road entryRoad = external ? vehicle.resumeNativeControl() : null;
-				boolean cancelled = vehicle != null && (!external || entryRoad != null);
-				HashMap<String, Object> record;
-				if (cancelled) {
-					vehicle.setAttackVehicle(false);
-					record = statusRecord("vehicleId", request.vehicleId, "ok");
-					record.put("releasedFromCoSim", external);
-					if (external) {
-						record.put("queuedRoadId", entryRoad.getOrigID());
-						record.put("entryWaitSeconds", vehicle.getEntryWaitSeconds());
-					}
-					successCount++;
-				} else if (vehicle == null) {
-					record = coSimTeleportFailure(request.vehicleId, "VEHICLE_NOT_FOUND", "Vehicle not found");
-				} else {
-					record = coSimTeleportFailure(request.vehicleId, "NO_NATIVE_ROAD_AHEAD",
-							"The rest of the vehicle's route is under external control");
-				}
-				record.put("isPrivate", request.isPrivate);
-				record.put("cancelled", cancelled);
-				if (vehicle != null) {
-					record.put("controlMode", cancelled ? "native" : "cosim");
-					record.put("externalPoseAuthoritative", !cancelled);
-				}
-				jsonData.add(record);
-			}
-			jsonAns.put("data", jsonData);
-			jsonAns.put("status", successCount == requests.size() ? "ok"
-					: successCount == 0 ? "error" : "partial");
-		} catch (Exception ex) {
-			ContextCreator.logger.error("Error processing cancelCoSimVeh", ex);
 			jsonAns.put("status", "error");
 			jsonAns.put("message", ex.getMessage());
 		}

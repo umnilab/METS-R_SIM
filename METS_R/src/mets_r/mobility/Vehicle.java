@@ -1004,15 +1004,12 @@ public class Vehicle {
 		this.departurableExcursionStartTick = -1;
 	}
 	private void scheduleRecovery(Road road) {
-		scheduleRecovery(road, road.getTravelTime());
-	}
-	private void scheduleRecovery(Road road, double seconds) {
 		if (this.hasPendingRecovery()) return;
 		int now = ContextCreator.getCurrentTick();
 		long delay = sameRoad(road, this.lastDeparturableRoad_)
 				? this.getDeparturableExcursionTicks() : 0;
-		// Round up so the conversion to ticks never shortens recovery.
-		delay += (int) Math.ceil(seconds / GlobalVariables.SIMULATION_STEP_SIZE);
+		// getTravelTime() is in seconds; ceil so rounding never shortens recovery.
+		delay += (int) Math.ceil(road.getTravelTime() / GlobalVariables.SIMULATION_STEP_SIZE);
 		this.recoveryRoad_ = road;
 		this.recoveryReadyTick = (int) Math.min(Integer.MAX_VALUE, (long) now + delay);
 		this.pauseDeparturableExcursion();
@@ -1127,12 +1124,8 @@ public class Vehicle {
 		ContextCreator.logger.info(msg.toString());
 	}
 
-	private void queueDepartureFromRoad(Road departureRoad) {
-		queueDepartureFromRoad(departureRoad, departureRoad.getTravelTime());
-	}
-
-	private synchronized void queueDepartureFromRoad(Road departureRoad, double delaySeconds) {
-		this.scheduleRecovery(departureRoad, delaySeconds);
+	private synchronized void queueDepartureFromRoad(Road departureRoad) {
+		this.scheduleRecovery(departureRoad);
 		departureRoad = this.recoveryRoad_;
 		this.clearShadowImpact();
 		this.removeFromCurrentLane();
@@ -1445,48 +1438,6 @@ public class Vehicle {
 		}
 		this.setNextLaneTarget(assertedLane);
 		return true;
-	}
-
-	/** The road this vehicle is on, or the one it is waiting to enter. */
-	private Road currentOrQueuedRoad() {
-		return this.onRoad ? this.road : ContextCreator.getRoadContext().getEnteringRoadForVehicle(this);
-	}
-
-	/** Whether an external simulator drives this vehicle or decides when it enters its road. */
-	public boolean isUnderCoSimControl() {
-		Road current = this.currentOrQueuedRoad();
-		return current != null && current.getControlType() == Road.COSIM;
-	}
-
-	/**
-	 * Take this vehicle back from the external simulator while its segment stays under external
-	 * control. It waits at the next native road on its route, for the time it would have needed to
-	 * get there, and enters that road once there is room.
-	 *
-	 * @return that road, or null, without any change, if the rest of the route is externally controlled
-	 */
-	public synchronized Road resumeNativeControl() {
-		Road current = this.currentOrQueuedRoad();
-		List<Road> route = this.roadPath;
-		if (route == null || route.isEmpty()) { // Unprojected external poses discard the route.
-			route = RouteContext.shortestPathRouteIgnoringAccess(current, this.destRoad_, this.rand_route_only);
-		}
-		if (route == null) return null;
-		int position = route.indexOf(current);
-		if (position < 0 && current instanceof ConnectorRoad) {
-			position = route.indexOf(((ConnectorRoad) current).getTargetRoad()) - 1;
-		}
-		double seconds = this.getRoutingOriginFraction(current) * current.getTravelTime();
-		for (Road next : route.subList(Math.max(0, position + 1), route.size())) {
-			if (next.getControlType() != Road.COSIM && isDeparturableRoad(next)) {
-				this.recoveryRoad_ = null; // It may have been waiting for the controlled road.
-				this.recoveryReadyTick = -1;
-				this.queueDepartureFromRoad(next, seconds);
-				return next;
-			}
-			seconds += next.getTravelTime();
-		}
-		return null;
 	}
 
 	/** Place this vehicle on a native segment after an external observation. */
