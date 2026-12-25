@@ -1178,6 +1178,50 @@ class VehiclePositionTest {
 	}
 
 	@ParameterizedTest
+	@CsvSource({"0", "5"}) // charges on the way, or once the trip is over
+	void aChargingStopDoesNotCountATripTwice(double battery) {
+		installStations(station(-1, 0, 1));
+		var car = carToZone1(battery);
+		var zone = ContextCreator.getZoneContext().get(1);
+		boolean arrivedFirst = battery > 0;
+		if (arrivedFirst) car.reachDest();
+		assertEquals(arrivedFirst ? 1 : 0, zone.arrivedPrivateEVTrip);
+
+		car.reachDest(); // at the station
+		car.setBatteryLevel(90);
+		car.finishCharging(-1, "L3");
+		assertEquals(arrivedFirst ? Vehicle.CHARGING_TRIP : Vehicle.PRIVATE_TRIP, car.getState());
+		ContextCreator.initTick -= 1000; // the way back starts now
+		assertTrue(car.enterNetwork(road));
+		car.reachDest();
+		assertEquals(1, zone.arrivedPrivateEVTrip);
+		assertEquals(Vehicle.NONE_OF_THE_ABOVE, car.getState());
+		assertFalse(car.isOnRoad());
+	}
+
+	@Test
+	void chargingStopSurvivesACheckpoint() throws Exception {
+		installVehicleContext();
+		var restore = SnapshotUtil.class.getDeclaredMethod("restoreEVFields", ElectricVehicle.class, java.util.HashMap.class);
+		restore.setAccessible(true);
+		var car = new ElectricVehicle(Vehicle.EV, 0);
+		car.initializePlan(1, road.getID(), 0);
+		car.setState(Vehicle.NONE_OF_THE_ABOVE);
+		car.planCharging(station(-1, 1, 1), ChargingStation.L3, 1, road.getID());
+		var saved = SnapshotUtil.snapshotVehicle(car);
+		var copy = new ElectricVehicle(Vehicle.EV, 0);
+		restore.invoke(null, copy, saved);
+		assertEquals(ChargingStation.L3, copy.getChargerType());
+		assertEquals(Vehicle.NONE_OF_THE_ABOVE, copy.getStateBeforeCharging());
+
+		saved.keySet().removeAll(List.of("chargerType", "stateBeforeCharging")); // as in older files
+		var legacy = new ElectricVehicle(Vehicle.EV, 0);
+		restore.invoke(null, legacy, saved);
+		assertEquals(ChargingStation.NONE_OF_THE_ABOVE, legacy.getChargerType());
+		assertEquals(Vehicle.PRIVATE_TRIP, legacy.getStateBeforeCharging());
+	}
+
+	@ParameterizedTest
 	@CsvSource({"false", "true"})
 	void lowCarFinishesItsTripIfNoChargerIsUsable(boolean stationOffTheNetwork) {
 		var remote = new ChargingStation(-1, 1, 1, 0, 0.3, 0.5);

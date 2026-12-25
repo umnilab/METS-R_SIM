@@ -82,6 +82,8 @@ public class ElectricVehicle extends Vehicle {
 	protected boolean onChargingRoute_ = false;
 	/** Charger type chosen for this stop, or NONE_OF_THE_ABOVE to take what the station assigns. */
 	private int chargerType_ = ChargingStation.NONE_OF_THE_ABOVE;
+	/** State before this charging stop, to resume an interrupted trip afterwards. */
+	private int stateBeforeCharging_ = Vehicle.NONE_OF_THE_ABOVE;
 	protected double totalConsume; // Total energy consumption by this vehicle
 	protected double tripConsume; // Energy consumption for the latest accomplished trip
 	protected double linkConsume; // Parameters for storing energy consumptions
@@ -195,9 +197,9 @@ public class ElectricVehicle extends Vehicle {
 		    	this.setNextPlan();
 		    	this.departure();
 		    }
-			else if (!this.goChargingIfNeeded(() -> true)) {
-				this.vehicleState = Vehicle.NONE_OF_THE_ABOVE;
-				this.leaveNetwork();
+			else {
+				this.vehicleState = Vehicle.NONE_OF_THE_ABOVE; // The trip is over, even if the EV goes to charge now.
+				if (!this.goChargingIfNeeded(() -> true)) this.leaveNetwork();
 			}
 		}
 	}
@@ -247,6 +249,7 @@ public class ElectricVehicle extends Vehicle {
 	/** Head for the station first, then for the given destination, then for any trips queued behind it. */
 	public void planCharging(ChargingStation station, int chargerType, int nextZone, int nextRoad) {
 		this.chargerType_ = chargerType;
+		this.stateBeforeCharging_ = this.getState();
 		this.onChargingRoute_ = true;
 		this.setState(Vehicle.CHARGING_TRIP);
 		this.activityPlan.add(1, new Plan(station.getID(), station.getClosestRoad(true), ContextCreator.getNextTick()));
@@ -415,7 +418,8 @@ public class ElectricVehicle extends Vehicle {
 		//Put vehicle back to the departure link of the charging station
 		this.onChargingRoute_ = false;
 		this.setNextPlan(); // Return to where it was before goCharging
-		this.setState(Vehicle.PRIVATE_TRIP);
+		// Without a trip to finish, the way back still belongs to the charging trip.
+		this.setState(this.stateBeforeCharging_ == Vehicle.PRIVATE_TRIP ? Vehicle.PRIVATE_TRIP : Vehicle.CHARGING_TRIP);
 		this.departure(ContextCreator.getChargingStationContext().get(chargerID).getClosestRoad(false)); 
 	}
 	
@@ -461,6 +465,8 @@ public class ElectricVehicle extends Vehicle {
 	/* Getters and setters for save/load support */
 	public boolean isOnChargingRoute() { return this.onChargingRoute_; }
 	public void setOnChargingRoute(boolean v) { this.onChargingRoute_ = v; }
+	public int getStateBeforeCharging() { return this.stateBeforeCharging_; }
+	public void setStateBeforeCharging(int v) { this.stateBeforeCharging_ = v; }
 	public int getChargerType() { return this.chargerType_; }
 	public void setChargerType(int v) { this.chargerType_ = v; }
 	public void setTotalConsume(double v) { this.totalConsume = v; }

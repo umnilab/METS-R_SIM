@@ -57,6 +57,10 @@ such as `agg_output/4000_40/`. Use the CSV headers for exact field names.
 | `ChargerLog` | Waiting and charging durations and initial battery level. |
 | `UnfinishedTripLog` | Trips still active when the simulation ends. |
 
+A private EV that charges after its trip has ended drives back to its destination.
+`EVLog` records both legs with `tripType` 4 (charging), and the `arrivedPrivateEVTrip`
+counters include the trip once.
+
 [AggregatedLogger](https://github.com/umnilab/METS-R_SIM/blob/master/METS_R/src/mets_r/data/output/AggregatedLogger.java) defines the headers.
 A short run may produce only a header for events that have yet to occur.
 
