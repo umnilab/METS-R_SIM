@@ -8,6 +8,8 @@ import mets_r.behavior.carfollowing.Wiedemann74CarFollowing;
 import mets_r.behavior.carfollowing.Wiedemann99CarFollowing;
 import mets_r.behavior.lanechanging.AhmedLaneChanging;
 import mets_r.behavior.lanechanging.Lc2013LaneChanging;
+import mets_r.behavior.routechoice.LogitPathChoice;
+import mets_r.behavior.routechoice.ShortestPathChoice;
 
 /** The behaviors in use, chosen once from Data.properties. */
 public final class Behaviors {
@@ -16,6 +18,8 @@ public final class Behaviors {
 
 	public static CarFollowingBehavior carFollowing = carFollowing(GlobalVariables.CAR_FOLLOWING_MODEL);
 	public static LaneChangingBehavior laneChanging = laneChanging(GlobalVariables.LANE_CHANGING_MODEL);
+	public static RouteChoiceBehavior routeChoice = GlobalVariables.K_SHORTEST_PATH
+			? new LogitPathChoice() : new ShortestPathChoice();
 
 	public static CarFollowingBehavior carFollowing(String name) {
 		return switch (name) {

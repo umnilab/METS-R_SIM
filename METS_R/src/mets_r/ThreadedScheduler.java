@@ -8,6 +8,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Phaser;
 
+import mets_r.behavior.Behaviors;
 import mets_r.facility.ChargingStation;
 import mets_r.facility.Road;
 import mets_r.facility.RoadContext;
@@ -394,9 +395,9 @@ public class ThreadedScheduler {
 	}
 
 	private void precomputeModeSplitCachesIfNeeded() {
-		// K-shortest-path mode consumes per-zone random numbers while choosing a
-		// path, so retain the original sequential behavior in that configuration.
-		if (GlobalVariables.K_SHORTEST_PATH
+		// Choosing among several paths consumes per-zone random numbers, so retain
+		// the original sequential behavior in that configuration.
+		if (Behaviors.routeChoice.paths() > 1
 				|| ContextCreator.getCurrentTick() == GlobalVariables.SIMULATION_STOP_TIME) return;
 		int hour = Zone.currentModeSplitHour();
 		if (this.lastModeSplitPrecomputeHour == hour) return;

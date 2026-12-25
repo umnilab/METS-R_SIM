@@ -17,6 +17,7 @@ import java.util.function.ToIntFunction;
 
 import mets_r.ContextCreator;
 import mets_r.GlobalVariables;
+import mets_r.behavior.Behaviors;
 import mets_r.facility.*;
 import mets_r.runtime.ModelContext;
 import mets_r.spatial.Geography;
@@ -610,7 +611,7 @@ public class VehicleContext extends ModelContext<Vehicle> {
 			this.recoveryPathCache.clear();
 			this.recoveryAccessEpoch = accessEpoch;
 		}
-		if (GlobalVariables.K_SHORTEST_PATH) {
+		if (Behaviors.routeChoice.paths() > 1) {
 			if (!this.recoveryPathCache.isEmpty()) {
 				this.recoveryPathCache.clear();
 			}

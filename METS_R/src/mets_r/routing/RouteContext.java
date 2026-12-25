@@ -168,7 +168,7 @@ public class RouteContext {
 			boolean allowRestrictedOriginExit) {
 		if (routing == null) return null;
 		try {
-			return routing.computeRoute(originRoad, destRoad, originNode, destNode, rand, false, category, allowRestrictedOriginExit);
+			return routing.computeRoute(originRoad, destRoad, originNode, destNode, rand, category, allowRestrictedOriginExit);
 		} catch (Exception ex) {
 			return null;
 		}

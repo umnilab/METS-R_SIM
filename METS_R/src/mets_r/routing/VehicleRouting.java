@@ -19,7 +19,7 @@ import org.jgrapht.Graph;
 import org.jgrapht.GraphPath;
 
 import mets_r.ContextCreator;
-import mets_r.GlobalVariables;
+import mets_r.behavior.Behaviors;
 import mets_r.facility.ConnectorRoad;
 import mets_r.facility.Lane;
 import mets_r.facility.LaneAccessControl;
@@ -268,124 +268,49 @@ public class VehicleRouting {
 		return roadPath_;
 	}
  
+	/** The random generator is null when the route only serves to estimate a travel time. */
 	List<Road> computeRoute(Road currentRoad, Road destRoad, Node currNode, Node destNode,
-			Random rand, boolean logFailure, int category, boolean allowRestrictedOriginExit) {
+			Random rand, int category, boolean allowRestrictedOriginExit) {
 		SHARED_GRAPH_LOCK.readLock().lock();
 		try {
-			return computeRouteLocked(currentRoad, destRoad, currNode, destNode, rand, logFailure, category, allowRestrictedOriginExit);
+			if (rand != null && Behaviors.routeChoice.paths() > 1) {
+				return choosePath(currentRoad, destRoad, currNode, destNode, rand, category, allowRestrictedOriginExit);
+			}
+			// An unrestricted optimum is still the optimum when every movement is legal.
+			// Most trips do not touch a controlled lane, so preserve their ordinary cached
+			// Dijkstra path and only pay for the filtered view on an affected route.
+			if (category != 0 && LaneAccessControl.hasRestrictions()) {
+				List<Road> unrestricted = shortestPath(currentRoad, destRoad, currNode, destNode, 0, false);
+				if (unrestricted == null || RouteContext.isRouteAccessible(unrestricted, category, allowRestrictedOriginExit)) return unrestricted;
+			}
+			return shortestPath(currentRoad, destRoad, currNode, destNode, category, allowRestrictedOriginExit);
 		} finally {
 			SHARED_GRAPH_LOCK.readLock().unlock();
 		}
 	}
 
-	private List<Road> computeRouteLocked(Road currentRoad, Road destRoad, Node currNode,
-			Node destNode, Random rand, boolean logFailure, int category, boolean allowRestrictedOriginExit) {
-		// An unrestricted optimum is still the optimum when every movement is legal.
-		// Most trips do not touch a controlled lane, so preserve their ordinary cached
-		// Dijkstra path and only pay for the filtered view on an affected route.
-		if (category != 0 && LaneAccessControl.hasRestrictions()
-				&& !(GlobalVariables.K_SHORTEST_PATH && rand != null)) {
-			List<Road> unrestricted = computeRouteLocked(currentRoad, destRoad,
-					currNode, destNode, rand, false, 0, false);
-			if (unrestricted == null || RouteContext.isRouteAccessible(unrestricted, category, allowRestrictedOriginExit)) return unrestricted;
+	private List<Road> choosePath(Road currentRoad, Road destRoad, Node currNode, Node destNode,
+			Random rand, int category, boolean allowRestrictedOriginExit) {
+		List<GraphPath<Node, RoadEdge<Node>>> paths = new YenKShortestPath<Node, RoadEdge<Node>>(
+				accessNetwork(category, currentRoad, allowRestrictedOriginExit))
+				.getPaths(currNode, destNode, Behaviors.routeChoice.paths());
+		if (paths.isEmpty()) return null;
+		double[] travelTimes = paths.stream().mapToDouble(GraphPath::getWeight).toArray();
+		List<Road> route = new ArrayList<Road>();
+		route.add(currentRoad);
+		for (RoadEdge<Node> edge : paths.get(Behaviors.routeChoice.choose(travelTimes, rand)).getEdgeList()) {
+			int roadID = ContextCreator.getCityContext().getRoadIDFromEdge(edge);
+			if (roadID >= 0) route.add(ContextCreator.getRoadContext().get(roadID));
 		}
-		List<Road> roadPath_ = null;
-		List<RoadEdge<Node>> shortestPath = null;
+		route.add(destRoad);
+		return route;
+	}
 
-		// Get the edges that make up the shortest path
-		int K = GlobalVariables.K_VALUE;
-		double theta = GlobalVariables.THETA_LOGIT;
-		
-		if (currentRoad.getID() == destRoad.getID()) { // Origin and destination road is the same
-			roadPath_ = new ArrayList<Road>();
-			roadPath_.add(currentRoad);
-		}
-		else {
-			if (GlobalVariables.K_SHORTEST_PATH && rand != null) { // rand is null when this is used merely for travel time estimation
-				// Find the k-shortest path
-				YenKShortestPath<Node, RoadEdge<Node>> ksp = new YenKShortestPath<Node, RoadEdge<Node>>(
-						accessNetwork(category, currentRoad, allowRestrictedOriginExit));
-				List<GraphPath<Node, RoadEdge<Node>>> kshortestPath = ksp.getPaths(currNode, destNode, K);
-				if (kshortestPath == null || kshortestPath.isEmpty()) {
-					if (logFailure) logNoPath(currentRoad, destRoad);
-					return null;
-				}
-	
-				List<Double> pathLength = new ArrayList<Double>();
-				List<Double> pathProb = new ArrayList<Double>();
-				List<Double> cumProb = new ArrayList<Double>();
-				double total = 0.0;
-	
-				for (GraphPath<Node, RoadEdge<Node>> kpath : kshortestPath) {
-					pathLength.add(kpath.getWeight());
-				}
-				for (int i = 0; i < kshortestPath.size(); i++) {
-					total = total + Math.exp(-theta * pathLength.get(i));
-				}
-	
-				// Calculate the probability
-				for (int i = 0; i < kshortestPath.size(); i++) {
-					double prob = Math.exp(-theta * pathLength.get(i)) / total;
-					pathProb.add(prob);
-					if (i == 0)
-						cumProb.add(i, prob);
-					else
-						cumProb.add(i, cumProb.get(i - 1) + prob);
-				}
-	
-				// Find the path to go
-				int k = 0;
-				double random = rand.nextDouble();
-				for (int i = 0; i < kshortestPath.size(); i++) {
-					if (random < cumProb.get(i)) {
-						k = i;
-						break;
-					}
-				}
-				shortestPath = kshortestPath.get(k).getEdgeList();
-	
-			} else { // Single shortest path
-				CachedShortestPath cachedPath = getOrComputeDeterministicPath(currNode, destNode, category, currentRoad, allowRestrictedOriginExit);
-				if (cachedPath != null) {
-					if (cachedPath.intermediateRoadIDs == null) {
-						if (logFailure) logNoPath(currentRoad, destRoad);
-						return null;
-					}
-					return materializeCachedPath(currentRoad, destRoad,
-							cachedPath.intermediateRoadIDs);
-				}
-				try {
-					BidirectionalDijkstraShortestPath<Node, RoadEdge<Node>> sp = new BidirectionalDijkstraShortestPath<Node, RoadEdge<Node>>(
-							accessNetwork(category, currentRoad, allowRestrictedOriginExit));
-					GraphPath<Node, RoadEdge<Node>> graphPath = sp.getPath(currNode, destNode);
-					if (graphPath == null) {
-						if (logFailure) logNoPath(currentRoad, destRoad);
-						return null;
-					}
-					shortestPath = graphPath.getEdgeList();
-				}
-				catch(Exception e) {
-					if (logFailure) {
-						ContextCreator.logger.warn("Routing engine error between " + Road.label(currentRoad) + ", "
-								+ Road.label(destRoad) + ": " + e.getMessage());
-					}
-				}
-			}
-	
-			// Find the roads which are associated with these edges
-			if (shortestPath != null) { // Found the shortest path
-				roadPath_ = new ArrayList<Road>();
-				roadPath_.add(currentRoad);
-				for (RoadEdge<Node> edge : shortestPath) {
-					int roadID = ContextCreator.getCityContext().getRoadIDFromEdge(edge);
-					if(roadID >= 0) {
-						roadPath_.add(ContextCreator.getRoadContext().get(roadID));
-					}
-				}
-				roadPath_.add(destRoad);
-			}
-		}
-		return roadPath_;
+	private List<Road> shortestPath(Road currentRoad, Road destRoad, Node currNode, Node destNode,
+			int category, boolean allowRestrictedOriginExit) {
+		CachedShortestPath path = getOrComputeDeterministicPath(currNode, destNode, category, currentRoad, allowRestrictedOriginExit);
+		return path == null || path.intermediateRoadIDs == null ? null
+				: materializeCachedPath(currentRoad, destRoad, path.intermediateRoadIDs);
 	}
 
 	private CachedShortestPath getOrComputeDeterministicPath(Node currNode, Node destNode, int category,
@@ -464,9 +389,7 @@ public class VehicleRouting {
 		try {
 			edges = deterministicPathEdges(currNode, destNode, category, origin, allowRestrictedOriginExit);
 		} catch (Exception e) {
-			// Preserve the existing error path and logging by falling through to the
-			// uncached computation in computeRouteLocked.
-			return null;
+			return null; // not cached; RouteContext then searches the road adjacency
 		}
 		if (edges == null) return CachedShortestPath.noPath();
 
@@ -488,12 +411,6 @@ public class VehicleRouting {
 		for (int roadID : intermediateRoadIDs) roadPath.add(roadContext.get(roadID));
 		roadPath.add(destRoad);
 		return roadPath;
-	}
-
-	private void logNoPath(Road currentRoad, Road destRoad) {
-		ContextCreator.logger.warn("No routing path between " + Road.label(currentRoad) + ", "
-				+ Road.label(destRoad) + " originAllowed=" + currentRoad.canBeOrigin()
-				+ " destAllowed=" + destRoad.canBeDest());
 	}
 
 	private static final class DeterministicRouteCache {
