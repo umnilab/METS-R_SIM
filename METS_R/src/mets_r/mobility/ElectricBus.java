@@ -262,8 +262,7 @@ public class ElectricBus extends ElectricVehicle {
 					}
 				}
 				
-				if (this.charging().needsCharging(this,
-						() -> !ContextCreator.bus_schedule.hasSchedule(this.stopZones.get(0)))) {
+				if (this.shouldCharge(() -> !ContextCreator.bus_schedule.hasSchedule(this.stopZones.get(0)))) {
 					this.goCharging();
 			} else {
 				// Capture the return delay while the completed road is still attached.
