@@ -5,6 +5,6 @@ package mets_r.behavior;
  * instance serves every worker thread, and per-agent values stay on the agent.
  */
 public interface Behavior {
-	/** The setting in Data.properties that selects this behavior. */
+	/** Identifies the behavior in Data.properties and in messages. */
 	String name();
 }

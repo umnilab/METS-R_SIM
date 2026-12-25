@@ -1,9 +1,12 @@
 package mets_r.mobility;
 
 import java.io.IOException;
+import java.util.function.BooleanSupplier;
 
 import mets_r.ContextCreator;
 import mets_r.GlobalVariables;
+import mets_r.behavior.Behaviors;
+import mets_r.behavior.ChargingVehicleBehavior;
 import mets_r.facility.ChargingStation;
 import mets_r.facility.Road;
 
@@ -190,10 +193,7 @@ public class ElectricVehicle extends Vehicle {
 		    	this.setNextPlan();
 		    	this.departure();
 		    }
-			else if(batteryLevel <= lowerBatteryRechargeLevel_
-					&& !GlobalVariables.CHARGING_CONTROLLED_BY_CONTROL_APIS) {
-				// Built-in charging trigger is bypassed when an external
-				// Control API owns charging decisions.
+			else if (this.shouldCharge(() -> true)) {
 				super.reachDestButNotLeave(); // Go charging
 				this.goCharging();
 			}
@@ -204,39 +204,34 @@ public class ElectricVehicle extends Vehicle {
 		}
 	}
 	
-	// Decide which charger to select
-	public int decideChargerType() {
-		double shareOfL2 = ChargingStation.shareOfL2(this, 0.0, 0.0);
-		double random = rand.nextDouble();
-		if (random < shareOfL2) {
-			return ChargingStation.L2;
-		} else {
-			return ChargingStation.L3;
-		}
+	/** The charging rules for this kind of vehicle. */
+	public ChargingVehicleBehavior charging() {
+		return Behaviors.privateCharging;
 	}
-	
+
 	@Override
 	public void appendToRoad(Road road) {
 		super.appendToRoad(road);
 		
 		// Track the remaining mileage and the estimated remaining distance
 		if(this.getState() == Vehicle.PRIVATE_TRIP) {
-			// Check if vehicle has enough battery
-			if((!this.hasEnoughBattery(this.getDistToTravel())) && (this.batteryLevel < this.higherBatteryRechargeLevel_)) {
+			if (this.charging().needsChargingEnRoute(this)) {
 				ContextCreator.logger.warn("Not enough battery for vehicle:" + this.getID() +" with battery:" + this.batteryLevel + "kWh but has distance:"+ this.getDistToTravel() + "m to go!");
 				this.goCharging();
 			}
 		}
 	}
 	
-	// Find the closest charging station and insert a plan to go to charging station into the current activity plan
+	/** Whether to charge now. The built-in rule is bypassed if the control API owns charging. */
+	protected boolean shouldCharge(BooleanSupplier canBeSpared) {
+		return !GlobalVariables.CHARGING_CONTROLLED_BY_CONTROL_APIS && this.charging().needsCharging(this, canBeSpared);
+	}
+
 	public void goCharging() {
-		// Add a charging activity
-		int chargerType = this.decideChargerType();
-		goCharging(chargerType);
+		this.goCharging(this.charging().chargerType(this));
 	}
 	
-	// Find the cheapest charging station with specific charger type and update the activity plan
+	// Find a station with the given charger type and update the activity plan
 	public void goCharging(int chargerType) {
 		// Sanity check
 		int current_dest_zone = this.getDestID();
@@ -247,7 +242,7 @@ public class ElectricVehicle extends Vehicle {
 		}
 		
 		// Add a charging activity
-		ChargingStation cs = this.selectChargingStation(chargerType);
+		ChargingStation cs = this.charging().selectStation(this, chargerType);
 		if(cs != null) {
 			this.onChargingRoute_ = true;
 			this.setState(Vehicle.CHARGING_TRIP);
@@ -262,24 +257,6 @@ public class ElectricVehicle extends Vehicle {
 		}
 	}
 	
-	// Private EVs take the cheapest station in range, then the nearest one, then try L2.
-	protected ChargingStation selectChargingStation(int chargerType) {
-		ChargingStation cs = cheapestThenNearest(chargerType);
-		return cs == null && chargerType == ChargingStation.L3 ? cheapestThenNearest(ChargingStation.L2) : cs;
-	}
-
-	private ChargingStation cheapestThenNearest(int chargerType) {
-		ChargingStation cs = ContextCreator.getCityContext().findCheapestChargingStation(this.getCurrentCoord(), chargerType);
-		return cs != null ? cs : ContextCreator.getCityContext().findNearestChargingStation(this.getCurrentCoord(), chargerType);
-	}
-
-	// Fleet vehicles take the nearest station, then try L2.
-	protected ChargingStation nearestChargingStation(int chargerType) {
-		ChargingStation cs = ContextCreator.getCityContext().findNearestChargingStation(this.getCurrentCoord(), chargerType);
-		return cs == null && chargerType == ChargingStation.L3
-				? ContextCreator.getCityContext().findNearestChargingStation(this.getCurrentCoord(), ChargingStation.L2) : cs;
-	}
-
 	@Override
 	public void reportStatus() {
 		if(this.getVehicleSensorType() == Vehicle.CV2X || this.getVehicleSensorType() == Vehicle.DSRC ) { 			

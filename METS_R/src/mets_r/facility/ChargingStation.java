@@ -13,6 +13,7 @@ import org.locationtech.jts.geom.Coordinate;
 
 import mets_r.ContextCreator;
 import mets_r.GlobalVariables;
+import mets_r.behavior.Behaviors;
 import mets_r.mobility.ElectricBus;
 import mets_r.mobility.ElectricVehicle;
 import mets_r.mobility.Vehicle;
@@ -215,9 +216,7 @@ public class ChargingStation {
 		List<ElectricVehicle> pending = Inbox.drain(this.toAddChargingEV, ElectricVehicle::getID);
 		for (ElectricVehicle ev : pending) {
 			if ((numL2 > 0) && (numL3 > 0)) {
-				double shareOfL2 = shareOfL2(ev, waitingTimeL2(), waitingTimeL3());
-				double random = rand.nextDouble();
-				if (random < shareOfL2) {
+				if (Behaviors.chargingStation.assignCharger(this, ev, rand) == L2) {
 					queueChargingL2.add(ev);
 				} else {
 					queueChargingL3.add(ev);
@@ -230,17 +229,6 @@ public class ChargingStation {
 		}
 	}
 
-	/** Logit share of L2 over DCFC. Pass zero waits when no station has been chosen yet. */
-	public static double shareOfL2(ElectricVehicle ev, double waitL2, double waitL3) {
-		double utilityL2 = GlobalVariables.CHARGING_UTILITY_C0 + GlobalVariables.CHARGING_UTILITY_ALPHA * waitL2 + 
-				GlobalVariables.CHARGING_UTILITY_BETA * chargingTimeL2(ev) * GlobalVariables.CHARGING_FEE_L2 + 
-				GlobalVariables.CHARGING_UTILITY_C1 * (ev.getSoC() > GlobalVariables.CHARGING_TAPER_START_SOC ? 1 : 0);
-		double utilityL3 = GlobalVariables.CHARGING_UTILITY_ALPHA * waitL3 + 
-				GlobalVariables.CHARGING_UTILITY_BETA * chargingTimeL3(ev) * GlobalVariables.CHARGING_FEE_DCFC + 
-				GlobalVariables.CHARGING_UTILITY_GAMMA * chargingTimeL3(ev);
-		return Math.exp(utilityL2) / (Math.exp(utilityL2) + Math.exp(utilityL3));
-	}
-
 	// The three queues share the same energy limit and completion rule.
 	record ChargingStep(double energyKWh, boolean finished) {}
 
@@ -251,7 +239,7 @@ public class ChargingStation {
 			return new ChargingStep(0.0, true);
 		}
 		double soc = energyKWh / capacityKWh;
-		double supply = (nonlinearCharging(soc, capacityKWh, powerKW, hours) - soc) * capacityKWh;
+		double supply = (Behaviors.chargingStation.chargedSoc(soc, capacityKWh, powerKW, hours) - soc) * capacityKWh;
 		// The exponential tail approaches 100% asymptotically. Allow the last
 		// one-millionth of capacity only within the interval's rated energy budget.
 		boolean full = target == 1.0 && demand - supply <= capacityKWh * FULL_CHARGE_TOLERANCE
@@ -304,24 +292,12 @@ public class ChargingStation {
 		for (ElectricBus bus : finishedBus) bus.setState(Vehicle.BUS_TRIP);
 	}
 
-	// Estimating time of using L2, L3 charger. Unite: hour
-	public static double chargingTimeL2(ElectricVehicle ev) {
-		return Math.max(0.0,
-				(ev.getBatteryCapacity() * GlobalVariables.CHARGING_TARGET_SOC - ev.getBatteryLevel())
-						/ GlobalVariables.CHARGING_SPEED_L2);
-	}
-	
+	// Expected waiting time. Unit: hour
 	public double waitingTimeL2() {
 		if (numL2 <= 0) return -1.0;
 		int numChargingVehicle = chargingVehicleL2.size(); // Number of vehicles that is being charging.
 		int numWaitingVehicle = queueChargingL2.size(); // Number of vehicles that in the queue.
 		return (numChargingVehicle * 20.0 + numWaitingVehicle * 40.0) / (GlobalVariables.CHARGING_SPEED_L2 * numL2);
-	}
-	
-    public static double chargingTimeL3(ElectricVehicle ev) {
-		return Math.max(0.0,
-				(ev.getBatteryCapacity() * GlobalVariables.CHARGING_TARGET_SOC - ev.getBatteryLevel())
-						/ GlobalVariables.CHARGING_SPEED_DCFC);
 	}
 	
 	public double waitingTimeL3() {
@@ -344,48 +320,6 @@ public class ChargingStation {
 		return this.coord;
 	}
 	
-	 /**
-     * Computes the final state of charge (SoC_f) based on an initial SoC (SOC_i),
-     * battery capacity (C), charging power (P), and a charging time (t in hours),
-     * using the corrected nonlinear charging model.
-     *
-     * @param SOC_i initial state of charge [0,1]
-     * @param C     total battery capacity (kWh)
-     * @param P     charging power (kW)
-     * @param t     incremental charging time (hours)
-     * @return SOC_f final state of charge [0,1]
-     */
-    public static double nonlinearCharging(double SOC_i, double C, double P, double t) {
-		double initialSOC = Math.max(0.0, Math.min(1.0, SOC_i));
-		if (!Double.isFinite(C) || !Double.isFinite(P) || !Double.isFinite(t)
-				|| C <= 0.0 || P <= 0.0 || t <= 0.0 || initialSOC >= 1.0) {
-			return initialSOC;
-		}
-		double beta = P / C;
-		double soc = initialSOC;
-		double remainingHours = t;
-		final double taperStartSOC = GlobalVariables.CHARGING_TAPER_START_SOC;
-		if (taperStartSOC == 1.0) {
-			return Math.min(1.0, initialSOC + beta * t);
-		}
-		final double taperRateFactor = 1.0 / (1.0 - taperStartSOC);
-
-		if (soc < taperStartSOC) {
-			double hoursToTaper = (taperStartSOC - soc) / beta;
-			if (remainingHours <= hoursToTaper) {
-				return Math.min(1.0, soc + beta * remainingHours);
-			}
-			soc = taperStartSOC;
-			remainingHours -= hoursToTaper;
-		}
-
-		// dSOC/dt = factor*beta*(1-SOC), selected so the power is continuous
-		// at taperStartSOC and never exceeds the charger's rated power.
-		double remainingFraction = (1.0 - soc)
-				* Math.exp(-taperRateFactor * beta * remainingHours);
-		return Math.min(1.0, 1.0 - remainingFraction);
-    }
-    
     public void setClosestRoad(int r, boolean goDest) {
 		if(goDest) this.closestArrivalRoad = r;
 		else this.closestDepartureRoad = r;

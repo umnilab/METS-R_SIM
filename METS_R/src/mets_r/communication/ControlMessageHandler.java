@@ -6548,26 +6548,7 @@ public class ControlMessageHandler extends MessageHandler {
 			return arrivalRoad != null && arrivalRoad.canBeDest() ? cs : null;
 		}
 
-		ChargingStation cs;
-		if (veh instanceof ElectricTaxi || veh instanceof ElectricBus) {
-			cs = ContextCreator.getCityContext().findNearestChargingStation(veh.getCurrentCoord(), chargerLevel);
-			if (cs == null && chargerLevel == ChargingStation.L3) {
-				cs = ContextCreator.getCityContext().findNearestChargingStation(veh.getCurrentCoord(), ChargingStation.L2);
-			}
-			return cs;
-		}
-
-		cs = ContextCreator.getCityContext().findCheapestChargingStation(veh.getCurrentCoord(), chargerLevel);
-		if (cs == null) {
-			cs = ContextCreator.getCityContext().findNearestChargingStation(veh.getCurrentCoord(), chargerLevel);
-		}
-		if (cs == null && chargerLevel == ChargingStation.L3) {
-			cs = ContextCreator.getCityContext().findCheapestChargingStation(veh.getCurrentCoord(), ChargingStation.L2);
-			if (cs == null) {
-				cs = ContextCreator.getCityContext().findNearestChargingStation(veh.getCurrentCoord(), ChargingStation.L2);
-			}
-		}
-		return cs;
+		return veh.charging().selectStation(veh, chargerLevel);
 	}
 
 	private Road resolveChargingDepartureRoad(ElectricVehicle veh, Zone parkingZoneObj) {
@@ -6837,12 +6818,7 @@ public class ControlMessageHandler extends MessageHandler {
 						int returnRoadID = (rz != null && rz.getClosestRoad(true) != null)
 								? rz.getClosestRoad(true)
 								: taxi.getDestRoad();
-						ChargingStation cs = ContextCreator.getCityContext().findNearestChargingStation(
-								taxi.getCurrentCoord(), req.chargerLevel);
-						if (cs == null && req.chargerLevel == ChargingStation.L3) {
-							cs = ContextCreator.getCityContext().findNearestChargingStation(
-									taxi.getCurrentCoord(), ChargingStation.L2);
-						}
+						ChargingStation cs = taxi.charging().selectStation(taxi, req.chargerLevel);
 						if (cs == null) {
 							ContextCreator.logger.warn("goCharging: no suitable station found for taxi " + req.vehicleId);
 							record.put("status", "error");

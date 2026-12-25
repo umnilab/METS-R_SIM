@@ -10,6 +10,8 @@ import java.util.Queue;
 
 import mets_r.ContextCreator;
 import mets_r.GlobalVariables;
+import mets_r.behavior.Behaviors;
+import mets_r.behavior.ChargingVehicleBehavior;
 import mets_r.data.input.OneBusSchedule;
 import mets_r.facility.ChargingStation;
 import mets_r.facility.Road;
@@ -175,11 +177,6 @@ public class ElectricBus extends ElectricVehicle {
 		}
 	}
 	
-	@Override
-	public int decideChargerType() {
-		return ChargingStation.BUS;
-	}
-
 	private int scheduledDepartureTime(int stopIndex) {
 		if (this.departureTime == null || this.departureTime.isEmpty()) {
 			return (int) ContextCreator.getNextTick();
@@ -189,8 +186,8 @@ public class ElectricBus extends ElectricVehicle {
 	}
 	
 	@Override
-	protected ChargingStation selectChargingStation(int chargerType) {
-		return nearestChargingStation(chargerType);
+	public ChargingVehicleBehavior charging() {
+		return Behaviors.busCharging;
 	}
 	
 	// The setReachDest() function applies for three cases:
@@ -265,11 +262,9 @@ public class ElectricBus extends ElectricVehicle {
 					}
 				}
 				
-				if (batteryLevel <= lowerBatteryRechargeLevel_) {
-					this.goCharging(ChargingStation.BUS);
-				} else if (GlobalVariables.PROACTIVE_CHARGING && batteryLevel <= higherBatteryRechargeLevel_
-						&& !ContextCreator.bus_schedule.hasSchedule(this.stopZones.get(0))) {
-					this.goCharging(ChargingStation.BUS);
+				if (this.charging().needsCharging(this,
+						() -> !ContextCreator.bus_schedule.hasSchedule(this.stopZones.get(0)))) {
+					this.goCharging();
 			} else {
 				// Capture the return delay while the completed road is still attached.
 				// A timetable layover consumes this fixed delay even if no run is ready yet.

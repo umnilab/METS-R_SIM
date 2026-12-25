@@ -6,6 +6,8 @@ import java.util.List;
 import java.util.Queue;
 import mets_r.ContextCreator;
 import mets_r.GlobalVariables;
+import mets_r.behavior.Behaviors;
+import mets_r.behavior.ChargingVehicleBehavior;
 import mets_r.facility.ChargingStation;
 import mets_r.facility.Road;
 import mets_r.facility.Zone;
@@ -260,8 +262,8 @@ public class ElectricTaxi extends ElectricVehicle {
 	}
 	
 	@Override
-	protected ChargingStation selectChargingStation(int chargerType) {
-		return nearestChargingStation(chargerType);
+	public ChargingVehicleBehavior charging() {
+		return Behaviors.taxiCharging;
 	}
 	
 	// Parking at Zone z
@@ -642,10 +644,8 @@ public class ElectricTaxi extends ElectricVehicle {
 				else { // charging or join the current zone
 					// Built-in charging trigger is bypassed when CHARGING is
 					// controlled by an external Control API.
-					if((this.batteryLevel <= lowerBatteryRechargeLevel_ || (GlobalVariables.PROACTIVE_CHARGING
-							&& this.batteryLevel <= higherBatteryRechargeLevel_ && z.hasEnoughTaxi(1)))
-							&& !GlobalVariables.CHARGING_CONTROLLED_BY_CONTROL_APIS) {
-						this.goCharging(ChargingStation.L3);
+					if (this.shouldCharge(() -> z.hasEnoughTaxi(1))) {
+						this.goCharging();
 					}
 					else if (this.shouldWaitForExternalDispatchControl()) {
 						this.becomeAvailableForExternalControl(z);
@@ -703,11 +703,9 @@ public class ElectricTaxi extends ElectricVehicle {
 				if (this.startQueuedPickupTrip(true)) {
 					// Continue with the queued assignment after the current cruise leg.
 				}
-				else if((this.batteryLevel <= lowerBatteryRechargeLevel_ || (GlobalVariables.PROACTIVE_CHARGING
-						&& this.batteryLevel <= higherBatteryRechargeLevel_ && z.hasEnoughTaxi(1)))
-						&& !GlobalVariables.CHARGING_CONTROLLED_BY_CONTROL_APIS) {
+				else if (this.shouldCharge(() -> z.hasEnoughTaxi(1))) {
 					ContextCreator.getVehicleContext().removeAvailableTaxi(this, z.getID());
-					this.goCharging(ChargingStation.L3);
+					this.goCharging();
 				}
 				else if (this.shouldWaitForExternalRepositioningControl()) {
 					this.becomeAvailableForExternalControl(z);
@@ -757,10 +755,8 @@ public class ElectricTaxi extends ElectricVehicle {
 				// Built-in charging trigger is bypassed when CHARGING is
 				// controlled by an external Control API. Parking/cruising at
 				// the end of a sim-initiated relocation trip remains sim-controlled.
-				if((this.batteryLevel <= lowerBatteryRechargeLevel_ || (GlobalVariables.PROACTIVE_CHARGING
-						&& this.batteryLevel <= higherBatteryRechargeLevel_ && z.hasEnoughTaxi(5)))
-						&& !GlobalVariables.CHARGING_CONTROLLED_BY_CONTROL_APIS) {
-					this.goCharging(ChargingStation.L3);
+				if (this.shouldCharge(() -> z.hasEnoughTaxi(5))) {
+					this.goCharging();
 				}
 				else if (this.shouldWaitForExternalRepositioningControl()) {
 					this.becomeAvailableForExternalControl(z);
@@ -805,11 +801,6 @@ public class ElectricTaxi extends ElectricVehicle {
 		this.setState(Vehicle.INACCESSIBLE_RELOCATION_TRIP);
 		this.departure(ContextCreator.getChargingStationContext().get(chargerID).getClosestRoad(false)); 
 		ContextCreator.getZoneContext().get(this.getDestID()).addFutureSupply();
-	}
-	
-	@Override
-	public int decideChargerType() {
-		return ChargingStation.L3;
 	}
 	
 	public int getCurrentZone() {
