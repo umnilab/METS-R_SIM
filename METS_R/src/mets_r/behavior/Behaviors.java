@@ -6,6 +6,8 @@ import mets_r.behavior.carfollowing.IdmCarFollowing;
 import mets_r.behavior.carfollowing.KraussCarFollowing;
 import mets_r.behavior.carfollowing.Wiedemann74CarFollowing;
 import mets_r.behavior.carfollowing.Wiedemann99CarFollowing;
+import mets_r.behavior.lanechanging.AhmedLaneChanging;
+import mets_r.behavior.lanechanging.Lc2013LaneChanging;
 
 /** The behaviors in use, chosen once from Data.properties. */
 public final class Behaviors {
@@ -13,6 +15,7 @@ public final class Behaviors {
 	}
 
 	public static CarFollowingBehavior carFollowing = carFollowing(GlobalVariables.CAR_FOLLOWING_MODEL);
+	public static LaneChangingBehavior laneChanging = laneChanging(GlobalVariables.LANE_CHANGING_MODEL);
 
 	public static CarFollowingBehavior carFollowing(String name) {
 		return switch (name) {
@@ -22,5 +25,9 @@ public final class Behaviors {
 			case "WIEDEMANN99", "WIEDEMANN_99", "W99" -> new Wiedemann99CarFollowing();
 			default -> new HermanCarFollowing(); // same fallback as before
 		};
+	}
+
+	public static LaneChangingBehavior laneChanging(String name) {
+		return "LC2013".equals(name) ? new Lc2013LaneChanging() : new AhmedLaneChanging();
 	}
 }

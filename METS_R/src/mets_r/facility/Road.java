@@ -15,6 +15,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import org.locationtech.jts.geom.Coordinate;
 import mets_r.*;
+import mets_r.behavior.Behaviors;
 import mets_r.data.input.BackgroundTraffic;
 import mets_r.mobility.ElectricBus;
 import mets_r.mobility.ElectricTaxi;
@@ -331,15 +332,7 @@ public class Road {
 		/* Vehicle decision uses three-phase approach to avoid stale acceleration after lane changes */
 		if (getControlType() != Road.COSIM && firstVehicle_ != null) {
 
-			boolean usesLaneChangeAdvice = "LC2013".equals(GlobalVariables.LANE_CHANGING_MODEL);
-			if (usesLaneChangeAdvice) {
-				currentVehicle = this.firstVehicle();
-				while (currentVehicle != null) {
-					Vehicle nextVehicle = currentVehicle.macroTrailing();
-					currentVehicle.resetLaneChangeRuntimeState();
-					currentVehicle = nextVehicle;
-				}
-			}
+			Behaviors.laneChanging.prepare(this);
 
 			// Phase 1: lane-changing decisions for all vehicles
 			currentVehicle = this.firstVehicle();
