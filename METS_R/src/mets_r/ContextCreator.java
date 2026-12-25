@@ -14,6 +14,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import mets_r.behavior.Behaviors;
 import mets_r.routing.RoadEdge;
 import mets_r.routing.SimWeightedGraph;
 import mets_r.runtime.ModelContext;
@@ -388,6 +389,8 @@ public class ContextCreator {
 		GlobalVariables.validateNetworkConfiguration();
 		if (ownerThread != null) throw new IllegalStateException("Use reset to restart a running simulation");
 		start_time = System.currentTimeMillis();
+		// Using the models here lets an unknown name in Data.properties stop the run before anything starts.
+		logger.info("Driver models: " + Behaviors.carFollowing.name() + " and " + Behaviors.laneChanging.name());
 		mainContext = context;
 		ownerThread = Thread.currentThread();
 		// Opening files and starting workers here lets main unwind a partial

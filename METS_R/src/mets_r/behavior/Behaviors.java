@@ -35,15 +35,22 @@ public final class Behaviors {
 
 	public static CarFollowingBehavior carFollowing(String name) {
 		return switch (name) {
+			case "HERMAN" -> new HermanCarFollowing();
 			case "KRAUSS" -> new KraussCarFollowing();
 			case "IDM" -> new IdmCarFollowing();
 			case "WIEDEMANN74", "WIEDEMANN_74", "W74" -> new Wiedemann74CarFollowing();
 			case "WIEDEMANN99", "WIEDEMANN_99", "W99" -> new Wiedemann99CarFollowing();
-			default -> new HermanCarFollowing(); // same fallback as before
+			default -> throw new IllegalArgumentException("Unknown CAR_FOLLOWING_MODEL '" + name
+					+ "'. Use HERMAN, KRAUSS, IDM, WIEDEMANN74 or WIEDEMANN99.");
 		};
 	}
 
 	public static LaneChangingBehavior laneChanging(String name) {
-		return "LC2013".equals(name) ? new Lc2013LaneChanging() : new AhmedLaneChanging();
+		return switch (name) {
+			case "AHMED" -> new AhmedLaneChanging();
+			case "LC2013" -> new Lc2013LaneChanging();
+			default -> throw new IllegalArgumentException("Unknown LANE_CHANGING_MODEL '" + name
+					+ "'. Use AHMED or LC2013.");
+		};
 	}
 }
