@@ -35,8 +35,8 @@ python integration/performance/compare_scenarios.py ../baseline/mets-r.jar
 
 Pass scenario names to `--only` to run a subset and raise `--jobs` to run more at once.
 
-The scenarios `queued_ev_trips` and `k_shortest_paths` need a baseline that contains
-the `mets_r.behavior` package. Older builds crash in the first and take hours in the second.
+The baseline must contain the `mets_r.behavior` package. Older builds read settings that
+are no longer in `Data.properties` and stop at startup.
 
 When changing a configuration property, update the sample [Data.properties](https://github.com/umnilab/METS-R_SIM/blob/master/METS_R/data/Data.properties)
 and [configuration guide](configuration.md) together. Include client migration advice for

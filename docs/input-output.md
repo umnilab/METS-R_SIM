@@ -59,7 +59,8 @@ such as `agg_output/4000_40/`. Use the CSV headers for exact field names.
 
 A private EV that charges after its trip has ended drives back to its destination.
 `EVLog` records both legs with `tripType` 4 (charging), and the `arrivedPrivateEVTrip`
-counters include the trip once.
+counters include the trip once. Earlier versions recorded the drive back as a private
+trip (`tripType` 8) and counted the trip twice.
 
 [AggregatedLogger](https://github.com/umnilab/METS-R_SIM/blob/master/METS_R/src/mets_r/data/output/AggregatedLogger.java) defines the headers.
 A short run may produce only a header for events that have yet to occur.

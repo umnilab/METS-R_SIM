@@ -39,7 +39,8 @@ A controller can take over dispatching, repositioning or charging through
 or `CHARGING_CONTROLLED_BY_CONTROL_APIS`. Enable only the decisions the controller will make.
 Under controller charging, no vehicle charges on its own. The controller has to send taxis,
 buses and private EVs to a charger with `goCharging`. It should watch their battery levels,
-because a vehicle with an empty battery keeps driving.
+because a vehicle with an empty battery keeps driving. Earlier versions let buses and private
+EVs charge on their own, so controllers written for them need to add both.
 
 ## Charging stations
 

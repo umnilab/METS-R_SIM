@@ -37,7 +37,6 @@ SCENARIOS = {
     "charging_without_dc": {**CHARGING, "minutes": 24, "without": "num_DC"},
     "charging_without_l2": {**CHARGING, "minutes": 24, "without": "num_L2"},
     "charging_without_bus": {**CHARGING, "minutes": 24, "without": "num_Bus"},
-    # Builds without mets_r.behavior crash in the first of these and take hours in the second.
     # The optimistic range estimate lets EVs depart that cannot arrive without charging.
     "queued_ev_trips": {**CHARGING, "minutes": 24, "queued": True, "EV_METERS_PER_KWH": 9000},
     "k_shortest_paths": {**DENSE, "K_SHORTEST_PATH": "true"},

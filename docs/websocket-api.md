@@ -279,6 +279,9 @@ It then continues that trip, with any passengers still on board.
 A record fails if no suitable station exists or the given station has no charger
 for the vehicle.
 
+Earlier versions used `chargerLevel` only to find a station, which then assigned the
+charger. Omit the field if you do not want to fix the type.
+
 ## Lane access
 
 Send `setAccessControlledLane` with the [lane policy array](configuration.md) in `data`.
