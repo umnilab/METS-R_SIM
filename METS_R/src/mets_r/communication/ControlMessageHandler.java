@@ -42,8 +42,8 @@ import mets_r.communication.MessageClass.RoadIDWeight;
 import mets_r.communication.MessageClass.RouteNameDepartTime;
 import mets_r.communication.MessageClass.RouteNameZonesRoads;
 import mets_r.communication.MessageClass.RouteNameZonesRoadsPath;
-import mets_r.communication.MessageClass.VehIDOrigDestNum;
-import mets_r.communication.MessageClass.VehIDOrigRoadDestRoadNum;
+import mets_r.communication.MessageClass.VehIDOrigDest;
+import mets_r.communication.MessageClass.VehIDOrigRoadDestRoad;
 import mets_r.communication.MessageClass.VehIDReqID;
 import mets_r.communication.MessageClass.VehIDZoneRoad;
 import mets_r.communication.MessageClass.VehIDVehType;
@@ -846,8 +846,8 @@ public class ControlMessageHandler extends MessageHandler {
 	* with the given {@code vehicleId} is not yet registered, a new
 	* {@link ElectricVehicle} is created on the fly.
 	*
-	* <p>Input DATA: list of {@code {vehicleId, originZoneId, destinationZoneId,
-	* passengerCount}} (zone IDs {@code <= 0} select a random zone), plus optional
+	* <p>Input DATA: list of {@code {vehicleId, originZoneId, destinationZoneId}}
+	* (zone IDs {@code <= 0} select a random zone), plus optional
 	* {@link MessageClass.VehicleCreationParameters}. Creation parameters apply
 	* only to a new vehicle; later trips retain its existing parameters and battery.
 	*/
@@ -860,10 +860,10 @@ public class ControlMessageHandler extends MessageHandler {
 	else {
 		try {
 				Gson gson = new Gson();
-				TypeToken<Collection<VehIDOrigDestNum>> collectionType = new TypeToken<Collection<VehIDOrigDestNum>>() {};
-			Collection<VehIDOrigDestNum> vehIDVehTypeOrigDests = gson.fromJson(jsonMsg.get("data").toString(), collectionType.getType());
+				TypeToken<Collection<VehIDOrigDest>> collectionType = new TypeToken<Collection<VehIDOrigDest>>() {};
+			Collection<VehIDOrigDest> vehIDVehTypeOrigDests = gson.fromJson(jsonMsg.get("data").toString(), collectionType.getType());
 			ArrayList<Object> jsonData = new ArrayList<Object>();
-			for(VehIDOrigDestNum vehIDVehTypeOrigDest:  vehIDVehTypeOrigDests) {
+			for(VehIDOrigDest vehIDVehTypeOrigDest:  vehIDVehTypeOrigDests) {
 				// Get data
 				int vehicleId = vehIDVehTypeOrigDest.vehicleId;
 					String parameterError = vehIDVehTypeOrigDest.validationError();
@@ -994,8 +994,8 @@ public class ControlMessageHandler extends MessageHandler {
      * Like {@link #generateTrip} but with origin/destination specified as
      * road IDs instead of zone IDs.
      *
-	* <p>Input DATA: list of {@code {vehicleId, originRoadId, destinationRoadId,
-	* passengerCount}}, plus optional {@link MessageClass.VehicleCreationParameters}.
+	* <p>Input DATA: list of {@code {vehicleId, originRoadId, destinationRoadId}},
+	* plus optional {@link MessageClass.VehicleCreationParameters}.
 	* Road IDs are original IDs. Creation parameters apply only to new vehicles.
      */
 	private HashMap<String, Object> generateTripsByRoad(JSONObject jsonMsg) {
@@ -1007,10 +1007,10 @@ public class ControlMessageHandler extends MessageHandler {
 	else {
 		try {
 				Gson gson = new Gson();
-				TypeToken<Collection<VehIDOrigRoadDestRoadNum>> collectionType = new TypeToken<Collection<VehIDOrigRoadDestRoadNum>>() {};
-			Collection<VehIDOrigRoadDestRoadNum> vehIDVehTypeOrigDests = gson.fromJson(jsonMsg.get("data").toString(), collectionType.getType());
+				TypeToken<Collection<VehIDOrigRoadDestRoad>> collectionType = new TypeToken<Collection<VehIDOrigRoadDestRoad>>() {};
+			Collection<VehIDOrigRoadDestRoad> vehIDVehTypeOrigDests = gson.fromJson(jsonMsg.get("data").toString(), collectionType.getType());
 			ArrayList<Object> jsonData = new ArrayList<Object>();
-			for(VehIDOrigRoadDestRoadNum vehIDVehTypeOrigDest:  vehIDVehTypeOrigDests) {
+			for(VehIDOrigRoadDestRoad vehIDVehTypeOrigDest:  vehIDVehTypeOrigDests) {
 				// Get data
 				int vehicleId = vehIDVehTypeOrigDest.vehicleId;
 					String parameterError = vehIDVehTypeOrigDest.validationError();

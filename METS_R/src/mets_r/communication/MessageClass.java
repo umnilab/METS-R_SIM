@@ -130,19 +130,17 @@ public class MessageClass{
 	Boolean transformCoordinates;
 	}
 
-    class VehIDOrigDestNum extends VehicleCreationParameters {
+    class VehIDOrigDest extends VehicleCreationParameters {
 	int vehicleId;
 	int originZoneId;
 	int destinationZoneId;
-	int passengerCount;
 
     }
 
-    class VehIDOrigRoadDestRoadNum extends VehicleCreationParameters {
+    class VehIDOrigRoadDestRoad extends VehicleCreationParameters {
 	int vehicleId;
 	String originRoadId;
 	String destinationRoadId;
-	int passengerCount;
 
     }
 

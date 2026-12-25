@@ -234,6 +234,7 @@ For example, send this request to create two taxis in an existing zone.
 For `addBus`, use an existing `routeName` in place of `zoneId`. Set `serviceType`
 to `MICROTRANSIT` or use the default `FIXED_ROUTE`.
 For private vehicles, include the options with the trip or co-simulation initialization fields.
+Trip commands take no passenger count, since the energy model covers it with a load allowance.
 
 SIM validates each record before creating its vehicles. Invalid numeric values produce
 `INVALID_VEHICLE_PARAMETERS`. Each record applies the same overrides to all vehicles
