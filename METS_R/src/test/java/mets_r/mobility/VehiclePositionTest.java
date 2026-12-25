@@ -1222,6 +1222,42 @@ class VehiclePositionTest {
 	}
 
 	@ParameterizedTest
+	@CsvSource({"1,true", "1,false", "6,true", "6,false"}) // with a passenger, or on the way to one
+	void taxiResumesItsPassengerTripAfterCharging(int state, boolean onRoad) {
+		installStations(station(-1, 1, 1));
+		installVehicleContext();
+		var zone = new Zone(1, 5, 0);
+		zone.setClosestRoad(road.getID(), true);
+		ContextCreator.getZoneContext().put(1, zone);
+		var taxi = new ElectricTaxi(8);
+		taxi.initializePlan(1, road.getID(), 0);
+		taxi.setState(state);
+		(state == Vehicle.OCCUPIED_TRIP ? taxi.getOnBoardRequests() : taxi.getToBoardRequests())
+				.add(new Request(1, 1, road.getID(), road.getID(), 1));
+		zone.addFutureSupply(); // as when the request was matched
+		ContextCreator.getVehicleContext().registerTaxi(taxi);
+		if (onRoad) assertTrue(taxi.enterNetwork(road, lane));
+
+		var reply = message(true, "goCharging", "[{\"vehicleId\":" + taxi.getID() + ",\"isPrivate\":false,\"chargingStationId\":-1}]");
+		assertEquals("ok", reply.getAsJsonArray("data").get(0).getAsJsonObject().get("status").getAsString());
+		ContextCreator.initTick -= 1000;
+		if (!onRoad) assertTrue(taxi.enterNetwork(road));
+		taxi.reachDest(); // at the station
+		taxi.finishCharging(-1, "L3");
+		assertEquals(state, taxi.getState());
+		ContextCreator.initTick -= 1000;
+		assertTrue(taxi.enterNetwork(road));
+		taxi.reachDest();
+		if (state == Vehicle.PICKUP_TRIP) {
+			assertEquals(1, zone.taxiPickedUpRequest);
+			taxi.reachDest();
+		}
+		assertEquals(1, zone.taxiServedRequest);
+		assertFalse(taxi.hasPassengerAssignments());
+		assertEquals(0, zone.getFutureSupply());
+	}
+
+	@ParameterizedTest
 	@CsvSource({"true", "false"})
 	void chargingOnRequestKeepsLaterTrips(boolean onRoad) {
 		installStations(station(-1, 1, 1));

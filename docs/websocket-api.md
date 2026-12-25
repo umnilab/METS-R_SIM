@@ -262,7 +262,7 @@ initial charge fractions unless you specify `initialSoc`.
 ## Charging commands
 
 Send `goCharging` to interrupt a vehicle's trip for a charging stop.
-It then continues that trip.
+It then continues that trip, with any passengers still on board.
 
 ```json
 {

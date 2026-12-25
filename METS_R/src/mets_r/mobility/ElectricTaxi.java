@@ -797,9 +797,14 @@ public class ElectricTaxi extends ElectricVehicle {
 		
 		this.setNextPlan(); // Return to where it was before goCharging
 		
-		this.setState(Vehicle.INACCESSIBLE_RELOCATION_TRIP);
+		int before = this.getStateBeforeCharging();
+		boolean resumesPassengerTrip = before == Vehicle.OCCUPIED_TRIP && !this.onBoardRequests.isEmpty()
+				|| before == Vehicle.PICKUP_TRIP && !this.toBoardRequests.isEmpty();
+		this.setState(resumesPassengerTrip ? before : Vehicle.INACCESSIBLE_RELOCATION_TRIP);
 		this.departure(ContextCreator.getChargingStationContext().get(chargerID).getClosestRoad(false)); 
-		ContextCreator.getZoneContext().get(this.getDestID()).addFutureSupply();
+		if (!resumesPassengerTrip) { // A passenger trip already counts as future supply.
+			ContextCreator.getZoneContext().get(this.getDestID()).addFutureSupply();
+		}
 	}
 	
 	public int getCurrentZone() {
