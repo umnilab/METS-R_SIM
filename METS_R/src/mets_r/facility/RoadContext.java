@@ -634,15 +634,6 @@ public class RoadContext extends FacilityContext<Road> {
 		return result;
 	}
 
-	public List<Integer> getQueryableIDList() {
-		ArrayList<Integer> result = new ArrayList<Integer>(getIDList());
-		ArrayList<ConnectorRoad> connectors =
-				new ArrayList<ConnectorRoad>(this.connectorTopology.connectorsByMovement.values());
-		connectors.sort(Comparator.comparing(ConnectorRoad::getOrigID));
-		for (ConnectorRoad connector : connectors) result.add(connector.getID());
-		return result;
-	}
-
 	public List<ConnectorRoad> getAllConnectors() {
 		ArrayList<ConnectorRoad> result =
 				new ArrayList<ConnectorRoad>(this.connectorTopology.connectorsByMovement.values());
@@ -674,26 +665,6 @@ public class RoadContext extends FacilityContext<Road> {
 		result.addAll(getCoSimConnectorsSnapshot());
 		result.sort(Comparator.comparing(Road::getOrigID));
 		return Collections.unmodifiableList(result);
-	}
-
-	public boolean isConnector(Road road) {
-		return road instanceof ConnectorRoad
-				&& this.connectorTopology.connectorsByInternalID.get(road.getID()) == road;
-	}
-
-	public boolean isConnector(int connectorInternalID) {
-		return this.connectorTopology.connectorsByInternalID.containsKey(connectorInternalID);
-	}
-
-	public Integer getIntersectionIDForConnector(int connectorInternalID) {
-		return this.connectorTopology.intersectionByConnectorID.get(connectorInternalID);
-	}
-
-	public Junction getIntersectionForConnector(ConnectorRoad connector) {
-		if (connector == null || ContextCreator.getJunctionContext() == null) return null;
-		Integer intersectionID = getIntersectionIDForConnector(connector.getID());
-		return intersectionID == null ? null
-				: ContextCreator.getJunctionContext().get(intersectionID.intValue());
 	}
 
 	public Set<ConnectorRoad> getConnectorsForIntersection(int intersectionID) {
@@ -831,10 +802,6 @@ public class RoadContext extends FacilityContext<Road> {
 		} finally {
 			this.connectorTopologyLock.readLock().unlock();
 		}
-	}
-
-	public boolean isConnectorActive(ConnectorRoad connector) {
-		return connector != null && connector.hasActiveVehicles();
 	}
 
 	public List<Integer> getActiveIntersectionIDsSnapshot() {
@@ -1388,12 +1355,6 @@ public class RoadContext extends FacilityContext<Road> {
 		private long snapshotVersion;
 		private long eventSequence;
 
-		@SuppressWarnings("unused")
-		IntersectionRuntime(int intersectionID, Coordinate anchor,
-				Set<ConnectorRoad> connectors) {
-			this(intersectionID, anchor, connectors, null);
-		}
-
 		IntersectionRuntime(int intersectionID, Coordinate anchor,
 				Set<ConnectorRoad> connectors, IntersectionRuntime previous) {
 			this.intersectionID = intersectionID;
@@ -1815,17 +1776,8 @@ public class RoadContext extends FacilityContext<Road> {
 					Collections.<String>emptyList());
 		}
 
-		public int getIntersectionID() { return this.intersectionID; }
-		public int getTick() { return this.tick; }
 		public long getVersion() { return this.version; }
-		public int getActiveVehicleCount() { return this.activeVehicleCount; }
 		public boolean hasCollision() { return this.collision; }
-		public Map<String, Integer> getConnectorVehicleCounts() {
-			return this.connectorVehicleCounts;
-		}
-		public List<String> getCollisionVehiclePairs() {
-			return this.collisionVehiclePairs;
-		}
 	}
 
 	@Override

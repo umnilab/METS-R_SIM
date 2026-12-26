@@ -188,21 +188,6 @@ public class DataCollector {
 	}
 
 	/**
-	 * Tells the data collection system to stop accepting new data from the
-	 * simulation but that data collection may continue in the future. The system
-	 * only halts the acceptance of new data and does not dispose of any data
-	 * structures or halt any other operations which may prevent it from continuing
-	 * to collect data in the future. This means to pause the system, this method
-	 * only has to change the value of two boolean flags.
-	 */
-	public void pauseDataCollection() {
-		DataCollector.printDebug("CTRL", "PAUSE COLLECTION");
-		// set the running flags to paused
-		this.paused = true;
-		this.collecting = false;
-	}
-
-	/**
 	 * If the data collection is already running and has been paused, this method
 	 * will tell the system to resume accepting new data.
 	 */
@@ -464,80 +449,12 @@ public class DataCollector {
 	}
 
 	/**
-	 * Returns the tick number of the oldest item in the buffer. If no items have
-	 * ever been stored in the buffer, a negative value is returned.
-	 * 
-	 * @return the tick number of the oldest item in the buffer.
-	 */
-	public double firstTickAvailable() {
-		// Check the buffer even exists
-		if (this.buffer == null) {
-			return -1;
-		}
-
-		// Is the buffer empty?
-		if (this.buffer.isEmpty()) {
-			// The buffer may be empty, but has it ever collected anything?
-			// If the data is still collecting data but just exhausted of
-			// contents because all the consumers are working faster than
-			// the simulation can produce values, return the latest tick #
-			// as the next item added will be just after this and all the
-			// collectors will see they've already processed this one.
-			if (this.isCollecting() || this.isPaused()) {
-				return this.lastTick;
-			}
-			// the buffer exists, it is empty, and it is not in a paused
-			// state from which it can continue collecting. it is either
-			// in an initial pre-collection state or a post-collection date
-			// after all data has already been consumed.
-			return -1;
-		}
-
-		// None of our special conditions exist, so now we can just do the
-		// simple task of returning tick # of first item in buffer. whether
-		// or not the buffer is currently collecting or done collecting, the
-		// buffer has contents that still need to be consumed somewhere.
-		TickSnapshot firstTick = this.buffer.peek();
-		if (firstTick == null) {
-			// This should never happen, but just in case...
-			return -1;
-		}
-		return firstTick.getTickNumber();
-	}
-
-	/**
 	 * Returns the tick number of the tick most recently added to the buffer.
 	 * 
 	 * @return the tick number of the tick most recently added to the buffer.
 	 */
 	public double lastTickAvailable() {
 		return this.lastTick;
-	}
-
-	/**
-	 * Returns the tick snapshot from the buffer matching the given number.
-	 * 
-	 * @param tickNumber the simulation time step of the snapshot desired.
-	 * @return the tick snapshot from the buffer matching the given number.
-	 */
-	public TickSnapshot getTick(int tickNumber) {
-		// Grab the closest tick we can find to the one requested (which
-		// also performs basic sanity & range checks on this request).
-		TickSnapshot foundTick = this.getNextTick(tickNumber);
-		if (foundTick == null) {
-			// The buffer has no tick at all from the requested index
-			// through the end of the buffer's current contents
-			return null;
-		}
-
-		// Did we find the exact tick requested
-		if (foundTick.getTickNumber() == tickNumber) {
-			// We found an exact match!
-			return foundTick;
-		} else {
-			// The buffer does not contain the exact tick requested
-			return null;
-		}
 	}
 
 	/**

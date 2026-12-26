@@ -1,7 +1,10 @@
 package mets_r.facility;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.LinkedList;
+import java.util.List;
+import java.util.Queue;
 import java.util.Random;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -10,6 +13,7 @@ import org.locationtech.jts.geom.Coordinate;
 
 import mets_r.ContextCreator;
 import mets_r.GlobalVariables;
+import mets_r.behavior.Behaviors;
 import mets_r.mobility.ElectricBus;
 import mets_r.mobility.ElectricVehicle;
 import mets_r.mobility.Vehicle;
@@ -190,11 +194,7 @@ public class ChargingStation {
 	}
 
 	public void processToAddBus() {
-		ArrayList<ElectricBus> pending = new ArrayList<ElectricBus>();
-		for (ElectricBus bus = this.toAddChargingBus.poll(); bus != null; bus = this.toAddChargingBus.poll()) {
-			pending.add(bus);
-		}
-		pending.sort((a, b) -> Integer.compare(a.getID(), b.getID()));
+		List<ElectricBus> pending = Inbox.drain(this.toAddChargingBus, ElectricBus::getID);
 		for (ElectricBus bus : pending) {
 			queueChargingBus.add(bus);
 		}
@@ -213,32 +213,23 @@ public class ChargingStation {
 	}
 
 	public void processToAddEV() {
-		ArrayList<ElectricVehicle> pending = new ArrayList<ElectricVehicle>();
-		for (ElectricVehicle ev = this.toAddChargingEV.poll(); ev != null; ev = this.toAddChargingEV.poll()) {
-			pending.add(ev);
-		}
-		pending.sort((a, b) -> Integer.compare(a.getID(), b.getID()));
+		List<ElectricVehicle> pending = Inbox.drain(this.toAddChargingEV, ElectricVehicle::getID);
 		for (ElectricVehicle ev : pending) {
-			if ((numL2 > 0) && (numL3 > 0)) {
-				double utilityL2 = GlobalVariables.CHARGING_UTILITY_C0 + GlobalVariables.CHARGING_UTILITY_ALPHA * waitingTimeL2() + 
-						GlobalVariables.CHARGING_UTILITY_BETA * chargingTimeL2(ev) * GlobalVariables.CHARGING_FEE_L2 + 
-						GlobalVariables.CHARGING_UTILITY_C1 * (ev.getSoC() > GlobalVariables.CHARGING_TAPER_START_SOC ? 1 : 0);
-				double utilityL3 = GlobalVariables.CHARGING_UTILITY_ALPHA * waitingTimeL3() + 
-						GlobalVariables.CHARGING_UTILITY_BETA * chargingTimeL3(ev) * GlobalVariables.CHARGING_FEE_DCFC + 
-						GlobalVariables.CHARGING_UTILITY_GAMMA * chargingTimeL3(ev);
-				double shareOfL2 = Math.exp(utilityL2) / (Math.exp(utilityL2) + Math.exp(utilityL3));
-				double random = rand.nextDouble();
-				if (random < shareOfL2) {
-					queueChargingL2.add(ev);
-				} else {
-					queueChargingL3.add(ev);
-				}
-			} else if (numL2 > 0) {
-				queueChargingL2.add(ev);
-			} else if (numL3 > 0) {
-				queueChargingL3.add(ev);
-			}
+			(chargerTypeFor(ev) == L2 ? queueChargingL2 : queueChargingL3).add(ev);
 		}
+	}
+
+	/** The type the vehicle chose, if this station has it. */
+	private int chargerTypeFor(ElectricVehicle ev) {
+		if (numL2 <= 0) return L3;
+		if (numL3 <= 0) return L2;
+		int chosen = ev.getChargerType();
+		return chosen == L2 || chosen == L3 ? chosen : Behaviors.chargingStation.assignCharger(this, ev, rand);
+	}
+
+	/** Whether this station has a charger that fits the vehicle. */
+	public boolean canCharge(ElectricVehicle ev) {
+		return ev instanceof ElectricBus ? numBusCharger > 0 : numL2 > 0 || numL3 > 0;
 	}
 
 	// The three queues share the same energy limit and completion rule.
@@ -251,7 +242,7 @@ public class ChargingStation {
 			return new ChargingStep(0.0, true);
 		}
 		double soc = energyKWh / capacityKWh;
-		double supply = (nonlinearCharging(soc, capacityKWh, powerKW, hours) - soc) * capacityKWh;
+		double supply = (Behaviors.chargingStation.chargedSoc(soc, capacityKWh, powerKW, hours) - soc) * capacityKWh;
 		// The exponential tail approaches 100% asymptotically. Allow the last
 		// one-millionth of capacity only within the interval's rated energy budget.
 		boolean full = target == 1.0 && demand - supply <= capacityKWh * FULL_CHARGE_TOLERANCE
@@ -268,102 +259,48 @@ public class ChargingStation {
 		return step.finished();
 	}
 
-	// Function3: charge the vehicle by the L2 chargers.
-	public void chargeL2() {
-		if (chargingVehicleL2.size() > 0) { // the number of vehicles that are at chargers.
-			ArrayList<ElectricVehicle> toRemoveVeh = new ArrayList<ElectricVehicle>();
-			for (ElectricVehicle ev : chargingVehicleL2) {
-				if (chargeVehicle(ev, GlobalVariables.CHARGING_SPEED_L2)) {
-					toRemoveVeh.add(ev);
-					this.finishedVehicleL2.add(ev);
+	// Charge the occupied chargers, admit queued vehicles to free ones, then age the queue.
+	private static <V extends ElectricVehicle> void charge(Collection<V> charging, Queue<V> waiting,
+			Collection<V> finished, int chargers, double powerKW) {
+		if (!charging.isEmpty()) {
+			ArrayList<V> done = new ArrayList<V>();
+			for (V vehicle : charging) {
+				if (chargeVehicle(vehicle, powerKW)) {
+					done.add(vehicle);
+					finished.add(vehicle);
 				}
 			}
-			this.chargingVehicleL2.removeAll(toRemoveVeh);
+			charging.removeAll(done);
 		}
+		int admitted = Math.min(chargers - charging.size(), waiting.size());
+		for (int i = 0; i < admitted; i++) charging.add(waiting.poll());
+		for (V vehicle : waiting) {
+			vehicle.chargingWaitingTime += GlobalVariables.SIMULATION_CHARGING_STATION_REFRESH_INTERVAL;
+		}
+	}
 
-		// The vehicles in the queue enter the charging areas.
-		if (chargingVehicleL2.size() < numL2) { // num2: number of L2 charger.
-			int addNumber = Math.min(numL2 - chargingVehicleL2.size(), queueChargingL2.size());
-			for (int i = 0; i < addNumber; i++) {
-				ElectricVehicle vehicleEnter = queueChargingL2.poll();
-				chargingVehicleL2.add(vehicleEnter); // the vehicle enters the charging areas.
-			}
-		}
-		for (ElectricVehicle v : queueChargingL2) {
-			v.chargingWaitingTime += GlobalVariables.SIMULATION_CHARGING_STATION_REFRESH_INTERVAL;
-		}
+	// Function3: charge the vehicle by the L2 chargers.
+	public void chargeL2() {
+		charge(chargingVehicleL2, queueChargingL2, finishedVehicleL2, numL2, GlobalVariables.CHARGING_SPEED_L2);
 	}
 
 	// Function4: charge the vehicle by the L3 chargers.
 	public void chargeL3() {
-		if (chargingVehicleL3.size() > 0) { // the number of vehicles that are at chargers.
-			ArrayList<ElectricVehicle> toRemoveVeh = new ArrayList<ElectricVehicle>();
-			for (ElectricVehicle ev : chargingVehicleL3) {
-				if (chargeVehicle(ev, GlobalVariables.CHARGING_SPEED_DCFC)) {
-					toRemoveVeh.add(ev);
-					this.finishedVehicleL3.add(ev);
-				}
-			}
-			this.chargingVehicleL3.removeAll(toRemoveVeh);
-		}
-		// The vehicles in the queue enter the charging areas.
-		if (chargingVehicleL3.size() < numL3) { // num3: number of L3 charger.
-			int addNumber = Math.min(numL3 - chargingVehicleL3.size(), queueChargingL3.size());
-			for (int i = 0; i < addNumber; i++) {
-				ElectricVehicle vehicleEnter = queueChargingL3.poll();
-				chargingVehicleL3.add(vehicleEnter); // the vehicle enters the charging areas.
-			}
-		}
-		for (ElectricVehicle v : queueChargingL3) {
-			v.chargingWaitingTime += GlobalVariables.SIMULATION_CHARGING_STATION_REFRESH_INTERVAL;
-		}
+		charge(chargingVehicleL3, queueChargingL3, finishedVehicleL3, numL3, GlobalVariables.CHARGING_SPEED_DCFC);
 	}
 
 	// Function5: charge the bus
 	public void chargeBus() {
-		if (chargingBus.size() > 0) {
-			ArrayList<ElectricBus> toRemoveBus = new ArrayList<ElectricBus>();
-			for (ElectricBus evBus : chargingBus) {
-				if (chargeVehicle(evBus, GlobalVariables.CHARGING_SPEED_BUS)) {
-					toRemoveBus.add(evBus);
-					evBus.setState(Vehicle.BUS_TRIP);
-					this.finishedBus.add(evBus);
-				}
-			}
-
-			this.chargingBus.removeAll(toRemoveBus);
-		}
-		// The buses in the queue enter the charging areas.
-		if (chargingBus.size() < numBusCharger) {
-			int addNumber = Math.min(numBusCharger - chargingBus.size(), queueChargingBus.size());
-			for (int i = 0; i < addNumber; i++) {
-				ElectricBus evBus = queueChargingBus.poll();
-				chargingBus.add(evBus); // The vehicle enters the charging areas.
-			}
-		}
-		for (ElectricBus b : queueChargingBus) {
-			b.chargingWaitingTime += GlobalVariables.SIMULATION_CHARGING_STATION_REFRESH_INTERVAL;
-		}
+		charge(chargingBus, queueChargingBus, finishedBus, numBusCharger, GlobalVariables.CHARGING_SPEED_BUS);
+		for (ElectricBus bus : finishedBus) bus.setState(Vehicle.BUS_TRIP);
 	}
 
-	// Estimating time of using L2, L3 charger. Unite: hour
-	public static double chargingTimeL2(ElectricVehicle ev) {
-		return Math.max(0.0,
-				(ev.getBatteryCapacity() * GlobalVariables.CHARGING_TARGET_SOC - ev.getBatteryLevel())
-						/ GlobalVariables.CHARGING_SPEED_L2);
-	}
-	
+	// Expected waiting time. Unit: hour
 	public double waitingTimeL2() {
 		if (numL2 <= 0) return -1.0;
 		int numChargingVehicle = chargingVehicleL2.size(); // Number of vehicles that is being charging.
 		int numWaitingVehicle = queueChargingL2.size(); // Number of vehicles that in the queue.
 		return (numChargingVehicle * 20.0 + numWaitingVehicle * 40.0) / (GlobalVariables.CHARGING_SPEED_L2 * numL2);
-	}
-	
-    public static double chargingTimeL3(ElectricVehicle ev) {
-		return Math.max(0.0,
-				(ev.getBatteryCapacity() * GlobalVariables.CHARGING_TARGET_SOC - ev.getBatteryLevel())
-						/ GlobalVariables.CHARGING_SPEED_DCFC);
 	}
 	
 	public double waitingTimeL3() {
@@ -386,48 +323,6 @@ public class ChargingStation {
 		return this.coord;
 	}
 	
-	 /**
-     * Computes the final state of charge (SoC_f) based on an initial SoC (SOC_i),
-     * battery capacity (C), charging power (P), and a charging time (t in hours),
-     * using the corrected nonlinear charging model.
-     *
-     * @param SOC_i initial state of charge [0,1]
-     * @param C     total battery capacity (kWh)
-     * @param P     charging power (kW)
-     * @param t     incremental charging time (hours)
-     * @return SOC_f final state of charge [0,1]
-     */
-    public static double nonlinearCharging(double SOC_i, double C, double P, double t) {
-		double initialSOC = Math.max(0.0, Math.min(1.0, SOC_i));
-		if (!Double.isFinite(C) || !Double.isFinite(P) || !Double.isFinite(t)
-				|| C <= 0.0 || P <= 0.0 || t <= 0.0 || initialSOC >= 1.0) {
-			return initialSOC;
-		}
-		double beta = P / C;
-		double soc = initialSOC;
-		double remainingHours = t;
-		final double taperStartSOC = GlobalVariables.CHARGING_TAPER_START_SOC;
-		if (taperStartSOC == 1.0) {
-			return Math.min(1.0, initialSOC + beta * t);
-		}
-		final double taperRateFactor = 1.0 / (1.0 - taperStartSOC);
-
-		if (soc < taperStartSOC) {
-			double hoursToTaper = (taperStartSOC - soc) / beta;
-			if (remainingHours <= hoursToTaper) {
-				return Math.min(1.0, soc + beta * remainingHours);
-			}
-			soc = taperStartSOC;
-			remainingHours -= hoursToTaper;
-		}
-
-		// dSOC/dt = factor*beta*(1-SOC), selected so the power is continuous
-		// at taperStartSOC and never exceeds the charger's rated power.
-		double remainingFraction = (1.0 - soc)
-				* Math.exp(-taperRateFactor * beta * remainingHours);
-		return Math.min(1.0, 1.0 - remainingFraction);
-    }
-    
     public void setClosestRoad(int r, boolean goDest) {
 		if(goDest) this.closestArrivalRoad = r;
 		else this.closestDepartureRoad = r;

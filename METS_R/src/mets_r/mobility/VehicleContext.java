@@ -17,6 +17,7 @@ import java.util.function.ToIntFunction;
 
 import mets_r.ContextCreator;
 import mets_r.GlobalVariables;
+import mets_r.behavior.Behaviors;
 import mets_r.facility.*;
 import mets_r.runtime.ModelContext;
 import mets_r.spatial.Geography;
@@ -30,9 +31,7 @@ public class VehicleContext extends ModelContext<Vehicle> {
 
 	// For taxi/ride-hailing operation
 	private Map<Integer, TreeSet<ElectricTaxi>> availableTaxiMap;
-	private Map<Integer, TreeSet<ElectricTaxi>> relocationTaxiMap;
 	private Map<Integer, Integer> availableTaxiZoneByID;
-	private Map<Integer, Integer> relocationTaxiZoneByID;
 	private Map<Integer, Vehicle> pickupTaxiRequestMap;
 	private Map<Integer, Vehicle> occupiedTaxiRequestMap;
 	private Map<Integer, PendingTaxiRequestEntry> pendingTaxiRequestMap;
@@ -82,9 +81,7 @@ public class VehicleContext extends ModelContext<Vehicle> {
 	
 	private void initMaps() {
 		this.availableTaxiMap = new HashMap<Integer, TreeSet<ElectricTaxi>>();
-		this.relocationTaxiMap = new HashMap<Integer, TreeSet<ElectricTaxi>>();
 		this.availableTaxiZoneByID = new HashMap<Integer, Integer>();
-		this.relocationTaxiZoneByID = new HashMap<Integer, Integer>();
 		this.pickupTaxiRequestMap = new HashMap<Integer, Vehicle>();
 		this.occupiedTaxiRequestMap = new HashMap<Integer, Vehicle>();
 		this.pendingTaxiRequestMap = new HashMap<Integer, PendingTaxiRequestEntry>();
@@ -99,9 +96,6 @@ public class VehicleContext extends ModelContext<Vehicle> {
 		for (Zone z : ContextCreator.getZoneContext().getAll()) {
 			if (!this.availableTaxiMap.containsKey(z.getID())) {
 				this.availableTaxiMap.put(z.getID(), new TreeSet<ElectricTaxi>(TAXI_ID_ORDER));
-			}
-			if (!this.relocationTaxiMap.containsKey(z.getID())) {
-				this.relocationTaxiMap.put(z.getID(), new TreeSet<ElectricTaxi>(TAXI_ID_ORDER));
 			}
 		}
 		
@@ -149,7 +143,6 @@ public class VehicleContext extends ModelContext<Vehicle> {
 				z.addParkingVehicleStock(vehicle_num_to_generate);
 			}
 			this.availableTaxiMap.put(z.getID(), tmpQueue);
-			this.relocationTaxiMap.put(z.getID(), new TreeSet<ElectricTaxi>(TAXI_ID_ORDER));
 		}
 		
 		if(num_total > 0) { //assign the rest vehicle to zones with additional space
@@ -307,11 +300,6 @@ public class VehicleContext extends ModelContext<Vehicle> {
 		return this.availableTaxiZoneByID.get(taxiID);
 	}
 
-	/** Return the taxi's exact relocation-pool zone, or {@code null}. */
-	public synchronized Integer getRelocationTaxiZone(int taxiID) {
-		return this.relocationTaxiZoneByID.get(taxiID);
-	}
-	
 	public synchronized void addAvailableTaxi(ElectricTaxi v, int z) {
 		if (v == null) return;
 		initializeZoneMaps(z);
@@ -342,60 +330,11 @@ public class VehicleContext extends ModelContext<Vehicle> {
 		}
 	}
 	
-	public synchronized void updateAvailableTaxi(ElectricTaxi v, int oldZone, int newZone) {
-		removeAvailableTaxi(v, oldZone);
-		v.setCurrentZone(newZone);
-		addAvailableTaxi(v, newZone);
-	}
-	
-	public synchronized void updateRelocationTaxi(ElectricTaxi v, int newZone) {
-		removeRelocationTaxi(v);
-		v.setCurrentZone(newZone);
-		addRelocationTaxi(v, newZone);
-	}
-	
-	public synchronized void addRelocationTaxi(ElectricTaxi v, int z) {
-		if (v == null) return;
-		initializeZoneMaps(z);
-		Integer oldZone = this.relocationTaxiZoneByID.put(v.getID(), z);
-		if (oldZone != null && oldZone.intValue() != z) {
-			TreeSet<ElectricTaxi> oldSet = this.relocationTaxiMap.get(oldZone);
-			if (oldSet != null) oldSet.remove(v);
-		}
-		this.relocationTaxiMap.get(z).add(v);
-	}
-	
-	public synchronized void removeRelocationTaxi(ElectricTaxi v){
-		if (v == null) return;
-		Integer zone = this.relocationTaxiZoneByID.remove(v.getID());
-		if (zone == null) zone = v.getCurrentZone();
-		TreeSet<ElectricTaxi> set = this.relocationTaxiMap.get(zone);
-		if (set != null) set.remove(v);
-	}
-
-	public synchronized void removeRelocationTaxiFromAllZones(ElectricTaxi v) {
-		if (v == null) return;
-		Integer zone = this.relocationTaxiZoneByID.remove(v.getID());
-		if (zone != null) {
-			TreeSet<ElectricTaxi> set = this.relocationTaxiMap.get(zone);
-			if (set != null && set.remove(v)) return;
-		}
-		for (Map.Entry<Integer, TreeSet<ElectricTaxi>> entry : this.relocationTaxiMap.entrySet()) {
-			if (entry.getValue().remove(v)) break;
-		}
-	}
-
 	private synchronized void rebuildTaxiPoolIndexes() {
 		this.availableTaxiZoneByID.clear();
-		this.relocationTaxiZoneByID.clear();
 		for (Map.Entry<Integer, TreeSet<ElectricTaxi>> entry : this.availableTaxiMap.entrySet()) {
 			for (ElectricTaxi taxi : entry.getValue()) {
 				this.availableTaxiZoneByID.put(taxi.getID(), entry.getKey());
-			}
-		}
-		for (Map.Entry<Integer, TreeSet<ElectricTaxi>> entry : this.relocationTaxiMap.entrySet()) {
-			for (ElectricTaxi taxi : entry.getValue()) {
-				this.relocationTaxiZoneByID.put(taxi.getID(), entry.getKey());
 			}
 		}
 	}
@@ -441,27 +380,6 @@ public class VehicleContext extends ModelContext<Vehicle> {
 		}
 	}
 	
-//	public List<ElectricTaxi> getRelocationTaxi(int z){
-//		List<ElectricTaxi> result = new ArrayList<ElectricTaxi>();
-//		for (ElectricTaxi v : this.relocationTaxiList) {
-//              if (v.getCurrentZone() == z) {
-//                  result.add(v);
-//              }
-//          }
-//		return result;
-//	}
-	
-	public synchronized List<ElectricTaxi> getRelocationTaxiSorted(int z) {
-	    TreeSet<ElectricTaxi> set = this.relocationTaxiMap.get(z);
-	    if (set == null) return new ArrayList<>();
-	    return new ArrayList<>(set);
-	}
-	
-	public synchronized int getNumOfRelocationTaxi(int z) {
-		TreeSet<ElectricTaxi> set = this.relocationTaxiMap.get(z);
-	    return (set != null) ? set.size() : 0;
-	}
-
 	public synchronized void registerPickupTaxiRequest(Request request, Vehicle taxi) {
 		if (request != null && taxi != null) {
 			this.pickupTaxiRequestMap.put(request.getID(), taxi);
@@ -510,24 +428,6 @@ public class VehicleContext extends ModelContext<Vehicle> {
 		return new HashMap<Integer, Vehicle>(this.occupiedTaxiRequestMap);
 	}
 
-	public synchronized HashMap<Integer, Integer> savePickupTaxiRequestMap() {
-		return requestVehicleIDMap(this.pickupTaxiRequestMap);
-	}
-
-	public synchronized HashMap<Integer, Integer> saveOccupiedTaxiRequestMap() {
-		return requestVehicleIDMap(this.occupiedTaxiRequestMap);
-	}
-
-	public synchronized void loadPickupTaxiRequestMap(Map<?, ?> savedMap) {
-		this.pickupTaxiRequestMap.clear();
-		loadRequestVehicleMap(savedMap, this.pickupTaxiRequestMap);
-	}
-
-	public synchronized void loadOccupiedTaxiRequestMap(Map<?, ?> savedMap) {
-		this.occupiedTaxiRequestMap.clear();
-		loadRequestVehicleMap(savedMap, this.occupiedTaxiRequestMap);
-	}
-
 	public synchronized void rebuildTaxiRequestMaps() {
 		this.pickupTaxiRequestMap.clear();
 		this.occupiedTaxiRequestMap.clear();
@@ -535,41 +435,6 @@ public class VehicleContext extends ModelContext<Vehicle> {
 			registerTaxiRequests(taxi);
 		}
 		rebuildPendingTaxiRequestIndex();
-	}
-
-	private HashMap<Integer, Integer> requestVehicleIDMap(Map<Integer, Vehicle> requestMap) {
-		HashMap<Integer, Integer> savedMap = new HashMap<Integer, Integer>();
-		for (Map.Entry<Integer, Vehicle> entry : requestMap.entrySet()) {
-			Vehicle vehicle = entry.getValue();
-			if (entry.getKey() != null && vehicle != null) {
-				savedMap.put(entry.getKey(), vehicle.getID());
-			}
-		}
-		return savedMap;
-	}
-
-	private void loadRequestVehicleMap(Map<?, ?> savedMap, Map<Integer, Vehicle> targetMap) {
-		if (savedMap == null) {
-			return;
-		}
-		for (Map.Entry<?, ?> entry : savedMap.entrySet()) {
-			Integer reqID = integerValue(entry.getKey());
-			Integer taxiID = integerValue(entry.getValue());
-			ElectricTaxi taxi = taxiID == null ? null : this.taxiMap.get(taxiID);
-			if (reqID != null && taxi != null) {
-				targetMap.put(reqID, taxi);
-			}
-		}
-	}
-
-	private Integer integerValue(Object value) {
-		if (value == null) return null;
-		if (value instanceof Number) return Integer.valueOf(((Number) value).intValue());
-		try {
-			return Integer.valueOf(String.valueOf(value));
-		} catch (NumberFormatException e) {
-			return null;
-		}
 	}
 
 	private void registerTaxiRequests(ElectricTaxi taxi) {
@@ -627,27 +492,6 @@ public class VehicleContext extends ModelContext<Vehicle> {
 		return vid == null ? -1 : vid.intValue();
 	}
 	
-	/* Methods for save/load support */
-	public void clearMaps() {
-		this.taxiMap.clear();
-		this.busMap.clear();
-		this.pickupTaxiRequestMap.clear();
-		this.occupiedTaxiRequestMap.clear();
-		this.privateEVMap.clear();
-		this.privateGVMap.clear();
-		this.privateVIDMap.clear();
-		this.vidToAgentMap.clear();
-		this.availableTaxiZoneByID.clear();
-		this.relocationTaxiZoneByID.clear();
-		this.pendingTaxiRequestMap.clear();
-		for (TreeSet<ElectricTaxi> q : this.availableTaxiMap.values()) {
-			q.clear();
-		}
-		for (TreeSet<ElectricTaxi> s : this.relocationTaxiMap.values()) {
-			s.clear();
-		}
-	}
-	
 	public void registerTaxi(ElectricTaxi v) {
 		this.taxiMap.put(v.getID(), v);
 		registerTaxiRequests(v);
@@ -658,15 +502,11 @@ public class VehicleContext extends ModelContext<Vehicle> {
 	}
 
 	/**
-	 * Ensures the available-taxi and relocation-taxi maps contain an entry for
-	 * the given zone. Must be called before adding taxis to a newly created zone.
+	 * Ensures the available-taxi map contains an entry for the given zone. Must be called before adding taxis to a newly created zone.
 	 */
 	public synchronized void initializeZoneMaps(int zoneID) {
 		if (!this.availableTaxiMap.containsKey(zoneID)) {
 			this.availableTaxiMap.put(zoneID, new TreeSet<ElectricTaxi>(TAXI_ID_ORDER));
-		}
-		if (!this.relocationTaxiMap.containsKey(zoneID)) {
-			this.relocationTaxiMap.put(zoneID, new TreeSet<ElectricTaxi>(TAXI_ID_ORDER));
 		}
 	}
 
@@ -675,12 +515,6 @@ public class VehicleContext extends ModelContext<Vehicle> {
 		if (available != null) {
 			for (ElectricTaxi taxi : available) {
 				this.availableTaxiZoneByID.remove(taxi.getID(), zoneID);
-			}
-		}
-		TreeSet<ElectricTaxi> relocating = this.relocationTaxiMap.remove(zoneID);
-		if (relocating != null) {
-			for (ElectricTaxi taxi : relocating) {
-				this.relocationTaxiZoneByID.remove(taxi.getID(), zoneID);
 			}
 		}
 	}
@@ -777,7 +611,7 @@ public class VehicleContext extends ModelContext<Vehicle> {
 			this.recoveryPathCache.clear();
 			this.recoveryAccessEpoch = accessEpoch;
 		}
-		if (GlobalVariables.K_SHORTEST_PATH) {
+		if (Behaviors.routeChoice.paths() > 1) {
 			if (!this.recoveryPathCache.isEmpty()) {
 				this.recoveryPathCache.clear();
 			}

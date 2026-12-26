@@ -30,10 +30,17 @@ connections on `NETWORK_LISTEN_PORT = 51671`. Assign a different port to each co
 | `EV_BATTERY`, `TAXI_BATTERY`, `BUS_BATTERY` | Battery capacities in kWh for private EVs, taxis and buses. |
 | `CAR_FOLLOWING_MODEL` | Select `HERMAN`, `KRAUSS`, `IDM`, `WIEDEMANN74` or `WIEDEMANN99`. |
 | `LANE_CHANGING_MODEL` | Select `AHMED` or `LC2013`. |
+| `K_SHORTEST_PATH` | With `true`, drivers choose among the `K_VALUE` fastest routes by a logit model with scale `THETA_LOGIT` (per second). With `false`, they take the fastest route. |
+
+An unknown car-following or lane-changing model stops the run at startup.
 
 A controller can take over dispatching, repositioning or charging through
 `DISPATCHING_CONTROLLED_BY_CONTROL_APIS`, `REPOSITIONING_CONTROLLED_BY_CONTROL_APIS`
 or `CHARGING_CONTROLLED_BY_CONTROL_APIS`. Enable only the decisions the controller will make.
+Under controller charging, no vehicle charges on its own. The controller has to send taxis,
+buses and private EVs to a charger with `goCharging`. It should watch their battery levels,
+because a vehicle with an empty battery keeps driving. Earlier versions let buses and private
+EVs charge on their own, so controllers written for them need to add both.
 
 ## Charging stations
 
@@ -57,10 +64,16 @@ at rated power throughout. With a `1.0` target, the exponential curve approaches
 full charge gradually. The station fills the last millionth of capacity once
 it fits within the rated energy for the update.
 
-The vehicle and station use the taper start for the high-charge preference
-when choosing a charger. Charging-time estimates use the target and rated
-power. The `RECHARGE_LEVEL_LOW` and `RECHARGE_LEVEL_HIGH` settings and their
-taxi and bus equivalents govern when vehicles seek charging.
+Private EVs choose between Level 2 and DC fast charging when they pick a station.
+They weigh cost, charging time and the queues there, and keep that choice on arrival.
+Among stations with a free charger they prefer the cheapest, then the nearest.
+Taxis go to the nearest station with a fast charger. If it also has Level 2 chargers,
+the station assigns them one by the same criteria.
+
+Both choices use the taper start for the high-charge preference. Charging-time
+estimates use the target and rated power. The `RECHARGE_LEVEL_LOW` and
+`RECHARGE_LEVEL_HIGH` settings and their taxi and bus equivalents govern when
+vehicles seek charging.
 
 Loading a snapshot restores the saved charging thresholds. A reset to the
 in-memory starting state restores the original run settings.

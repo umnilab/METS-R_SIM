@@ -33,26 +33,6 @@ public class LinkEnergyDataStream {
 		this.initializeMetadata();
 	}
 
-	public int getVID() {
-		return vid;
-	}
-
-	public int getVehType() {
-		return vehType;
-	}
-
-	public int getRoadID() {
-		return roadID;
-	}
-
-	public double getLinkEnergy() {
-		return linkEnergy;
-	}
-
-	public double getUTC_time() {
-		return utc_time;
-	}
-
 	private void initializeMetadata() {
 		int payloadBytes = 76;
 		this.messagingLayer = this.buildProbeLayer();

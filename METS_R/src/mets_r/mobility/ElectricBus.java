@@ -10,6 +10,8 @@ import java.util.Queue;
 
 import mets_r.ContextCreator;
 import mets_r.GlobalVariables;
+import mets_r.behavior.Behaviors;
+import mets_r.behavior.ChargingVehicleBehavior;
 import mets_r.data.input.OneBusSchedule;
 import mets_r.facility.ChargingStation;
 import mets_r.facility.Road;
@@ -172,15 +174,9 @@ public class ElectricBus extends ElectricVehicle {
 			double tickEnergy = calculateEnergy(); // the energy consumption(kWh) for this tick
 			applyTickEnergy(tickEnergy);
 		} else {
-			this.tickConsume = 0.0;
 		}
 	}
 	
-	@Override
-	public int decideChargerType() {
-		return ChargingStation.BUS;
-	}
-
 	private int scheduledDepartureTime(int stopIndex) {
 		if (this.departureTime == null || this.departureTime.isEmpty()) {
 			return (int) ContextCreator.getNextTick();
@@ -190,37 +186,8 @@ public class ElectricBus extends ElectricVehicle {
 	}
 	
 	@Override
-	// Find the closest charging station with specific charger type and update the activity plan
-	public void goCharging(int chargerType) {
-		// Sanity check
-		int current_dest_zone = this.getDestID();
-		int current_dest_road = this.getDestRoad();
-		if(current_dest_zone < 0) { // vehicle is heading to the charging station already
-			ContextCreator.logger.warn("Vehicle " + this.getID() + " is already on route to charging.");
-			return;
-		}
-		
-		// Add a charging activity
-		ChargingStation cs = ContextCreator.getCityContext().findNearestChargingStation(this.getCurrentCoord(),
-				chargerType);
-		if(cs == null && chargerType == ChargingStation.L3) {
-			cs = ContextCreator.getCityContext().findNearestChargingStation(this.getCurrentCoord(),
-						ChargingStation.L2);
-		}
-		
-		if(cs != null) {
-			this.onChargingRoute_ = true;
-			this.setState(Vehicle.CHARGING_TRIP);
-			this.addPlan(cs.getID(), cs.getClosestRoad(true), ContextCreator.getNextTick());
-			this.setNextPlan();
-			this.addPlan(current_dest_zone, current_dest_road, ContextCreator.getNextTick());
-			this.departure();
-			ContextCreator.logger.debug("Vehicle " + this.getID() + " is on route to charging.");
-		}
-		
-		else {
-			ContextCreator.logger.warn("Vehicle " + this.getID() + " cannot find charging station at coordinate: " + this.getCurrentCoord());
-		}
+	public ChargingVehicleBehavior charging() {
+		return Behaviors.busCharging;
 	}
 	
 	// The setReachDest() function applies for three cases:
@@ -295,30 +262,25 @@ public class ElectricBus extends ElectricVehicle {
 					}
 				}
 				
-				if (batteryLevel <= lowerBatteryRechargeLevel_) {
-					this.goCharging(ChargingStation.BUS);
-				} else if (GlobalVariables.PROACTIVE_CHARGING && batteryLevel <= higherBatteryRechargeLevel_
-						&& !ContextCreator.bus_schedule.hasSchedule(this.stopZones.get(0))) {
-					this.goCharging(ChargingStation.BUS);
-			} else {
-				// Capture the return delay while the completed road is still attached.
-				// A timetable layover consumes this fixed delay even if no run is ready yet.
-				this.prepareRecoveryAtArrival();
-				ContextCreator.bus_schedule.popSchedule(this.stopZones.get(0), this);
-				super.leaveNetwork();
-				// stopRoads is null when popSchedule found no pending schedule and called
-				// updateSchedule(null); in that case the bus stays idle rather than departing.
-				if (stopRoads != null) {
-					int departTick = Math.max((int) ContextCreator.getNextTick() + delay,
-							this.scheduledDepartureTime(nextStop));
-					this.addPlan(stopZones.get(nextStop),
-							stopRoads.get(nextStop).getID(),
-							departTick);
-					this.setNextPlan();
-					this.setState(Vehicle.BUS_TRIP);
-					this.departure(stopRoads.get(nextStop));
+				if (!this.goChargingIfNeeded(() -> !ContextCreator.bus_schedule.hasSchedule(this.stopZones.get(0)))) {
+					// Capture the return delay while the completed road is still attached.
+					// A timetable layover consumes this fixed delay even if no run is ready yet.
+					this.prepareRecoveryAtArrival();
+					ContextCreator.bus_schedule.popSchedule(this.stopZones.get(0), this);
+					super.leaveNetwork();
+					// stopRoads is null when popSchedule found no pending schedule and called
+					// updateSchedule(null); in that case the bus stays idle rather than departing.
+					if (stopRoads != null) {
+						int departTick = Math.max((int) ContextCreator.getNextTick() + delay,
+								this.scheduledDepartureTime(nextStop));
+						this.addPlan(stopZones.get(nextStop),
+								stopRoads.get(nextStop).getID(),
+								departTick);
+						this.setNextPlan();
+						this.setState(Vehicle.BUS_TRIP);
+						this.departure(stopRoads.get(nextStop));
+					}
 				}
-			}
 			} else {
 				// Passengers get on board
 				Zone arrivedZone = ContextCreator.getZoneContext().get(this.stopZones.get(this.nextStop));
@@ -521,18 +483,7 @@ public class ElectricBus extends ElectricVehicle {
 
 	@Override
 	public void finishCharging(Integer chargerID, String chargerType) {
-		String formated_msg = ContextCreator.getCurrentTick() + "," + chargerID + "," + this.getID() + ","
-				+ this.getVehicleClass() + "," + chargerType + "," + this.chargingWaitingTime + ","
-				+ this.chargingTime + "," + this.initialChargingState + "\r\n";
-		if (ContextCreator.agg_logger != null) {
-			try {
-				ContextCreator.agg_logger.charger_logger.write(formated_msg);
-			} catch (IOException e) {
-				e.printStackTrace();
-			}
-		}
-		this.chargingWaitingTime = 0;
-		this.chargingTime = 0;
+		this.logCharging(chargerID, chargerType);
 
 		this.onChargingRoute_ = false;
 		this.setNextPlan();

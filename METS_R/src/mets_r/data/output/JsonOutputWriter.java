@@ -117,62 +117,6 @@ public class JsonOutputWriter implements DataConsumer {
 	}
 
 	/**
-	 * Returns whether or not the writer will append to existing files.
-	 * 
-	 * @return whether or not the writer will append to existing files.
-	 */
-	public boolean isAppending() {
-		return this.append;
-	}
-
-	/**
-	 * Sets whether or not the writer will append to existing files.
-	 * 
-	 * @param append whether or not to append new output to existing files.
-	 */
-	public void setAppending(boolean append) {
-		this.append = append;
-	}
-
-	/**
-	 * Returns the file to which output is written.
-	 * 
-	 * @return the file to which output is written.
-	 */
-	public File getOutputFile() {
-		return this.file;
-	}
-
-	/**
-	 * Sets the file to which contents will be written. If the writer is currently
-	 * writing, the file cannot be changed and this method will throw an
-	 * IOException.
-	 * 
-	 * @param file the file to which output will be written.
-	 * @throws IOException if the output file cannot be set.
-	 */
-	public void setOutputfile(File file) throws IOException {
-		if (this.consuming || this.paused) {
-			throw new IOException("Cannot change file while running.");
-		}
-
-		// Set the output file to the one given
-		this.file = file;
-		this.fileSeriesNumber = 1;
-
-		// Check if we are now to use a default filename or not
-		if (this.file == null) {
-			// The explicit filename was removed, so we will start generating
-			// a unique filename each time the writer starts, using timestamps
-			this.defaultFilenames = true;
-		} else {
-			// A specific file has been set, so we will use this each time the
-			// writer starts and stops until we are told to use something else
-			this.defaultFilenames = false;
-		}
-	}
-
-	/**
 	 * Starts consuming data from the data buffer. This opens the set output file
 	 * for writing and creates the thread which will monitor the data buffer for new
 	 * items to process and write to disk. Calling this method if the writer is
@@ -317,44 +261,6 @@ public class JsonOutputWriter implements DataConsumer {
 		this.writingThread.start();
 	}
 
-	/**
-	 * Stops the data consumption and writing (after finishing any currently
-	 * processing item) and waits for the writing thread to halt. Stopping a data
-	 * consumer should only be done if immediate halting of its own operations is
-	 * desired. If the simulation is simply stopping, it is best to allow data
-	 * consumers to run to completion to make sure they have finished processing any
-	 * remaining items in the buffer. This will block until the writing thread has
-	 * finished running and as such should be called from its own thread so as to
-	 * not block the entire simulation.
-	 * 
-	 * @throws Throwable if any problems occurred stopping the data writer.
-	 */
-	@Override
-	public void stopConsumer() throws Throwable {
-		if (!this.consuming) {
-			return;
-		}
-
-		// Set the flags to the stopped state
-		this.paused = false;
-		this.consuming = false;
-
-		// Wait for the writer thread to halt. setting the flags above should
-		// tell the thread to stop processing new items and return on its own,
-		// but we will go ahead and explicitly interrupt the thread to speed
-		// this process along, as well. then we will wait for it to complete.
-		this.writingThread.interrupt();
-		this.writingThread.join();
-		this.writingThread = null;
-
-		// Reset the counter to the the initial position
-		this.currentTick = Integer.MAX_VALUE;
-
-		// Dispose of anything we no longer need (like the writer)
-		this.closeOutputFileWriter();
-		this.writer = null;
-	}
-
 	public void awaitCompletion() throws InterruptedException, IOException {
 		Thread thread = this.writingThread;
 		if (thread != null) {
@@ -366,54 +272,6 @@ public class JsonOutputWriter implements DataConsumer {
 	}
 
 	/**
-	 * Signals the pausing of consumption of new items from the buffer. Any item
-	 * currently being written will finish, and the thread which performs the actual
-	 * pull of data from the buffer will check this state before grabbing the next
-	 * tick snapshot to know to stop. The thread is left running as this is only the
-	 * paused state so it is expected to resume at some point in the future.
-	 * 
-	 * @throws Throwable if any error occurs preventing the pause.
-	 */
-	@Override
-	public void pauseConsumer() throws Throwable {
-		// Check that we are even running
-		if (!this.consuming) {
-			return;
-		}
-
-		// Set the flags to tell the consumer to stop consuming new items
-		this.paused = true;
-		this.consuming = true;
-
-		// We do nothing to the thread or file writer directly here.
-		// the thread on its next loop will see the paused state and
-		// start checking (with a delay) for this state to change back
-		// to normal running before resuming its work.
-	}
-
-	/**
-	 * Stops the consumption of new items from the buffer, stops the file writing
-	 * after the current item has processed, and resets the file writer to start
-	 * again fresh in the future. This will block and wait for the writing thread to
-	 * complete its current task, so it should not be called from the main program
-	 * thread or the whole simulation could be blocked temporarily.
-	 * 
-	 * @throws Throwable if a problem occurred restarting the file writer.
-	 */
-	@Override
-	public void resetConsumer() throws Throwable {
-		// Stop the file writer if it is currently operating
-		this.stopConsumer();
-
-		// Reset the flags to the initial state
-		this.paused = false;
-		this.consuming = false;
-
-		// Reset the current tick counter back to the start
-		this.currentTick = -1;
-	}
-
-	/**
 	 * Returns the current tick being processed (or just processed).
 	 * 
 	 * @return the current tick being processed (or just processed).
@@ -421,20 +279,6 @@ public class JsonOutputWriter implements DataConsumer {
 	@Override
 	public int getTick() {
 		return this.currentTick;
-	}
-
-	/**
-	 * Sets the next tick to process from the data buffer. The next tick retrieved
-	 * from the data buffer will be the first found to have a value equal to or
-	 * greater than this value. If the model has not yet reached this tick index
-	 * value, nothing will be returned until the simulation has advanced to this
-	 * point.
-	 * 
-	 * @param tick the next tick to process from the data buffer.
-	 */
-	@Override
-	public void setTick(int tick) throws Throwable {
-		this.currentTick = tick;
 	}
 
 	/**

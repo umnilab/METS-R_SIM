@@ -9,12 +9,17 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
 
 import mets_r.GlobalVariables;
+import mets_r.behavior.charging.TaperedCharging;
 
 @Isolated
 class ChargingStationTest {
 	private final Properties config = GlobalVariables.config;
 	private final double taper = GlobalVariables.CHARGING_TAPER_START_SOC;
 	private final double target = GlobalVariables.CHARGING_TARGET_SOC;
+
+	private static double chargedSoc(double soc, double capacityKWh, double powerKW, double hours) {
+		return new TaperedCharging().chargedSoc(soc, capacityKWh, powerKW, hours);
+	}
 
 	@AfterEach
 	void restoreConfig() {
@@ -37,7 +42,7 @@ class ChargingStationTest {
 		assertEquals(0.8, GlobalVariables.CHARGING_TAPER_START_SOC);
 		assertEquals(0.9, GlobalVariables.CHARGING_TARGET_SOC);
 		assertEquals(1.0 - 0.2 * Math.exp(-0.5),
-				ChargingStation.nonlinearCharging(0.7, 50, 50, 0.2), 1e-12);
+				chargedSoc(0.7, 50, 50, 0.2), 1e-12);
 		var step = ChargingStation.chargingStep(40, 50, 100, 1.0);
 		assertTrue(step.finished());
 		assertEquals(5.0, step.energyKWh());
@@ -50,7 +55,7 @@ class ChargingStationTest {
 		var step = ChargingStation.chargingStep(30, 50, 50, 0.2);
 		assertFalse(step.finished());
 		assertEquals(expectedSoc * 50 - 30, step.energyKWh(), 1e-12);
-		assertEquals(expectedSoc, ChargingStation.nonlinearCharging(0.7, 50, 50, 0.1), 1e-12);
+		assertEquals(expectedSoc, chargedSoc(0.7, 50, 50, 0.1), 1e-12);
 
 		for (double energy : new double[] {40.0, 42.5, 45.0}) {
 			var last = ChargingStation.chargingStep(energy, 50, 100, 1.0);
@@ -64,10 +69,10 @@ class ChargingStationTest {
 		configure(null, "0.7");
 		assertEquals(5.0, ChargingStation.chargingStep(30, 50, 50, 1.0).energyKWh());
 		configure("1", "1");
-		assertEquals(0.95, ChargingStation.nonlinearCharging(0.85, 50, 50, 0.1), 1e-12);
+		assertEquals(0.95, chargedSoc(0.85, 50, 50, 0.1), 1e-12);
 		assertTrue(ChargingStation.chargingStep(45, 50, 50, 0.2).finished());
 		configure("0", null);
-		assertEquals(1.0 - Math.exp(-0.1), ChargingStation.nonlinearCharging(0, 50, 50, 0.1), 1e-12);
+		assertEquals(1.0 - Math.exp(-0.1), chargedSoc(0, 50, 50, 0.1), 1e-12);
 	}
 
 	@Test

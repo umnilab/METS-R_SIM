@@ -42,8 +42,8 @@ import mets_r.communication.MessageClass.RoadIDWeight;
 import mets_r.communication.MessageClass.RouteNameDepartTime;
 import mets_r.communication.MessageClass.RouteNameZonesRoads;
 import mets_r.communication.MessageClass.RouteNameZonesRoadsPath;
-import mets_r.communication.MessageClass.VehIDOrigDestNum;
-import mets_r.communication.MessageClass.VehIDOrigRoadDestRoadNum;
+import mets_r.communication.MessageClass.VehIDOrigDest;
+import mets_r.communication.MessageClass.VehIDOrigRoadDestRoad;
 import mets_r.communication.MessageClass.VehIDReqID;
 import mets_r.communication.MessageClass.VehIDZoneRoad;
 import mets_r.communication.MessageClass.VehIDVehType;
@@ -845,8 +845,8 @@ public class ControlMessageHandler extends MessageHandler {
 	* with the given {@code vehicleId} is not yet registered, a new
 	* {@link ElectricVehicle} is created on the fly.
 	*
-	* <p>Input DATA: list of {@code {vehicleId, originZoneId, destinationZoneId,
-	* passengerCount}} (zone IDs {@code <= 0} select a random zone), plus optional
+	* <p>Input DATA: list of {@code {vehicleId, originZoneId, destinationZoneId}}
+	* (zone IDs {@code <= 0} select a random zone), plus optional
 	* {@link MessageClass.VehicleCreationParameters}. Creation parameters apply
 	* only to a new vehicle; later trips retain its existing parameters and battery.
 	*/
@@ -859,10 +859,10 @@ public class ControlMessageHandler extends MessageHandler {
 	else {
 		try {
 				Gson gson = new Gson();
-				TypeToken<Collection<VehIDOrigDestNum>> collectionType = new TypeToken<Collection<VehIDOrigDestNum>>() {};
-			Collection<VehIDOrigDestNum> vehIDVehTypeOrigDests = gson.fromJson(jsonMsg.get("data").toString(), collectionType.getType());
+				TypeToken<Collection<VehIDOrigDest>> collectionType = new TypeToken<Collection<VehIDOrigDest>>() {};
+			Collection<VehIDOrigDest> vehIDVehTypeOrigDests = gson.fromJson(jsonMsg.get("data").toString(), collectionType.getType());
 			ArrayList<Object> jsonData = new ArrayList<Object>();
-			for(VehIDOrigDestNum vehIDVehTypeOrigDest:  vehIDVehTypeOrigDests) {
+			for(VehIDOrigDest vehIDVehTypeOrigDest:  vehIDVehTypeOrigDests) {
 				// Get data
 				int vehicleId = vehIDVehTypeOrigDest.vehicleId;
 					String parameterError = vehIDVehTypeOrigDest.validationError();
@@ -993,8 +993,8 @@ public class ControlMessageHandler extends MessageHandler {
      * Like {@link #generateTrip} but with origin/destination specified as
      * road IDs instead of zone IDs.
      *
-	* <p>Input DATA: list of {@code {vehicleId, originRoadId, destinationRoadId,
-	* passengerCount}}, plus optional {@link MessageClass.VehicleCreationParameters}.
+	* <p>Input DATA: list of {@code {vehicleId, originRoadId, destinationRoadId}},
+	* plus optional {@link MessageClass.VehicleCreationParameters}.
 	* Road IDs are original IDs. Creation parameters apply only to new vehicles.
      */
 	private HashMap<String, Object> generateTripsByRoad(JSONObject jsonMsg) {
@@ -1006,10 +1006,10 @@ public class ControlMessageHandler extends MessageHandler {
 	else {
 		try {
 				Gson gson = new Gson();
-				TypeToken<Collection<VehIDOrigRoadDestRoadNum>> collectionType = new TypeToken<Collection<VehIDOrigRoadDestRoadNum>>() {};
-			Collection<VehIDOrigRoadDestRoadNum> vehIDVehTypeOrigDests = gson.fromJson(jsonMsg.get("data").toString(), collectionType.getType());
+				TypeToken<Collection<VehIDOrigRoadDestRoad>> collectionType = new TypeToken<Collection<VehIDOrigRoadDestRoad>>() {};
+			Collection<VehIDOrigRoadDestRoad> vehIDVehTypeOrigDests = gson.fromJson(jsonMsg.get("data").toString(), collectionType.getType());
 			ArrayList<Object> jsonData = new ArrayList<Object>();
-			for(VehIDOrigRoadDestRoadNum vehIDVehTypeOrigDest:  vehIDVehTypeOrigDests) {
+			for(VehIDOrigRoadDestRoad vehIDVehTypeOrigDest:  vehIDVehTypeOrigDests) {
 				// Get data
 				int vehicleId = vehIDVehTypeOrigDest.vehicleId;
 					String parameterError = vehIDVehTypeOrigDest.validationError();
@@ -2624,7 +2624,6 @@ public class ControlMessageHandler extends MessageHandler {
 
 	private void removeTaxiFromDispatchPools(ElectricTaxi taxi) {
 		ContextCreator.getVehicleContext().removeAvailableTaxiFromAllZones(taxi);
-		ContextCreator.getVehicleContext().removeRelocationTaxiFromAllZones(taxi);
 	}
 
 	private Set<String> responseFieldMask(Map<?, ?> jsonMsg) {
@@ -3076,22 +3075,6 @@ public class ControlMessageHandler extends MessageHandler {
 		// One of: "queue", "sharable", "toAdd"
 		String source;
 		int sharableDestination;
-	}
-
-	/**
-	* Search every zone's pending-taxi structures for the given request ID,
-	* remove it from the first container that contains it, and adjust
-	* zone-level counters. Returns null if no pending request matches.
-	*
-	* Containers searched, in order:
-	*   - Zone.requestInQueueForTaxi (counted in nRequestForTaxi)
-	*   - Zone.sharableRequestForTaxi (counted in nRequestForTaxi)
-	*   - Zone.toAddRequestForTaxi (NOT yet counted; populated by
-	*     insertTaxiPass and drained by processToAddPassengers)
-	*/
-	@SuppressWarnings("unused")
-	private PendingTaxiRequestRef findAndRemovePendingTaxiRequest(int requestId) {
-		return findAndRemovePendingTaxiRequest(requestId, null);
 	}
 
 	private PendingTaxiRequestRef findAndRemovePendingTaxiRequest(int requestId, Integer zoneId) {
@@ -5613,8 +5596,7 @@ public class ControlMessageHandler extends MessageHandler {
 			return "Zone is referenced by a bus route";
 		}
 		if (zone.getParkingVehicleStock() > 0
-				|| !ContextCreator.getVehicleContext().getAvailableTaxisSorted(zoneId).isEmpty()
-				|| ContextCreator.getVehicleContext().getNumOfRelocationTaxi(zoneId) > 0) {
+				|| !ContextCreator.getVehicleContext().getAvailableTaxisSorted(zoneId).isEmpty()) {
 			return "Zone still has parked or relocating taxis";
 		}
 		if (zoneHasPendingRequests(zone) || requestsReferenceZone(zoneId)) {
@@ -6546,7 +6528,8 @@ public class ControlMessageHandler extends MessageHandler {
 	*   <li>{@code isPrivate} &mdash; {@code true} = private EV,
 	*       {@code false} = public taxi.</li>
 	*   <li>{@code chargerLevel} &mdash; {@code ChargingStation.L2 / L3 /
-	*       BUS}.</li>
+	*       BUS}, used on arrival if the station has it. Without it the vehicle
+	*       chooses, or the given station assigns a charger.</li>
 	*   <li>{@code chargingStationId} &mdash; {@code 0} for auto-select
 	*       (nearest/cheapest with fallback), or a nonzero station ID for
 	*       a specific station.</li>
@@ -6556,36 +6539,15 @@ public class ControlMessageHandler extends MessageHandler {
 	* zone, and the vehicle is removed from the available-taxi pool only
 	* after a charging dispatch is successfully prepared.
 	*/
-	private ChargingStation selectChargingStationForControl(ElectricVehicle veh, int chargerLevel, int chargingStationId) {
-		if (chargingStationId != 0) {
-			ChargingStation cs = ContextCreator.getChargingStationContext().get(chargingStationId);
-			if (cs == null || cs.getClosestRoad(true) == null) {
-				return null;
-			}
-			Road arrivalRoad = ContextCreator.getRoadContext().get(cs.getClosestRoad(true));
-			return arrivalRoad != null && arrivalRoad.canBeDest() ? cs : null;
+	private ChargingStation selectChargingStationForControl(ElectricVehicle veh, int chargerType, int chargingStationId) {
+		ChargingStation cs = chargingStationId != 0
+				? ContextCreator.getChargingStationContext().get(chargingStationId)
+				: veh.charging().selectStation(veh, chargerType);
+		if (cs == null || cs.getClosestRoad(true) == null || !cs.canCharge(veh)) {
+			return null;
 		}
-
-		ChargingStation cs;
-		if (veh instanceof ElectricTaxi || veh instanceof ElectricBus) {
-			cs = ContextCreator.getCityContext().findNearestChargingStation(veh.getCurrentCoord(), chargerLevel);
-			if (cs == null && chargerLevel == ChargingStation.L3) {
-				cs = ContextCreator.getCityContext().findNearestChargingStation(veh.getCurrentCoord(), ChargingStation.L2);
-			}
-			return cs;
-		}
-
-		cs = ContextCreator.getCityContext().findCheapestChargingStation(veh.getCurrentCoord(), chargerLevel);
-		if (cs == null) {
-			cs = ContextCreator.getCityContext().findNearestChargingStation(veh.getCurrentCoord(), chargerLevel);
-		}
-		if (cs == null && chargerLevel == ChargingStation.L3) {
-			cs = ContextCreator.getCityContext().findCheapestChargingStation(veh.getCurrentCoord(), ChargingStation.L2);
-			if (cs == null) {
-				cs = ContextCreator.getCityContext().findNearestChargingStation(veh.getCurrentCoord(), ChargingStation.L2);
-			}
-		}
-		return cs;
+		Road arrivalRoad = ContextCreator.getRoadContext().get(cs.getClosestRoad(true));
+		return arrivalRoad != null && arrivalRoad.canBeDest() ? cs : null;
 	}
 
 	private Road resolveChargingDepartureRoad(ElectricVehicle veh, Zone parkingZoneObj) {
@@ -6684,6 +6646,9 @@ public class ControlMessageHandler extends MessageHandler {
 			return true;
 		}
 
+		// Keep the trips queued behind this one. Taxis plan theirs again from their requests.
+		List<Plan> laterTrips = veh.getVehicleClass() == Vehicle.EV && veh.getPlan().size() > 1
+				? new ArrayList<Plan>(veh.getPlan().subList(1, veh.getPlan().size())) : List.of();
 		veh.getPlan().clear();
 		veh.setOriginID(anchorZoneID);
 		veh.setDestID(anchorZoneID);
@@ -6691,6 +6656,7 @@ public class ControlMessageHandler extends MessageHandler {
 		veh.setDestRoad(departureRoad);
 		veh.setCurrentCoord(departureRoad.getStartCoord());
 		veh.addPlan(anchorZoneID, departureRoad.getID(), ContextCreator.getCurrentTick());
+		veh.getPlan().addAll(laterTrips);
 		return true;
 	}
 
@@ -6704,10 +6670,9 @@ public class ControlMessageHandler extends MessageHandler {
 			taxi.releaseParkingSpot(parkingZoneObj);
 		}
 		ContextCreator.getVehicleContext().removeAvailableTaxiFromAllZones(taxi);
-		ContextCreator.getVehicleContext().removeRelocationTaxiFromAllZones(taxi);
 	}
 
-	private boolean dispatchVehicleToCharging(ElectricVehicle veh, ChargingStation cs,
+	private boolean dispatchVehicleToCharging(ElectricVehicle veh, ChargingStation cs, int chargerType,
 			int returnZoneID, int returnRoadID, Zone parkingZoneObj, int parkingZone) {
 		if (cs == null || cs.getClosestRoad(true) == null || returnZoneID < 0 || returnRoadID < 0) {
 			return false;
@@ -6726,13 +6691,7 @@ public class ControlMessageHandler extends MessageHandler {
 		}
 
 		removeVehicleFromEnteringQueues(veh);
-		veh.setOnChargingRoute(true);
-		veh.setState(Vehicle.CHARGING_TRIP);
-		List<Plan> plans = veh.getPlan();
-		int chargeInsertIndex = Math.min(1, plans.size());
-		plans.add(chargeInsertIndex, new Plan(cs.getID(), chargingArrivalRoad.getID(), ContextCreator.getNextTick()));
-		plans.add(chargeInsertIndex + 1, new Plan(returnZoneID, returnRoadID, ContextCreator.getNextTick()));
-		veh.setNextPlan();
+		veh.planCharging(cs, chargerType, returnZoneID, returnRoadID);
 		veh.departure(departureRoad);
 		return true;
 	}
@@ -6774,6 +6733,9 @@ public class ControlMessageHandler extends MessageHandler {
 					continue;
 				}
 
+				int chargerType = req.chargerLevel != null ? req.chargerLevel
+						: req.chargingStationId != 0 ? ChargingStation.NONE_OF_THE_ABOVE : veh.charging().chargerType(veh);
+
 				// For idle taxis: defer pool cleanup until a charging dispatch succeeds.
 				boolean isPublicTaxi = !req.isPrivate && veh instanceof ElectricTaxi;
 				boolean isTaxiParking = isPublicTaxi && veh.getState() == Vehicle.PARKING;
@@ -6787,10 +6749,10 @@ public class ControlMessageHandler extends MessageHandler {
 
 				if (req.chargingStationId != 0) {
 					// Specific charging station requested - replicate goCharging logic manually
-					ChargingStation cs = selectChargingStationForControl(veh, req.chargerLevel, req.chargingStationId);
+					ChargingStation cs = selectChargingStationForControl(veh, chargerType, req.chargingStationId);
 					if (cs == null) {
 						ContextCreator.logger.warn("goCharging: charging station " + req.chargingStationId
-								+ " not found or has no usable arrival road");
+								+ " not found, has no charger for this vehicle or has no usable arrival road");
 						record.put("status", "error");
 						jsonData.add(record);
 						continue;
@@ -6832,7 +6794,7 @@ public class ControlMessageHandler extends MessageHandler {
 						continue;
 					}
 
-					if (!dispatchVehicleToCharging(veh, cs, returnZoneID, returnRoadID, parkingZoneObj, parkingZone)) {
+					if (!dispatchVehicleToCharging(veh, cs, chargerType, returnZoneID, returnRoadID, parkingZoneObj, parkingZone)) {
 						ContextCreator.logger.warn("goCharging: vehicle " + req.vehicleId
 								+ " has no valid departure or return road for charging dispatch");
 						record.put("status", "error");
@@ -6856,12 +6818,7 @@ public class ControlMessageHandler extends MessageHandler {
 						int returnRoadID = (rz != null && rz.getClosestRoad(true) != null)
 								? rz.getClosestRoad(true)
 								: taxi.getDestRoad();
-						ChargingStation cs = ContextCreator.getCityContext().findNearestChargingStation(
-								taxi.getCurrentCoord(), req.chargerLevel);
-						if (cs == null && req.chargerLevel == ChargingStation.L3) {
-							cs = ContextCreator.getCityContext().findNearestChargingStation(
-									taxi.getCurrentCoord(), ChargingStation.L2);
-						}
+						ChargingStation cs = selectChargingStationForControl(taxi, chargerType, 0);
 						if (cs == null) {
 							ContextCreator.logger.warn("goCharging: no suitable station found for taxi " + req.vehicleId);
 							record.put("status", "error");
@@ -6874,7 +6831,7 @@ public class ControlMessageHandler extends MessageHandler {
 							jsonData.add(record);
 							continue;
 						}
-						if (!dispatchVehicleToCharging(taxi, cs, returnZoneID, returnRoadID, parkingZoneObj, parkingZone)) {
+						if (!dispatchVehicleToCharging(taxi, cs, chargerType, returnZoneID, returnRoadID, parkingZoneObj, parkingZone)) {
 							ContextCreator.logger.warn("goCharging: vehicle " + req.vehicleId
 									+ " has no valid departure or return road for charging dispatch");
 							record.put("status", "error");
@@ -6883,7 +6840,7 @@ public class ControlMessageHandler extends MessageHandler {
 						}
 						removeTaxiFromIdlePools(taxi, true, parkingZoneObj);
 					} else {
-						ChargingStation cs = selectChargingStationForControl(veh, req.chargerLevel, 0);
+						ChargingStation cs = selectChargingStationForControl(veh, chargerType, 0);
 						if (cs == null) {
 							ContextCreator.logger.warn("goCharging: no suitable station found for vehicle " + req.vehicleId);
 							record.put("status", "error");
@@ -6906,7 +6863,7 @@ public class ControlMessageHandler extends MessageHandler {
 								returnRoadID = anchorRoad.getID();
 							}
 						}
-						if (!dispatchVehicleToCharging(veh, cs, returnZoneID, returnRoadID, parkingZoneObj, parkingZone)) {
+						if (!dispatchVehicleToCharging(veh, cs, chargerType, returnZoneID, returnRoadID, parkingZoneObj, parkingZone)) {
 							ContextCreator.logger.warn("goCharging: vehicle " + req.vehicleId
 									+ " has no valid departure or return road for charging dispatch");
 							record.put("status", "error");

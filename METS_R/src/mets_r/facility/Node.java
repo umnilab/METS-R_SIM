@@ -9,16 +9,8 @@ public class Node {
 		this.setID(id);
 	}
 
-	public Road getRoad() {
-		return this.road;
-	}
-
 	public void setRoad(Road road) {
 		this.road = road;
-	}
-
-	public Junction getJunction() {
-		return junction;
 	}
 
 	public void setJunction(Junction junction) {

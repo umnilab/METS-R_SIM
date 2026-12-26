@@ -1,11 +1,12 @@
 package mets_r.mobility;
 
 import java.io.IOException;
-import org.apache.commons.math3.analysis.interpolation.SplineInterpolator;
-import org.apache.commons.math3.analysis.polynomials.PolynomialSplineFunction;
+import java.util.function.BooleanSupplier;
 
 import mets_r.ContextCreator;
 import mets_r.GlobalVariables;
+import mets_r.behavior.Behaviors;
+import mets_r.behavior.ChargingVehicleBehavior;
 import mets_r.facility.ChargingStation;
 import mets_r.facility.Road;
 
@@ -79,7 +80,10 @@ public class ElectricVehicle extends Vehicle {
 	protected double batteryLevel; // current battery level, unit KWh
 	protected double mass; // mass of the vehicle in kg
 	protected boolean onChargingRoute_ = false;
-	protected double tickConsume; // Energy consumption per tick, for verifying the energy model
+	/** Charger type chosen for this stop, or NONE_OF_THE_ABOVE to take what the station assigns. */
+	private int chargerType_ = ChargingStation.NONE_OF_THE_ABOVE;
+	/** State before this charging stop, to resume an interrupted trip afterwards. */
+	private int stateBeforeCharging_ = Vehicle.NONE_OF_THE_ABOVE;
 	protected double totalConsume; // Total energy consumption by this vehicle
 	protected double tripConsume; // Energy consumption for the latest accomplished trip
 	protected double linkConsume; // Parameters for storing energy consumptions
@@ -103,11 +107,6 @@ public class ElectricVehicle extends Vehicle {
 				GlobalVariables.RECHARGE_LEVEL_HIGH);
 	}
 	
-	public ElectricVehicle(double maximumAcceleration, double maximumDeceleration, int vClass, int vSensor) {
-		this(maximumAcceleration, maximumDeceleration, vClass, vSensor,
-				GlobalVariables.DEFAULT_VEHICLE_LENGTH);
-	}
-
 	public ElectricVehicle(double maximumAcceleration, double maximumDeceleration,
 			int vClass, int vSensor, double length) {
 		super(maximumAcceleration, maximumDeceleration, vClass, vSensor, length);
@@ -198,104 +197,66 @@ public class ElectricVehicle extends Vehicle {
 		    	this.setNextPlan();
 		    	this.departure();
 		    }
-			else if(batteryLevel <= lowerBatteryRechargeLevel_
-					&& !GlobalVariables.CHARGING_CONTROLLED_BY_CONTROL_APIS) {
-				// Built-in charging trigger is bypassed when an external
-				// Control API owns charging decisions.
-				super.reachDestButNotLeave(); // Go charging
-				this.goCharging();
-			}
 			else {
-				this.vehicleState = Vehicle.NONE_OF_THE_ABOVE;
-				this.leaveNetwork();
+				this.vehicleState = Vehicle.NONE_OF_THE_ABOVE; // The trip is over, even if the EV goes to charge now.
+				if (!this.goChargingIfNeeded(() -> true)) this.leaveNetwork();
 			}
 		}
 	}
 	
-	// Decide which charger to select
-	public int decideChargerType() {
-		double utilityL2 = GlobalVariables.CHARGING_UTILITY_C0 + 
-				GlobalVariables.CHARGING_UTILITY_BETA * ChargingStation.chargingTimeL2(this) * GlobalVariables.CHARGING_FEE_L2 + 
-				GlobalVariables.CHARGING_UTILITY_C1 * (this.getSoC() > GlobalVariables.CHARGING_TAPER_START_SOC ? 1 : 0);
-		double utilityL3 =  GlobalVariables.CHARGING_UTILITY_BETA * ChargingStation.chargingTimeL3(this) * GlobalVariables.CHARGING_FEE_DCFC + 
-				GlobalVariables.CHARGING_UTILITY_GAMMA * ChargingStation.chargingTimeL3(this);
-		
-		double shareOfL2 = Math.exp(utilityL2) / (Math.exp(utilityL2) + Math.exp(utilityL3));
-		double random = rand.nextDouble();
-		if (random < shareOfL2) {
-			return ChargingStation.L2;
-		} else {
-			return ChargingStation.L3;
-		}
+	/** The charging rules for this kind of vehicle. */
+	public ChargingVehicleBehavior charging() {
+		return Behaviors.privateCharging;
 	}
-	
+
 	@Override
 	public void appendToRoad(Road road) {
 		super.appendToRoad(road);
 		
-		// Track the remaining mileage and the estimated remaining distance
-		if(this.getState() == Vehicle.PRIVATE_TRIP) {
-			// Check if vehicle has enough battery
-			if((!this.hasEnoughBattery(this.getDistToTravel())) && (this.batteryLevel < this.higherBatteryRechargeLevel_)) {
-				ContextCreator.logger.warn("Not enough battery for vehicle:" + this.getID() +" with battery:" + this.batteryLevel + "kWh but has distance:"+ this.getDistToTravel() + "m to go!");
-				this.goCharging();
-			}
-		}
-		
-		// Update the zone info of relocating taxis
-		if(this.getState() == Vehicle.ACCESSIBLE_RELOCATION_TRIP && 
-				road.getNeighboringZone(false) > 0) {
-			int newZone = road.getNeighboringZone(false);
-			ContextCreator.getVehicleContext().updateRelocationTaxi((ElectricTaxi) this, newZone);
+		if (this.getState() == Vehicle.PRIVATE_TRIP && this.charging().needsChargingEnRoute(this) && this.goCharging()) {
+			ContextCreator.logger.warn("Vehicle " + this.getID() + " has too little battery to finish its trip: "
+					+ this.batteryLevel + " kWh. It charges first.");
 		}
 	}
 	
-	// Find the closest charging station and insert a plan to go to charging station into the current activity plan
-	public void goCharging() {
-		// Add a charging activity
-		int chargerType = this.decideChargerType();
-		goCharging(chargerType);
+	protected boolean goChargingIfNeeded(BooleanSupplier canBeSpared) {
+		return this.charging().needsCharging(this, canBeSpared) && this.goCharging();
 	}
-	
-	// Find the cheapest charging station with specific charger type and update the activity plan
-	public void goCharging(int chargerType) {
-		// Sanity check
-		int current_dest_zone = this.getDestID();
-		int current_dest_road = this.getDestRoad();
-		if(current_dest_zone < 0) { // vehicle is heading to the charging station already
+
+	/**
+	 * Let the built-in rules send this vehicle to a charger.
+	 *
+	 * @return false, without any change, if the control API owns charging or no charger is usable
+	 */
+	public boolean goCharging() {
+		if (GlobalVariables.CHARGING_CONTROLLED_BY_CONTROL_APIS) return false;
+		if (this.getDestID() < 0) { // Station IDs are negative.
 			ContextCreator.logger.warn("Vehicle " + this.getID() + " is already on route to charging.");
-			return;
+			return false;
 		}
-		
-		// Add a charging activity
-		ChargingStation cs = ContextCreator.getCityContext().findCheapestChargingStation(this.getCurrentCoord(),
-				chargerType);
-		if(cs == null) { // Fallback: no L2/DCFC charger within a reasonable buffer
-			cs = ContextCreator.getCityContext().findNearestChargingStation(this.getCurrentCoord(),
-					chargerType);
-		}
-		if(cs == null && chargerType == ChargingStation.L3) {
-			cs = ContextCreator.getCityContext().findCheapestChargingStation(this.getCurrentCoord(),
-					ChargingStation.L2);
-			if(cs == null) { // Fallback: no L2 charger within a reasonable buffer
-				cs = ContextCreator.getCityContext().findNearestChargingStation(this.getCurrentCoord(),
-						ChargingStation.L2);
-			}
-		}
-		if(cs != null) {
-			this.onChargingRoute_ = true;
-			this.setState(Vehicle.CHARGING_TRIP);
-			this.addPlan(cs.getID(), cs.getClosestRoad(true), ContextCreator.getNextTick());
-			this.setNextPlan();
-			this.addPlan(current_dest_zone, current_dest_road, ContextCreator.getNextTick());
-			this.departure();
-			ContextCreator.logger.debug("Vehicle " + this.getID() + " is on route to charging.");
-		}
-		else {
+		int chargerType = this.charging().chargerType(this);
+		ChargingStation station = this.charging().selectStation(this, chargerType);
+		if (station == null) {
 			ContextCreator.logger.warn("Vehicle " + this.getID() + " cannot find charging station at coordinate: " + this.getCurrentCoord());
+			return false;
 		}
+		this.planCharging(station, chargerType, this.getDestID(), this.getDestRoad());
+		this.departure();
+		ContextCreator.logger.debug("Vehicle " + this.getID() + " is on route to charging.");
+		return true;
 	}
 	
+	/** Head for the station first, then for the given destination, then for any trips queued behind it. */
+	public void planCharging(ChargingStation station, int chargerType, int nextZone, int nextRoad) {
+		this.chargerType_ = chargerType;
+		this.stateBeforeCharging_ = this.getState();
+		this.onChargingRoute_ = true;
+		this.setState(Vehicle.CHARGING_TRIP);
+		this.activityPlan.add(1, new Plan(station.getID(), station.getClosestRoad(true), ContextCreator.getNextTick()));
+		this.activityPlan.add(2, new Plan(nextZone, nextRoad, ContextCreator.getNextTick()));
+		this.setNextPlan();
+	}
+
 	@Override
 	public void reportStatus() {
 		if(this.getVehicleSensorType() == Vehicle.CV2X || this.getVehicleSensorType() == Vehicle.DSRC ) { 			
@@ -374,7 +335,6 @@ public class ElectricVehicle extends Vehicle {
 	}
 
 	protected void applyTickEnergy(double tickEnergy) {
-		tickConsume = tickEnergy;
 		totalConsume += tickEnergy;
 		linkConsume += tickEnergy;
 		tripConsume += tickEnergy;
@@ -428,17 +388,6 @@ public class ElectricVehicle extends Vehicle {
 	}
 
 
-	// spline interpolation
-	public PolynomialSplineFunction splineFit(double[] x, double[] y) {
-		SplineInterpolator splineInt = new SplineInterpolator();
-		PolynomialSplineFunction polynomialSpl = splineInt.interpolate(x, y);
-		return polynomialSpl;
-	}
-	
-	public double getTickConsume() {
-		return tickConsume;
-	}
-	
 	public double getTripConsume() {
 		return tripConsume;
 	}
@@ -447,7 +396,8 @@ public class ElectricVehicle extends Vehicle {
 		return totalConsume;
 	}
 	
-	public void finishCharging(Integer chargerID, String chargerType) {
+	// Write the finished session and reset its timers.
+	protected void logCharging(Integer chargerID, String chargerType) {
 		String formated_msg = ContextCreator.getCurrentTick() + "," + chargerID + "," + this.getID() + ","
 				+ this.getVehicleClass() + "," + chargerType + "," + this.chargingWaitingTime + ","
 				+ this.chargingTime + "," + this.initialChargingState + "\r\n";
@@ -460,11 +410,16 @@ public class ElectricVehicle extends Vehicle {
 		}
 		this.chargingWaitingTime = 0;
 		this.chargingTime = 0;
+	}
+
+	public void finishCharging(Integer chargerID, String chargerType) {
+		this.logCharging(chargerID, chargerType);
 		
 		//Put vehicle back to the departure link of the charging station
 		this.onChargingRoute_ = false;
 		this.setNextPlan(); // Return to where it was before goCharging
-		this.setState(Vehicle.PRIVATE_TRIP);
+		// Without a trip to finish, the way back still belongs to the charging trip.
+		this.setState(this.stateBeforeCharging_ == Vehicle.PRIVATE_TRIP ? Vehicle.PRIVATE_TRIP : Vehicle.CHARGING_TRIP);
 		this.departure(ContextCreator.getChargingStationContext().get(chargerID).getClosestRoad(false)); 
 	}
 	
@@ -510,6 +465,10 @@ public class ElectricVehicle extends Vehicle {
 	/* Getters and setters for save/load support */
 	public boolean isOnChargingRoute() { return this.onChargingRoute_; }
 	public void setOnChargingRoute(boolean v) { this.onChargingRoute_ = v; }
+	public int getStateBeforeCharging() { return this.stateBeforeCharging_; }
+	public void setStateBeforeCharging(int v) { this.stateBeforeCharging_ = v; }
+	public int getChargerType() { return this.chargerType_; }
+	public void setChargerType(int v) { this.chargerType_ = v; }
 	public void setTotalConsume(double v) { this.totalConsume = v; }
 	public void setTripConsume(double v) { this.tripConsume = v; }
 	public void setLinkConsume(double v) { this.linkConsume = v; }

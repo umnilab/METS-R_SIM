@@ -23,7 +23,6 @@ import mets_r.facility.Zone;
 public class MetisPartition {
 	private final int nPartition;
 	private ArrayList<ArrayList<Road>> partitionedInRoads;
-	private ArrayList<Road> partitionedBwRoads;
 	private ArrayList<ArrayList<Zone>> partitionedZones;
 	private ArrayList<ArrayList<ChargingStation>> partitionedChargingStation;
 	private List<List<Zone>> partitionedZonesSnapshot;
@@ -48,10 +47,6 @@ public class MetisPartition {
 
 	public ArrayList<ArrayList<Road>> getPartitionedInRoads() {
 		return this.partitionedInRoads;
-	}
-
-	public ArrayList<ArrayList<Road>> partitionRoadsForCurrentPartitions(Collection<Road> roads) {
-		return partitionRoadsByCurrentLoad(roads);
 	}
 
 	public synchronized ArrayList<ArrayList<Road>> getActiveRoadPartitions(RoadContext roadContext, int currentTick) {
@@ -114,10 +109,6 @@ public class MetisPartition {
 		}
 		this.lastActiveRoadVersion = activeVersion;
 		return this.activeRoadPartitions;
-	}
-
-	public ArrayList<Road> getPartitionedBwRoads() {
-		return this.partitionedBwRoads;
 	}
 
 	public synchronized List<List<Zone>> getpartitionedZones() {
@@ -209,14 +200,9 @@ public class MetisPartition {
 		rebuildAllPartitions();
 	}
 
-	public void check_run() {
-		run();
-	}
-
 	public synchronized void run() {
 		this.partitionedInRoads = partitionRoadsByCurrentLoad(
 				ContextCreator.getRoadContext().getAllSteppableRoads());
-		this.partitionedBwRoads = new ArrayList<Road>();
 		this.roadPartitionOwners.clear();
 		for (int partitionID = 0; partitionID < this.partitionedInRoads.size(); partitionID++) {
 			for (Road road : this.partitionedInRoads.get(partitionID)) {
@@ -227,16 +213,8 @@ public class MetisPartition {
 		this.lastActiveRoadRebalanceTick = Integer.MIN_VALUE;
 	}
 
-	public int getBackgroundLoad(int i) {
-		if (this.backgroundLoads == null || i < 0 || i >= this.backgroundLoads.size()) {
-			return 0;
-		}
-		return this.backgroundLoads.get(i);
-	}
-
 	private void initializeEmptyPartitions() {
 		this.partitionedInRoads = newRoadPartitions();
-		this.partitionedBwRoads = new ArrayList<Road>();
 		this.partitionedZones = newZonePartitions();
 		this.partitionedChargingStation = newChargingStationPartitions();
 		this.partitionedZonesSnapshot = null;

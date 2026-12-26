@@ -8,6 +8,7 @@ import java.nio.file.Path;
 import java.util.Random;
 import java.util.List;
 import java.util.ArrayList;
+import java.util.function.BooleanSupplier;
 import org.json.simple.JSONObject;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
@@ -27,7 +28,13 @@ import org.locationtech.jts.geom.Coordinate;
 import mets_r.ContextCreator;
 import mets_r.GlobalVariables;
 import mets_r.SnapshotUtil;
+import mets_r.behavior.Behaviors;
+import mets_r.behavior.CarFollowingBehavior;
+import mets_r.behavior.ChargingStationBehavior;
+import mets_r.behavior.ChargingVehicleBehavior;
+import mets_r.behavior.charging.PrivateCharging;
 import mets_r.communication.BSMDataStream;
+import mets_r.facility.ChargingStation;
 import mets_r.facility.ChargingStationContext;
 import mets_r.facility.SignalContext;
 import mets_r.data.input.SumoXML;
@@ -53,7 +60,10 @@ class VehiclePositionTest {
 	private final SumoXML sumo = SumoXML.data;
 	private final CityContext city = ContextCreator.cityContext;
 	private final int initTick = ContextCreator.initTick;
-	private final String followingModel = GlobalVariables.CAR_FOLLOWING_MODEL;
+	private final CarFollowingBehavior followingModel = Behaviors.carFollowing;
+	private final ChargingVehicleBehavior privateCharging = Behaviors.privateCharging;
+	private final ChargingStationBehavior stationBehavior = Behaviors.chargingStation;
+	private final boolean controlledCharging = GlobalVariables.CHARGING_CONTROLLED_BY_CONTROL_APIS;
 	private final float step = GlobalVariables.SIMULATION_STEP_SIZE;
 	private Field contextField, agentField;
 	private Object previousContext;
@@ -92,7 +102,10 @@ class VehiclePositionTest {
 		contextField.set(null, previousContext);
 		agentField.setInt(null, previousAgent);
 		ContextCreator.initTick = initTick;
-		GlobalVariables.CAR_FOLLOWING_MODEL = followingModel;
+		Behaviors.carFollowing = followingModel;
+		Behaviors.privateCharging = privateCharging;
+		Behaviors.chargingStation = stationBehavior;
+		GlobalVariables.CHARGING_CONTROLLED_BY_CONTROL_APIS = controlledCharging;
 		GlobalVariables.SIMULATION_STEP_SIZE = step;
 		GlobalVariables.RandomGenerator = random;
 		GlobalVariables.NETWORK_FILE = network;
@@ -482,7 +495,7 @@ class VehiclePositionTest {
 	void accelerationUsesReservationsFromEitherRoadOrder(boolean sourceFirst) {
 		installVehicleContext();
 		GlobalVariables.SIMULATION_STEP_SIZE = 0.2f;
-		GlobalVariables.CAR_FOLLOWING_MODEL = "WIEDEMANN99";
+		Behaviors.carFollowing = Behaviors.carFollowing("WIEDEMANN99");
 		Lane target = connectTo(100);
 		Road down = target.getRoad();
 		Lane other = addLane(down, 202, 102, 3.5, 100);
@@ -1094,6 +1107,268 @@ class VehiclePositionTest {
 	}
 
 	@Test
+	void chargingComesBeforeTripsAlreadyQueued() {
+		var station = new ChargingStation(-1, 1, 1, 0, 0.3, 0.5);
+		station.setClosestRoad(road.getID(), true);
+		Behaviors.privateCharging = new ChargingVehicleBehavior() {
+			@Override
+			public String name() { return "TEST"; }
+			@Override
+			public boolean needsCharging(ElectricVehicle ev, BooleanSupplier canBeSpared) { return true; }
+			@Override
+			public int chargerType(ElectricVehicle ev) { return ChargingStation.L3; }
+			@Override
+			public ChargingStation selectStation(ElectricVehicle ev, int chargerType) { return station; }
+		};
+		var car = new ElectricVehicle(Vehicle.EV, 0);
+		car.initializePlan(1, road.getID(), 0);
+		car.addPlan(2, road.getID(), 0);
+		car.setNextPlan();
+		car.addPlan(3, road.getID(), 0); // requested during the trip to zone 2
+		assertTrue(car.enterNetwork(road, lane));
+
+		car.goCharging();
+		assertTrue(car.isOnChargingRoute());
+		assertEquals(-1, car.getDestID());
+		assertEquals(List.of(-1, 2, 3), car.getPlan().stream().map(Plan::getDestZoneID).toList());
+	}
+
+	private static void installStations(ChargingStation... stations) {
+		String shape = GlobalVariables.CHARGER_SHAPEFILE, csv = GlobalVariables.CHARGER_CSV;
+		try {
+			GlobalVariables.CHARGER_SHAPEFILE = GlobalVariables.CHARGER_CSV = "";
+			ContextCreator.getCityContext().addSubContext(new ChargingStationContext());
+		} finally {
+			GlobalVariables.CHARGER_SHAPEFILE = shape;
+			GlobalVariables.CHARGER_CSV = csv;
+		}
+		for (ChargingStation station : stations) ContextCreator.getChargingStationContext().put(station.getID(), station);
+	}
+
+	private ChargingStation station(int id, int numL2, int numL3) {
+		var station = new ChargingStation(id, numL2, numL3, 0, 0.3, 0.5);
+		station.setCoord(at(50, 0));
+		station.setClosestRoad(road.getID(), true);
+		station.setClosestRoad(road.getID(), false);
+		return station;
+	}
+
+	/** A private EV on the road towards zone 1, with its battery at the given percentage. */
+	private ElectricVehicle carToZone1(double battery) {
+		installVehicleContext();
+		ContextCreator.getZoneContext().put(1, new Zone(1, -1, 0));
+		var car = new ElectricVehicle(Vehicle.EV, 0);
+		car.setBatteryLevel(battery);
+		car.initializePlan(1, road.getID(), 0);
+		car.addPlan(1, road.getID(), 0);
+		car.setNextPlan();
+		car.setState(Vehicle.PRIVATE_TRIP);
+		assertTrue(car.enterNetwork(road, lane));
+		return car;
+	}
+
+	@ParameterizedTest
+	@CsvSource({"0,false", "0,true", "5,false", "5,true"}) // short of energy on the way, or low only once there
+	void lowCarChargesUnlessTheControllerOwnsCharging(double battery, boolean controlled) {
+		GlobalVariables.CHARGING_CONTROLLED_BY_CONTROL_APIS = controlled;
+		installStations(station(-1, 1, 1));
+		var car = carToZone1(battery);
+		if (battery > 0) car.reachDest();
+		assertEquals(!controlled, car.isOnChargingRoute());
+	}
+
+	@ParameterizedTest
+	@CsvSource({"0", "5"}) // charges on the way, or once the trip is over
+	void aChargingStopDoesNotCountATripTwice(double battery) {
+		installStations(station(-1, 0, 1));
+		var car = carToZone1(battery);
+		var zone = ContextCreator.getZoneContext().get(1);
+		boolean arrivedFirst = battery > 0;
+		if (arrivedFirst) car.reachDest();
+		assertEquals(arrivedFirst ? 1 : 0, zone.arrivedPrivateEVTrip);
+
+		car.reachDest(); // at the station
+		car.setBatteryLevel(90);
+		car.finishCharging(-1, "L3");
+		assertEquals(arrivedFirst ? Vehicle.CHARGING_TRIP : Vehicle.PRIVATE_TRIP, car.getState());
+		ContextCreator.initTick -= 1000; // the way back starts now
+		assertTrue(car.enterNetwork(road));
+		car.reachDest();
+		assertEquals(1, zone.arrivedPrivateEVTrip);
+		assertEquals(Vehicle.NONE_OF_THE_ABOVE, car.getState());
+		assertFalse(car.isOnRoad());
+	}
+
+	@Test
+	void chargingStopSurvivesACheckpoint() throws Exception {
+		installVehicleContext();
+		var restore = SnapshotUtil.class.getDeclaredMethod("restoreEVFields", ElectricVehicle.class, java.util.HashMap.class);
+		restore.setAccessible(true);
+		var car = new ElectricVehicle(Vehicle.EV, 0);
+		car.initializePlan(1, road.getID(), 0);
+		car.setState(Vehicle.NONE_OF_THE_ABOVE);
+		car.planCharging(station(-1, 1, 1), ChargingStation.L3, 1, road.getID());
+		var saved = SnapshotUtil.snapshotVehicle(car);
+		var copy = new ElectricVehicle(Vehicle.EV, 0);
+		restore.invoke(null, copy, saved);
+		assertEquals(ChargingStation.L3, copy.getChargerType());
+		assertEquals(Vehicle.NONE_OF_THE_ABOVE, copy.getStateBeforeCharging());
+
+		saved.keySet().removeAll(List.of("chargerType", "stateBeforeCharging")); // as in older files
+		var legacy = new ElectricVehicle(Vehicle.EV, 0);
+		restore.invoke(null, legacy, saved);
+		assertEquals(ChargingStation.NONE_OF_THE_ABOVE, legacy.getChargerType());
+		assertEquals(Vehicle.PRIVATE_TRIP, legacy.getStateBeforeCharging());
+	}
+
+	@ParameterizedTest
+	@CsvSource({"1,true", "1,false", "6,true", "6,false"}) // with a passenger, or on the way to one
+	void taxiResumesItsPassengerTripAfterCharging(int state, boolean onRoad) {
+		installStations(station(-1, 1, 1));
+		installVehicleContext();
+		var zone = new Zone(1, 5, 0);
+		zone.setClosestRoad(road.getID(), true);
+		ContextCreator.getZoneContext().put(1, zone);
+		var taxi = new ElectricTaxi(8);
+		taxi.initializePlan(1, road.getID(), 0);
+		taxi.setState(state);
+		(state == Vehicle.OCCUPIED_TRIP ? taxi.getOnBoardRequests() : taxi.getToBoardRequests())
+				.add(new Request(1, 1, road.getID(), road.getID(), 1));
+		zone.addFutureSupply(); // as when the request was matched
+		ContextCreator.getVehicleContext().registerTaxi(taxi);
+		if (onRoad) assertTrue(taxi.enterNetwork(road, lane));
+
+		var reply = message(true, "goCharging", "[{\"vehicleId\":" + taxi.getID() + ",\"isPrivate\":false,\"chargingStationId\":-1}]");
+		assertEquals("ok", reply.getAsJsonArray("data").get(0).getAsJsonObject().get("status").getAsString());
+		ContextCreator.initTick -= 1000;
+		if (!onRoad) assertTrue(taxi.enterNetwork(road));
+		taxi.reachDest(); // at the station
+		taxi.finishCharging(-1, "L3");
+		assertEquals(state, taxi.getState());
+		ContextCreator.initTick -= 1000;
+		assertTrue(taxi.enterNetwork(road));
+		taxi.reachDest();
+		if (state == Vehicle.PICKUP_TRIP) {
+			assertEquals(1, zone.taxiPickedUpRequest);
+			taxi.reachDest();
+		}
+		assertEquals(1, zone.taxiServedRequest);
+		assertFalse(taxi.hasPassengerAssignments());
+		assertEquals(0, zone.getFutureSupply());
+	}
+
+	@ParameterizedTest
+	@CsvSource({"true", "false"})
+	void chargingOnRequestKeepsLaterTrips(boolean onRoad) {
+		installStations(station(-1, 1, 1));
+		var car = carToZone1(80);
+		ContextCreator.getVehicleContext().registerPrivateEV(42, car);
+		if (!onRoad) car.leaveNetwork(); // still waiting to depart
+		car.addPlan(7, road.getID(), 0);
+		message(true, "goCharging", "[{\"vehicleId\":42,\"isPrivate\":true,\"chargingStationId\":-1}]");
+		assertEquals(List.of(-1, 1, 7), car.getPlan().stream().map(Plan::getDestZoneID).toList());
+	}
+
+	@ParameterizedTest
+	@CsvSource({"false", "true"})
+	void lowCarFinishesItsTripIfNoChargerIsUsable(boolean stationOffTheNetwork) {
+		var remote = new ChargingStation(-1, 1, 1, 0, 0.3, 0.5);
+		remote.setCoord(at(50, 0));
+		installStations(stationOffTheNetwork ? new ChargingStation[] {remote} : new ChargingStation[0]);
+		var car = carToZone1(5);
+		car.reachDest();
+		assertFalse(car.isOnRoad());
+		assertEquals(Vehicle.NONE_OF_THE_ABOVE, car.getState());
+	}
+
+	private static int queueJoined(ChargingStation station, int chosen) {
+		var car = new ElectricVehicle(Vehicle.EV, 0);
+		car.setChargerType(chosen);
+		station.receiveEV(car);
+		station.processToAddEV();
+		return station.getQueuedL2Count() == 1 ? ChargingStation.L2 : ChargingStation.L3;
+	}
+
+	@ParameterizedTest
+	@CsvSource({"0", "1"})
+	void stationAssignsAChargerOnlyIfTheChosenTypeIsMissing(int chosen) {
+		int other = 1 - chosen;
+		Behaviors.chargingStation = new ChargingStationBehavior() {
+			@Override
+			public String name() { return "TEST"; }
+			@Override
+			public int assignCharger(ChargingStation station, ElectricVehicle ev, Random random) { return other; }
+			@Override
+			public double chargedSoc(double soc, double capacityKWh, double powerKW, double hours) { return soc; }
+		};
+		assertEquals(chosen, queueJoined(station(-1, 1, 1), chosen));
+		assertEquals(other, queueJoined(station(-1, 1, 1), ChargingStation.NONE_OF_THE_ABOVE));
+		assertEquals(other, queueJoined(station(-1, chosen, other), chosen));
+	}
+
+	@ParameterizedTest
+	@CsvSource({"0", "1"})
+	void privateCarsAvoidTheTypeWithALongQueue(int busy) {
+		var slow = station(-1, 1, 0);
+		var fast = station(-2, 0, 1);
+		installStations(slow, fast);
+		for (int i = 0; i < 100; i++) {
+			(busy == ChargingStation.L2 ? slow.getQueueL2() : fast.getQueueL3()).add(new ElectricVehicle(Vehicle.EV, 0));
+		}
+		var car = new ElectricVehicle(Vehicle.EV, 0);
+		car.setCurrentCoord(at(0, 0));
+		for (int i = 0; i < 20; i++) assertEquals(1 - busy, new PrivateCharging().chargerType(car));
+	}
+
+	@Test
+	void controllerChoosesTheChargerAndCannotPickAStationWithoutOne() {
+		var busOnly = new ChargingStation(-2, 0, 0, 1, 0.3, 0.5);
+		busOnly.setCoord(at(50, 0));
+		busOnly.setClosestRoad(road.getID(), true);
+		installStations(station(-1, 1, 1), busOnly);
+		var car = carToZone1(80);
+		ContextCreator.getVehicleContext().registerPrivateEV(42, car);
+		String request = "[{\"vehicleId\":42,\"isPrivate\":true,\"chargingStationId\":%d%s}]";
+
+		var refused = message(true, "goCharging", request.formatted(-2, ",\"chargerLevel\":1"));
+		assertEquals("error", refused.getAsJsonArray("data").get(0).getAsJsonObject().get("status").getAsString());
+		assertFalse(car.isOnChargingRoute());
+		for (String level : List.of(",\"chargerLevel\":1", "")) {
+			car.setOnChargingRoute(false);
+			var reply = message(true, "goCharging", request.formatted(-1, level));
+			assertEquals("ok", reply.getAsJsonArray("data").get(0).getAsJsonObject().get("status").getAsString(), reply.toString());
+			assertEquals(level.isEmpty() ? ChargingStation.NONE_OF_THE_ABOVE : ChargingStation.L3, car.getChargerType());
+			car.setDestID(1);
+		}
+	}
+
+	@Test
+	void theNearestOfTheCheapestStationsIsChosen() {
+		var near = station(-1, 1, 1);
+		var far = station(-2, 1, 1);
+		far.setCoord(at(5000, 0));
+		installStations(near, far);
+		var city = ContextCreator.getCityContext();
+		assertSame(near, city.findCheapestChargingStation(at(0, 0), ChargingStation.L2));
+		far.setPrice(ChargingStation.L2, 0.1);
+		assertSame(far, city.findCheapestChargingStation(at(0, 0), ChargingStation.L2));
+		assertSame(near, city.findNearestChargingStation(at(0, 0), ChargingStation.L2));
+	}
+
+	@Test
+	void stationsAddedOrRemovedDuringTheRunCount() {
+		installStations();
+		var stations = ContextCreator.getChargingStationContext();
+		var city = ContextCreator.getCityContext();
+		assertNull(city.findNearestChargingStation(at(0, 0), ChargingStation.L3));
+		var added = station(-1, 0, 1);
+		stations.put(-1, added);
+		assertSame(added, city.findNearestChargingStation(at(0, 0), ChargingStation.L3));
+		stations.remove(-1);
+		assertFalse(stations.hasCharger(ChargingStation.L3));
+	}
+
+	@Test
 	@SuppressWarnings("unchecked")
 	void taxiIdListsAcceptMixedReferencesAndUseActualLength() {
 		installVehicleContext();
@@ -1171,7 +1446,7 @@ class VehiclePositionTest {
 	}
 
 	private Vehicle w99Car(double remaining, double speed) {
-		GlobalVariables.CAR_FOLLOWING_MODEL = "WIEDEMANN99";
+		Behaviors.carFollowing = Behaviors.carFollowing("WIEDEMANN99");
 		GlobalVariables.SIMULATION_STEP_SIZE = 0.2f;
 		Vehicle car = new Vehicle(Vehicle.GV, 0, 5.5);
 		road.teleportVehicle(car, lane, remaining);

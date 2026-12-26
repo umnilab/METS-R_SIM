@@ -11,9 +11,6 @@ import mets_r.spatial.ShapefileRows;
  * @author Zengxiang Lei
  */
 public class ChargingStationContext extends FacilityContext<ChargingStation> {
-	private int numL2;
-	private int numL3;
-	private int numBusCharger;
 
 	public ChargingStationContext() {
 		super("ChargingStationContext");
@@ -27,9 +24,6 @@ public class ChargingStationContext extends FacilityContext<ChargingStation> {
 							(int) Math.round(Double.parseDouble(fields[5])),
 							fields.length >= 8 ? Double.parseDouble(fields[6]) : GlobalVariables.CHARGING_FEE_L2,
 							fields.length >= 8 ? Double.parseDouble(fields[7]) : GlobalVariables.CHARGING_FEE_DCFC);
-					numL2 += station.numCharger(ChargingStation.L2);
-					numL3 += station.numCharger(ChargingStation.L3);
-					numBusCharger += station.numCharger(ChargingStation.BUS);
 					Coordinate centroid = geometry.getCentroid().getCoordinate();
 					if (Double.isNaN(centroid.z)) centroid.z = 0.0;
 					station.setCoord(centroid);
@@ -39,12 +33,11 @@ public class ChargingStationContext extends FacilityContext<ChargingStation> {
 		ContextCreator.logger.info("Charging stations generated: " + size());
 	}
 
-	public int numCharger(int chargerType) {
-		return switch (chargerType) {
-			case ChargingStation.L2 -> numL2;
-			case ChargingStation.L3 -> numL3;
-			case ChargingStation.BUS -> numBusCharger;
-			default -> 0;
-		};
+	/** Whether any station has this type of charger. Counts stations added or removed during the run. */
+	public boolean hasCharger(int chargerType) {
+		for (ChargingStation station : getAll()) {
+			if (station.numCharger(chargerType) > 0) return true;
+		}
+		return false;
 	}
 }

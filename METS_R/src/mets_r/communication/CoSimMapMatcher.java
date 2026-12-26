@@ -38,11 +38,6 @@ final class CoSimMapMatcher {
 	}
 
 	static List<Match> candidates(Vehicle vehicle, Coordinate pose, double bearing,
-			String segmentHint) {
-		return candidates(vehicle, pose, bearing, segmentHint, null);
-	}
-
-	static List<Match> candidates(Vehicle vehicle, Coordinate pose, double bearing,
 			String segmentHint, Integer connectorPathHint) {
 		if (!finitePose(pose) || !Double.isFinite(bearing)) {
 			return Collections.emptyList();

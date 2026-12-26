@@ -54,9 +54,4 @@ class LinkSnapshot {
 		return this.parkedNum;
 	}
 
-	String getJSONLine() {
-		return String.format("%s,%d,%.3f,%d,%.3f,%d,%d", id, nVehicles, speed, flow,
-				energy, parkingCapacity, parkedNum);
-	}
-
 }

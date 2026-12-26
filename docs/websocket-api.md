@@ -216,6 +216,7 @@ For example, send this request to create two taxis in an existing zone.
 For `addBus`, use an existing `routeName` in place of `zoneId`. Set `serviceType`
 to `MICROTRANSIT` or use the default `FIXED_ROUTE`.
 For private vehicles, include the options with the trip or co-simulation initialization fields.
+Trip commands take no passenger count, since the energy model covers it with a load allowance.
 
 SIM validates each record before creating its vehicles. Invalid numeric values produce
 `INVALID_VEHICLE_PARAMETERS`. Each record applies the same overrides to all vehicles
@@ -239,6 +240,29 @@ Vehicle length affects geometry and admission. Car-following and acceleration li
 remain unchanged. `metersPerKwh` affects charging plans only.
 Changing capacity preserves the recharge thresholds and the default random
 initial charge fractions unless you specify `initialSoc`.
+
+## Charging commands
+
+Send `goCharging` to interrupt a vehicle's trip for a charging stop.
+It then continues that trip, with any passengers still on board.
+
+```json
+{
+  "messageType": "goCharging",
+  "data": [{"vehicleId": 42, "isPrivate": true, "chargerLevel": 1, "chargingStationId": 0}]
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `chargerLevel` | `0` for Level 2, `1` for DC fast or `2` for a bus charger. The vehicle uses this type on arrival if the station has it. Without the field, the vehicle chooses for itself, or a given station assigns a charger. |
+| `chargingStationId` | `0` lets the simulator pick a station. Station IDs are negative. |
+
+A record fails if no suitable station exists or the given station has no charger
+for the vehicle.
+
+Earlier versions used `chargerLevel` only to find a station, which then assigned the
+charger. Omit the field if you do not want to fix the type.
 
 ## Lane access
 

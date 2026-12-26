@@ -8,7 +8,6 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Random;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.PriorityBlockingQueue;
 import org.json.simple.JSONObject;
@@ -50,12 +49,11 @@ public class BusSchedule {
 	private ConcurrentHashMap<Integer, Integer> ongoingSchedules;
 	
 	// For generating bus routes
-	public static Random rand_route_only;
 	public static int route_num = 0;
 
 	public BusSchedule() {
 		// Reserve the same route seed on every build, independent of class loading.
-		rand_route_only = new Random(GlobalVariables.RandomGenerator.nextInt());
+		GlobalVariables.RandomGenerator.nextInt(); // unused draw; every later seed depends on it
 		routeIDs = new ArrayList<Integer>();
 		routeID2RouteName = new HashMap<Integer, String>();
 		routeName2RouteID = new HashMap<String, Integer>();

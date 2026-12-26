@@ -1,8 +1,6 @@
 package mets_r.data.output;
 
-import org.locationtech.jts.geom.Coordinate;
 
-import mets_r.mobility.ElectricTaxi;
 
 /**
  * This class is the simple data object for capturing the state of an
@@ -35,16 +33,6 @@ public class ETaxiSnapshot {
 	final public int pickupPassengers;
 	final public int dropoffRequests;
 	final public int dropoffPassengers;
-
-	public ETaxiSnapshot(ElectricTaxi vehicle, Coordinate coordinate) throws Throwable {
-		this(vehicle.getID(), vehicle.getpreviousEpochCoord().x, vehicle.getpreviousEpochCoord().y, coordinate.x,
-				coordinate.y, vehicle.getSnapshotBearing(vehicle.getpreviousEpochCoord().x,
-				vehicle.getpreviousEpochCoord().y, coordinate), vehicle.currentSpeed(), vehicle.getOriginID(), vehicle.getDestID(),
-				vehicle.nearlyArrived(), vehicle.getVehicleClass(), vehicle.getBatteryLevel(),
-				vehicle.getTotalConsume(), vehicle.getRoad().getID(), vehicle.getMatchedRequests(),
-				vehicle.getMatchedPassengers(), vehicle.getPickupRequests(), vehicle.getPickupPassengers(),
-				vehicle.getDropoffRequests(), vehicle.getDropoffPassengers());
-	}
 
 	public ETaxiSnapshot(int id, double prev_x, double prev_y, double x, double y, double bearing, double speed, int origin_id, int dest_id,
 			int nearlyArrived, int vehicleClass, double batteryLevel, double energyConsumption, int roadID,

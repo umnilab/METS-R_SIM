@@ -9,7 +9,6 @@ package mets_r.facility;
  **/
 
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.HashMap;
 import java.util.LinkedList;
 import java.util.List;
@@ -23,11 +22,13 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 
 import org.locationtech.jts.geom.Coordinate;
 
 import mets_r.ContextCreator;
 import mets_r.GlobalVariables;
+import mets_r.behavior.Behaviors;
 import mets_r.communication.SimulationEventJournal;
 import mets_r.mobility.ElectricBus;
 import mets_r.mobility.ElectricTaxi;
@@ -63,12 +64,10 @@ public class Zone {
 	private AtomicInteger futureSupply; // supply in the near future
 	private double vehicleSurplus;
 	private double vehicleDeficiency;
-	private int H = 0; // horizon for considering feature demand
 	
 	// For multi-thread mode
 	private ConcurrentLinkedQueue<Request> toAddRequestForTaxi; // demand from integrated services
 	private ConcurrentLinkedQueue<Request> toAddRequestForBus; // demand from integrated services
-	private ConcurrentLinkedQueue<ElectricTaxi> parkingRequests; // parking requests from taxis that exceeded max cruising time
 	
 	/* Protected variables */
 	protected int ID;
@@ -148,35 +147,6 @@ public class Zone {
 		this.nRequestForTaxi = 0;
 		this.modeSplitCache = new HashMap<Integer, ModeSplitChoice>();
 		this.zoneType = type;
-		// Initialize metrices
-		this.numberOfGeneratedTaxiRequest = 0;
-		this.numberOfGeneratedBusRequest = 0;
-		this.numberOfGeneratedPrivateEVTrip = 0;
-		this.numberOfGeneratedPrivateGVTrip = 0;
-		this.arrivedPrivateEVTrip = 0;
-		this.arrivedPrivateGVTrip = 0;
-		this.taxiPickupRequest = 0;
-		this.busPickupRequest = 0;
-		this.taxiPickupPassengers = 0;
-		this.busPickupPassengers = 0;
-		this.taxiPickedUpRequest = 0;
-		this.busPickedUpRequest = 0;
-		this.taxiPickedUpPassengers = 0;
-		this.busPickedUpPassengers = 0;
-		this.taxiServedRequest = 0; // Drop-off request number
-		this.busServedRequest = 0; // Drop-off request number
-		this.taxiServedPassengers = 0;
-		this.busServedPassengers = 0;
-		this.numberOfLeavedTaxiRequest = 0;
-		this.numberOfLeavedBusRequest = 0;
-		this.numberOfLeavedTaxiPassengers = 0;
-		this.numberOfLeavedBusPassengers = 0;
-		this.numberOfRelocatedVehicles = 0;
-		this.taxiServedPassWaitingTime = 0;
-		this.busServedPassWaitingTime = 0;
-		this.taxiLeavedPassWaitingTime = 0;
-		this.busLeavedPassWaitingTime = 0;
-		this.taxiParkingTime = 0;
 		this.neighboringZones = new ArrayList<Integer>();
 		this.closestArrivalRoad = null;
 		this.closestDepartureRoad = null;
@@ -186,22 +156,14 @@ public class Zone {
 		this.neighboringArrivalLinks = new ArrayList<Integer>();
 		this.toAddRequestForTaxi = new ConcurrentLinkedQueue<Request>();
 		this.toAddRequestForBus = new ConcurrentLinkedQueue<Request>();
-		this.parkingRequests = new ConcurrentLinkedQueue<ElectricTaxi>();
 		this.parkingVehicleStock = new AtomicInteger(0); 
 		this.futureDemand = 0.0;
 		this.futureSupply = new AtomicInteger(0);
 		this.vehicleSurplus = 0.0;
 		this.vehicleDeficiency = 0.0;
-		if (GlobalVariables.PROACTIVE_RELOCATION) {
-			H = GlobalVariables.SIMULATION_RH_MAX_CRUISING_TIME / GlobalVariables.SIMULATION_ZONE_REFRESH_INTERVAL;
-		}
 		this.traversingBusRoutes = new ConcurrentHashMap<Integer, List<Integer>>();
 	}
 	
-	public void setID(int id) {
-		this.ID = id;
-	}
-
 	public Coordinate getCoord() {
 		return this.coord;
 	}
@@ -238,13 +200,11 @@ public class Zone {
 		this.processToAddPassengers();
 		// Built-in dispatching is bypassed when an external Control API owns it.
 		if (!GlobalVariables.DISPATCHING_CONTROLLED_BY_CONTROL_APIS) {
-			this.servePassengerByTaxi();
+			Behaviors.taxi.dispatch(this);
 		}
-		// Built-in repositioning (parking handoff + proactive relocation) is
-		// bypassed when an external Control API owns it.
+		// Built-in repositioning is bypassed when an external Control API owns it.
 		if (!GlobalVariables.REPOSITIONING_CONTROLLED_BY_CONTROL_APIS) {
-			this.handleParkingRequests();
-			this.relocateTaxi();
+			Behaviors.taxi.relocate(this);
 		}
 		
 		if (ContextCreator.getCurrentTick() == GlobalVariables.SIMULATION_STOP_TIME) return;
@@ -308,10 +268,7 @@ public class Zone {
 					v.addPlan(oneTrip.getValue(), destRoad, (int) ContextCreator.getNextTick());
 					v.setNextPlan();
 					v.setState(Vehicle.PRIVATE_TRIP);
-					if (!v.hasEnoughBattery(tripDistance)) {
-						v.goCharging();
-					}
-					else {
+					if (v.hasEnoughBattery(tripDistance) || !v.goCharging()) {
 						v.departure();
 					}
 					this.numberOfGeneratedPrivateEVTrip += 1;
@@ -349,9 +306,7 @@ public class Zone {
 				v.setNextPlan();
 				v.setState(Vehicle.PRIVATE_TRIP);
 				
-				if (!v.hasEnoughBattery(tripDistance)) {
-					v.goCharging();
-				} else {
+				if (v.hasEnoughBattery(tripDistance) || !v.goCharging()) {
 					v.departure();
 				}
 				
@@ -551,13 +506,13 @@ public class Zone {
 			return ModeSplitChoice.taxiOnly();
 		}
 
-		double busShare = this.getBusSplitRatio(taxiCost.time, taxiCost.distance,
+		double busShare = Behaviors.passenger.busShare(taxiCost.time, taxiCost.distance,
 				busChoice.time, busChoice.distance);
 		return new ModeSplitChoice(busChoice.routeID, busShare);
 	}
 
 	private void generateTaxiRequest(Zone destZone, int destination, double sharableRate) {
-		if (rand_share_only.nextDouble() < sharableRate && GlobalVariables.RH_DEMAND_SHARABLE) {
+		if (Behaviors.passenger.sharesRide(sharableRate, rand_share_only)) {
 			Request newPass = new Request(this.ID, destination, this.getClosestRoad(false),
 					destZone.sampleRoad(true), 1);
 			newPass.setWillingToShare(true);
@@ -704,35 +659,6 @@ public class Zone {
 		}
 	}
 
-	private double getBusSplitRatio(double taxiTime, double taxiDist, double bestBusTime, double bestBusDist) {
-		if (!isFinitePositive(taxiTime) || !isFinitePositive(bestBusTime)
-				|| !isFinitePositive(taxiDist) || !isFinitePositive(bestBusDist)) {
-			return 0.0;
-		}
-
-		double taxiUtil = GlobalVariables.MS_ALPHA
-				* (GlobalVariables.INITIAL_PRICE_TAXI
-						+ GlobalVariables.BASE_PRICE_TAXI * taxiDist / 1609)
-				+ GlobalVariables.MS_BETA * (taxiTime / 60) + GlobalVariables.TAXI_BASE;
-		double busUtil = GlobalVariables.MS_ALPHA * GlobalVariables.BUS_TICKET_PRICE
-				+ GlobalVariables.MS_BETA * (bestBusTime / 60)
-				+ GlobalVariables.BUS_BASE;
-
-		return clamp01(logistic((busUtil + 1.0) - taxiUtil));
-	}
-
-	private static boolean isFinitePositive(double value) {
-		return !Double.isNaN(value) && !Double.isInfinite(value) && value > 0;
-	}
-
-	private static double logistic(double value) {
-		if (value >= 0) {
-			return 1.0 / (1.0 + Math.exp(-value));
-		}
-		double expValue = Math.exp(value);
-		return expValue / (1.0 + expValue);
-	}
-
 	private static double clamp01(double value) {
 		return Math.max(0.0, Math.min(1.0, value));
 	}
@@ -780,7 +706,7 @@ public class Zone {
 	protected void updateSupplyStates() {
 		this.vehicleSurplus = this.getVehicleStock() - this.nRequestForTaxi + 0.8 * this.futureSupply.get();
 		this.vehicleSurplus = this.vehicleSurplus>0?this.vehicleSurplus:0;
-		this.vehicleDeficiency = this.nRequestForTaxi - this.getVehicleStock(); //- ContextCreator.getVehicleContext().getNumOfRelocationTaxi(this.getID());
+		this.vehicleDeficiency = this.nRequestForTaxi - this.getVehicleStock();
 		this.vehicleDeficiency = this.vehicleDeficiency>0?this.vehicleDeficiency:0;
 		
 		ContextCreator.logger.debug("current buss pass is" + this.numberOfGeneratedBusRequest);
@@ -793,113 +719,37 @@ public class Zone {
 		this.cachedCapacity = this.getRemainingParkingCapacity();
 	}
 
-	// Serve passenger
-	public void servePassengerByTaxi() {
-		// Ridesharing matching for the sharable passengers. Current implementation: If
-		// the passenger goes to the same place, pair them together.
-		Queue<ElectricTaxi> eligibleTaxis = new LinkedList<ElectricTaxi>();
-		for(ElectricTaxi v: ContextCreator.getVehicleContext().getAvailableTaxisSorted(this.getID())) {
-			if(v.hasEnoughBattery()) {
-				eligibleTaxis.add(v);
-			}
+	/** Match requests, already taken off this zone's queues, to one of its available taxis. */
+	public void assignTaxi(ElectricTaxi taxi, List<Request> requests) {
+		for (Request request : requests) {
+			unregisterPendingTaxiRequest(request);
+			request.matchedTime = ContextCreator.getCurrentTick();
+			SimulationEventJournal.record("match", taxi.getID(), request, this.ID);
+			this.nRequestForTaxi -= 1;
+			this.taxiPickupRequest += 1;
+			this.taxiPickupPassengers += request.getNumPeople();
+			this.taxiServedPassWaitingTime += request.getCurrentWaitingTime();
 		}
-		
-		// First serve sharable passengers
-		if (this.sharableRequestForTaxi.size() > 0) {
-			for (Queue<Request> passQueue : this.sharableRequestForTaxi.values()) {
-				if (passQueue.size() > 0) {
-					int pass_num = 0;
-					for(Request p: passQueue) {
-						pass_num  = pass_num + p.getNumPeople();
-					}
-					int v_num = eligibleTaxis.size();
-					for (int i = 0; i < v_num; i++) {
-						Request firstRequest = passQueue.peek();
-						if (firstRequest == null || pass_num <= 0) {
-							break;
-						}
-						ElectricTaxi v = eligibleTaxis.poll();
-						if (v != null) {
-							int assignedPassengers = v.getPassNum();
-							if (assignedPassengers >= 4 || assignedPassengers + firstRequest.getNumPeople() > 4) {
-								continue;
-							}
-							ArrayList<Request> tmp_pass = new ArrayList<Request>();
-							while (!passQueue.isEmpty()) {
-								Request p = passQueue.peek();
-								if (p == null || assignedPassengers + p.getNumPeople() > 4) {
-									break;
-								}
-								passQueue.poll();
-								tmp_pass.add(p);
-								unregisterPendingTaxiRequest(p);
-								assignedPassengers += p.getNumPeople();
-								// Record served passengers
-								p.matchedTime = ContextCreator.getCurrentTick();
-								SimulationEventJournal.record("match", v.getID(), p, this.ID);
-								this.nRequestForTaxi -= 1;
-								this.taxiPickupRequest += 1;
-								this.taxiPickupPassengers += p.getNumPeople();
-								this.taxiServedPassWaitingTime += p.getCurrentWaitingTime();
-								pass_num -= p.getNumPeople();
-							}
-							if (tmp_pass.isEmpty()) {
-								continue;
-							}
-							ContextCreator.vehicleContext.removeAvailableTaxi(v, this.getID());
-							if(v.getState() == Vehicle.PARKING) {
-								v.releaseParkingSpot(this);
-							}
-							else if(v.getState() != Vehicle.CRUISING_TRIP && v.getState() != Vehicle.NONE_OF_THE_ABOVE) {
-								ContextCreator.logger.error("Something went wrong, the vehicle is not cruising or parking but still in the zone!");
-							}
-							v.servePassenger(tmp_pass);
-							// Update future supply of the target zone
-							Zone destZone = ContextCreator.getZoneContext().get(tmp_pass.get(0).getDestZone());
-							if (destZone != null) {
-								destZone.addFutureSupply();
-							}
-							if(pass_num <= 0) break;
-						}
-						else {
-							break;
-						}
-					}
-				}
-			}
+		ContextCreator.vehicleContext.removeAvailableTaxi(taxi, this.ID);
+		if (taxi.getState() == Vehicle.PARKING) {
+			taxi.releaseParkingSpot(this);
+		} else if (taxi.getState() != Vehicle.CRUISING_TRIP && taxi.getState() != Vehicle.NONE_OF_THE_ABOVE) {
+			ContextCreator.logger.error("Something went wrong, the vehicle is not cruising or parking but still in the zone!");
 		}
-		
-		// Then serve non-sharable requests
-		int curr_size = this.requestInQueueForTaxi.size();
-		for (int i = 0; i < curr_size; i++) {
-			// Find the first electric taxi with enough battery
-			ElectricTaxi v = eligibleTaxis.poll();
-			if (v != null) {
-				ContextCreator.vehicleContext.removeAvailableTaxi(v, this.getID());
-				Request current_taxi_pass = this.requestInQueueForTaxi.poll();
-				unregisterPendingTaxiRequest(current_taxi_pass);
-				if(v.getState() == Vehicle.PARKING) {
-					v.releaseParkingSpot(this);
-				}
-				else if(v.getState() != Vehicle.CRUISING_TRIP && v.getState() != Vehicle.NONE_OF_THE_ABOVE) {
-					ContextCreator.logger.error("Something went wrong, the vehicle is not cruising or parking but still in the zone!");
-				}
-				this.taxiPickupRequest += 1;
-				this.taxiPickupPassengers += current_taxi_pass.getNumPeople();
-				current_taxi_pass.matchedTime = ContextCreator.getCurrentTick();
-				SimulationEventJournal.record("match", v.getID(), current_taxi_pass, this.ID);
-				v.servePassenger(Arrays.asList(current_taxi_pass));
-				// Update future supply of the target zone
-				ContextCreator.getZoneContext().get(current_taxi_pass.getDestZone()).addFutureSupply();
-				// Record served passenger
-				this.nRequestForTaxi -= 1;
-				this.taxiServedPassWaitingTime += current_taxi_pass.getCurrentWaitingTime();
-			} else {
-				break; // no vehicle
-			}
-		}
-	}	
-	
+		taxi.servePassenger(requests);
+		Zone destination = ContextCreator.getZoneContext().get(requests.get(0).getDestZone());
+		if (destination != null) destination.addFutureSupply();
+	}
+
+	/** Send one of this zone's available taxis to another zone. */
+	public void relocateTaxi(ElectricTaxi taxi, Zone target) {
+		this.numberOfRelocatedVehicles += 1;
+		if (taxi.getState() == Vehicle.PARKING) taxi.releaseParkingSpot(this);
+		ContextCreator.vehicleContext.removeAvailableTaxi(taxi, this.ID);
+		taxi.relocation(target.getID(), target.sampleRoad(true));
+		target.addFutureSupply();
+	}
+
 	// Serve passenger using Bus
 	public int servePassengerByBus(ElectricBus b) {
 		int maxPassNum = b.remainingCapacity();
@@ -929,159 +779,35 @@ public class Zone {
 		return 0;
 	}
 
-	// An example of a proactive relocation function
-	public void relocateTaxi() {
-	    // 1. Sender Logic (Zone has a surplus)
-	    if (this.hasEnoughTaxi(H)) {
-	    	List<ElectricTaxi> sortedAvailable = ContextCreator.getVehicleContext().getAvailableTaxisSorted(this.getID());
-	        int dispatchIdx = 0;
-
-	        // Figure out total demand in neighboring zones
-	        double totalDemand = 0;
-	        List<Zone> deficientNeighbors = new ArrayList<>();
-	        
-	        for (Integer z : this.neighboringZones) {
-	            Zone neighbor = ContextCreator.getZoneContext().get(z);
-	            if (!neighbor.hasEnoughTaxi(H)) {
-	                totalDemand += neighbor.getVehicleDeficiency();
-	                deficientNeighbors.add(neighbor);
-	            }
-	        }
-
-	        if (totalDemand <= 0) return; 
-
-	        double localSurplus = this.vehicleSurplus - (H * this.futureDemand);
-
-	        // Process relocation for each deficient neighbor
-	        for (Zone neighbor : deficientNeighbors) {
-	            if (dispatchIdx >= sortedAvailable.size()) break;
-
-	            double deficiency = neighbor.getVehicleDeficiency();
-	            double totalSupplyForNeighbor = 0;
-
-	            for (Integer z2Id : neighbor.neighboringZones) {
-	                Zone z2 = ContextCreator.getZoneContext().get(z2Id);
-	                if (z2.hasEnoughTaxi(H)) {
-	                    totalSupplyForNeighbor += (z2.getVehicleSurplus() - (H * z2.getFutureDemand()));
-	                }
-	            }
-
-	            // Guard against division-by-zero if supply calculation evaluates to 0
-	            double relocateRate = 0;
-	            if (totalSupplyForNeighbor > 0) {
-	                double supplyDemandRatio = Math.min(1.0, totalSupplyForNeighbor / totalDemand);
-	                relocateRate = 1.25 * supplyDemandRatio * deficiency * localSurplus / totalSupplyForNeighbor; 
-	            }
-
-	            // Probabilistic rounding
-	            int numToRelocate = (int) relocateRate;
-	            if (this.rand_relocate_only.nextDouble() < (relocateRate - numToRelocate)) {
-	                numToRelocate++;
-	            }
-
-	            // Dispatch vehicles in deterministic (ID-sorted) order
-	            for (int i = 0; i < numToRelocate; i++) {
-	                if (dispatchIdx >= sortedAvailable.size()) break;
-	                ElectricTaxi v = sortedAvailable.get(dispatchIdx++);
-
-	                this.numberOfRelocatedVehicles += 1;
-	                if (v.getState() == Vehicle.PARKING) {
-	                    v.releaseParkingSpot(this);
-	                }
-	                
-	                ContextCreator.getVehicleContext().removeAvailableTaxi(v, this.getID());
-	                v.relocation(neighbor.getID(), neighbor.sampleRoad(true));
-	                neighbor.addFutureSupply();
-	            }
-	        }
-	    } 
-	    // 2. Receiver / Interceptor Logic (Zone has a shortage)
-	    else {
-	        double relocateRate = this.getVehicleDeficiency(); 
-	        
-	        // Probabilistic rounding
-	        int numToRelocate = (int) relocateRate;
-	        if (this.rand_relocate_only.nextDouble() < (relocateRate - numToRelocate)) {
-	            numToRelocate++;
-	        }
-
-	        if (numToRelocate <= 0) return;
-
-	        List<ElectricTaxi> sortedrelocateVehicles = ContextCreator.getVehicleContext().getRelocationTaxiSorted(this.getID());
-	        
-	        for (ElectricTaxi v : sortedrelocateVehicles) {
-	            if (numToRelocate <= 0) break; // Early exit once needs are met
-
-	            int currentDest = v.getDestID();
-	            if (v.modifyPlan(this.getID(), v.getRoad())) {
-	            	ContextCreator.getZoneContext().get(currentDest).futureSupply.addAndGet(-1);
-	                v.setState(Vehicle.INACCESSIBLE_RELOCATION_TRIP);
-	                ContextCreator.getVehicleContext().removeRelocationTaxi(v);
-	                this.addFutureSupply();
-	                numToRelocate--;
-	            }
-	        }
-	    }
-	}
-
 	// Passenger waiting
 	protected void passengerWaitTaxi() {
-		int curr_size;
-		for (Queue<Request> passQueue : this.sharableRequestForTaxi.values()) {
-			for (Request p : passQueue) {
-				p.waitNextTime(GlobalVariables.SIMULATION_ZONE_REFRESH_INTERVAL);
-			}
-			curr_size = passQueue.size();
-			for (int i = 0; i < curr_size; i++) {
-				if (passQueue.peek().check()) {
-					Request gone = passQueue.poll();
-					unregisterPendingTaxiRequest(gone);
-					SimulationEventJournal.record("cancellation", -1, gone, this.ID);
-					taxiLeavedPassWaitingTime += gone.getCurrentWaitingTime();
-					numberOfLeavedTaxiRequest += 1;
-					nRequestForTaxi -= 1;
-					numberOfLeavedTaxiPassengers += gone.getNumPeople();
-				} else {
-					break;
-				}
-			}
-		}
-
-		for (Request p : requestInQueueForTaxi) {
-			p.waitNextTime(GlobalVariables.SIMULATION_ZONE_REFRESH_INTERVAL);
-		}
-		curr_size = requestInQueueForTaxi.size();
-		
-		for (int i = 0; i < curr_size; i++) {
-			if (requestInQueueForTaxi.peek().check()) {
-				Request gone = requestInQueueForTaxi.poll();
-				unregisterPendingTaxiRequest(gone);
-				SimulationEventJournal.record("cancellation", -1, gone, this.ID);
-				taxiLeavedPassWaitingTime += gone.getCurrentWaitingTime();
-				numberOfLeavedTaxiRequest += 1;
-				nRequestForTaxi -= 1;
-				numberOfLeavedTaxiPassengers += gone.getNumPeople();
-			} else {
-				break;
-			}
-		}
+		for (Queue<Request> queue : this.sharableRequestForTaxi.values()) this.ageRequests(queue, this::abandonTaxi);
+		this.ageRequests(this.requestInQueueForTaxi, this::abandonTaxi);
 	}
 
 	// Passenger waiting for bus
 	protected void passengerWaitBus() {
-		for (Request p : this.requestInQueueForBus) {
-			p.waitNextTime(GlobalVariables.SIMULATION_ZONE_REFRESH_INTERVAL);
-		}
-		int curr_size = requestInQueueForBus.size();
-		for (int i = 0; i < curr_size; i++) {
-			if (requestInQueueForBus.peek().check()) {
-				Request gone = requestInQueueForBus.poll();
-				busLeavedPassWaitingTime += gone.getCurrentWaitingTime();
-				this.numberOfLeavedBusRequest += 1;
-				nRequestForBus -= 1;
-				numberOfLeavedBusPassengers += gone.getNumPeople();
-			}
-		}
+		this.ageRequests(this.requestInQueueForBus, gone -> {
+			busLeavedPassWaitingTime += gone.getCurrentWaitingTime();
+			this.numberOfLeavedBusRequest += 1;
+			nRequestForBus -= 1;
+			numberOfLeavedBusPassengers += gone.getNumPeople();
+		});
+	}
+
+	private void abandonTaxi(Request gone) {
+		unregisterPendingTaxiRequest(gone);
+		SimulationEventJournal.record("cancellation", -1, gone, this.ID);
+		taxiLeavedPassWaitingTime += gone.getCurrentWaitingTime();
+		numberOfLeavedTaxiRequest += 1;
+		nRequestForTaxi -= 1;
+		numberOfLeavedTaxiPassengers += gone.getNumPeople();
+	}
+
+	// Age every request, then drop expired ones from the head until one is still willing to wait.
+	private void ageRequests(Queue<Request> queue, Consumer<Request> onLeave) {
+		for (Request p : queue) p.waitNextTime(GlobalVariables.SIMULATION_ZONE_REFRESH_INTERVAL);
+		while (!queue.isEmpty() && queue.peek().check()) onLeave.accept(queue.poll());
 	}
 
 	// Taxi waiting for passenger, extend this if the relocation is based on the taxiWaiting time
@@ -1089,79 +815,24 @@ public class Zone {
 		this.taxiParkingTime += this.parkingVehicleStock.get() * GlobalVariables.SIMULATION_ZONE_REFRESH_INTERVAL;
 	}
 
-	// Generate passenger waiting time for taxi
-	// this is in Zone class since the observations
-	// are usually associate with Zones
-	// Assume the maximum waiting time for taxi is 15 minutes (we treated as the constraints: service quality demand)
-    protected int generateWaitingTimeForTaxi() {
-		return (int) (ContextCreator.travel_demand.getWaitingThreshold(this.currentPublicTripTimeIndex()) / GlobalVariables.SIMULATION_STEP_SIZE);
-	}
-
 	private int currentPublicTripTimeIndex() {
 		return currentModeSplitHour();
 	}
     
-    // Generate passenger waiting time for bus
- 	// Assume bus passenger will keep waiting (we treated this as an objective: evaluated by the simulation output)
-    protected int generateWaitingTimeForBus() {
- 		return (int) GlobalVariables.SIMULATION_STOP_TIME;
- 	}
-	
 	// Get/Set states
 	protected void processToAddPassengers() {
-		ArrayList<Request> pendingTaxi = new ArrayList<Request>();
-		for (Request q = this.toAddRequestForTaxi.poll(); q != null; q = this.toAddRequestForTaxi.poll()) {
-			pendingTaxi.add(q);
-		}
-		pendingTaxi.sort((a, b) -> Integer.compare(a.getID(), b.getID()));
-		for (Request q : pendingTaxi) {
+		for (Request q : Inbox.drain(this.toAddRequestForTaxi, Request::getID)) {
 			this.addTaxiPass(q);
 		}
-		ArrayList<Request> pendingBus = new ArrayList<Request>();
-		for (Request q = this.toAddRequestForBus.poll(); q != null; q = this.toAddRequestForBus.poll()) {
-			pendingBus.add(q);
-		}
-		pendingBus.sort((a, b) -> Integer.compare(a.getID(), b.getID()));
-		for (Request q : pendingBus) {
+		for (Request q : Inbox.drain(this.toAddRequestForBus, Request::getID)) {
 			this.addBusPass(q);
 		}
-	}
-
-	public void submitParkingRequest(ElectricTaxi v) {
-		this.parkingRequests.add(v);
-	}
-	
-	protected void handleParkingRequests() {
-		ArrayList<ElectricTaxi> pending = new ArrayList<ElectricTaxi>();
-		for (ElectricTaxi v = this.parkingRequests.poll(); v != null; v = this.parkingRequests.poll()) {
-			pending.add(v);
-		}
-		pending.sort((a, b) -> Integer.compare(a.getID(), b.getID()));
-		
-		for (ElectricTaxi v : pending) {
-			if (v.getState() != Vehicle.CRUISING_TRIP) continue;
-			
-			for (int z : this.neighboringZones) {
-				if (ContextCreator.getZoneContext().get(z).hasParkingSpace()) {
-					ContextCreator.getVehicleContext().removeAvailableTaxi(v, this.getID());
-					ContextCreator.getZoneContext().get(z).addFutureSupply();
-					v.addPlan(z, ContextCreator.getZoneContext().get(z).getClosestRoad(true),
-							ContextCreator.getNextTick());
-					v.setNextPlan();
-					v.departure();
-					v.setState(Vehicle.ACCESSIBLE_RELOCATION_TRIP);
-					break;
-				}
-			}
-		}
-		
-		this.parkingRequests.clear(); // Clear up the parking requests once handled
 	}
 
 	protected void addTaxiPass(Request new_pass) {
 		this.nRequestForTaxi += 1;
 		if (!new_pass.hasExplicitMaxWaitingTime()) {
-			new_pass.setGeneratedMaxWaitingTime(this.generateWaitingTimeForTaxi());
+			new_pass.setGeneratedMaxWaitingTime(Behaviors.passenger.maxTaxiWait(currentModeSplitHour()));
 		}
 		this.requestInQueueForTaxi.add(new_pass);
 		registerPendingTaxiRequest(new_pass, "queue");
@@ -1170,7 +841,7 @@ public class Zone {
 	protected void addSharableTaxiPass(Request new_pass, int destination) {
 		this.nRequestForTaxi += 1;
 		if (!new_pass.hasExplicitMaxWaitingTime()) {
-			new_pass.setGeneratedMaxWaitingTime(this.generateWaitingTimeForTaxi());
+			new_pass.setGeneratedMaxWaitingTime(Behaviors.passenger.maxTaxiWait(currentModeSplitHour()));
 		}
 		if (!this.sharableRequestForTaxi.containsKey(destination)) {
 			this.sharableRequestForTaxi.put(destination, new LinkedList<Request>());
@@ -1182,17 +853,13 @@ public class Zone {
 	protected void addBusPass(Request new_pass) {
 		this.nRequestForBus += 1;
 		if (!new_pass.hasExplicitMaxWaitingTime()) {
-			new_pass.setGeneratedMaxWaitingTime(this.generateWaitingTimeForBus());
+			new_pass.setGeneratedMaxWaitingTime(Behaviors.passenger.maxBusWait());
 		}
 		this.requestInQueueForBus.add(new_pass);
 	}
 	
 	public void addParkingVehicleStock(int vehicle_num) {
 		this.parkingVehicleStock.addAndGet(vehicle_num);
-	}
-
-	public void addOneParkingVehicle() {
-		this.parkingVehicleStock.addAndGet(1);
 	}
 
 	/** Reserve against live occupancy, including other reservations in this tick. */
@@ -1216,7 +883,7 @@ public class Zone {
 	}
 
 	public int getVehicleStock() {
-		return this.parkingVehicleStock.get(); //+ ContextCreator.getVehicleContext().getNumOfRelocationTaxi(this.ID);
+		return this.parkingVehicleStock.get();
 	}
 
 	public int getZoneType() {
@@ -1307,7 +974,6 @@ public class Zone {
 		this.sharableRequestForTaxi.clear();
 		this.toAddRequestForTaxi.clear();
 		this.toAddRequestForBus.clear();
-		this.parkingRequests.clear();
 	}
 
 	public double getFutureDemand() {
@@ -1438,10 +1104,6 @@ public class Zone {
 	
 	public List<Integer> getNeighboringZones(){
 		return this.neighboringZones;
-	}
-	
-	public int getNeighboringZones(int index){
-		return this.neighboringZones.get(index);
 	}
 	
 	public int getNeighboringZoneSize() {
