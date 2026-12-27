@@ -6518,34 +6518,21 @@ public class ControlMessageHandler extends MessageHandler {
 	// CHARGING (continued)
 	// =============================================================
 
-	/**
-	* Command a vehicle to interrupt its current activity and go charge.
-	* After charging it returns to its pre-charging destination.
-	*
-	* <p>Input DATA: list of {@code {vehicleId, isPrivate, chargerLevel, chargingStationId}}
-	* where:
-	* <ul>
-	*   <li>{@code isPrivate} &mdash; {@code true} = private EV,
-	*       {@code false} = public taxi.</li>
-	*   <li>{@code chargerLevel} &mdash; {@code ChargingStation.L2 / L3 /
-	*       BUS}, used on arrival if the station has it. Without it the vehicle
-	*       chooses, or the given station assigns a charger.</li>
-	*   <li>{@code chargingStationId} &mdash; {@code 0} for auto-select
-	*       (nearest/cheapest with fallback), or a nonzero station ID for
-	*       a specific station.</li>
-	* </ul>
-	*
-	* <p>For parking taxis the return destination is set to its current
-	* zone, and the vehicle is removed from the available-taxi pool only
-	* after a charging dispatch is successfully prepared.
-	*/
-	private ChargingStation selectChargingStationForControl(ElectricVehicle veh, int chargerType, int chargingStationId) {
-		ChargingStation cs = chargingStationId != 0
-				? ContextCreator.getChargingStationContext().get(chargingStationId)
-				: veh.charging().selectStation(veh, chargerType);
+	private ChargingStation selectChargingStationForControl(ElectricVehicle veh, int chargerType,
+			VehIDVehTypeChargerTypeCSID req) {
+		ChargingStation cs;
+		if (req.chargingStationId != 0) {
+			cs = ContextCreator.getChargingStationContext().get(req.chargingStationId);
+		} else if (req.chargerType != null) {
+			cs = ContextCreator.getCityContext().findNearestChargingStation(veh.getCurrentCoord(), chargerType);
+		} else {
+			cs = veh.charging().selectStation(veh, chargerType);
+		}
 		if (cs == null || cs.getClosestRoad(true) == null || !cs.canCharge(veh)) {
 			return null;
 		}
+		// The city's normal search can substitute L2 for L3 or vice versa.
+		if (req.chargerType != null && cs.numCharger(chargerType) <= 0) return null;
 		Road arrivalRoad = ContextCreator.getRoadContext().get(cs.getClosestRoad(true));
 		return arrivalRoad != null && arrivalRoad.canBeDest() ? cs : null;
 	}
@@ -6696,6 +6683,12 @@ public class ControlMessageHandler extends MessageHandler {
 		return true;
 	}
 
+	/**
+	 * Interrupt a trip for charging and return to its destination afterwards.
+	 * An explicit chargerType requires L2 (0) or L3 (1) for cars and taxis, or BUS (2) for buses.
+	 * With no station ID or ID zero, select the nearest station of that type directly.
+	 * Without chargerType, keep the vehicle's usual rules and the legacy chargerLevel preference.
+	 */
 	private HashMap<String, Object> goCharging(JSONObject jsonMsg) {
 		HashMap<String, Object> jsonAns = new HashMap<String, Object>();
 		if (!jsonMsg.containsKey("data")) {
@@ -6733,8 +6726,38 @@ public class ControlMessageHandler extends MessageHandler {
 					continue;
 				}
 
-				int chargerType = req.chargerLevel != null ? req.chargerLevel
-						: req.chargingStationId != 0 ? ChargingStation.NONE_OF_THE_ABOVE : veh.charging().chargerType(veh);
+				int chargerType;
+				if (req.chargerType != null) {
+					chargerType = req.parseChargerType();
+					boolean compatible = veh instanceof ElectricBus ? chargerType == ChargingStation.BUS
+							: chargerType == ChargingStation.L2 || chargerType == ChargingStation.L3;
+					if (!compatible) {
+						record.put("status", "error");
+						record.put("errorCode", "INVALID_CHARGER_TYPE");
+						record.put("message", veh instanceof ElectricBus ? "chargerType must be 2 (BUS) for buses"
+								: "chargerType must be 0 (L2) or 1 (L3) for private EVs and taxis");
+						jsonData.add(record);
+						continue;
+					}
+				} else {
+					chargerType = req.chargerLevel != null ? req.chargerLevel
+							: req.chargingStationId != 0 ? ChargingStation.NONE_OF_THE_ABOVE : veh.charging().chargerType(veh);
+				}
+
+				ChargingStation cs = selectChargingStationForControl(veh, chargerType, req);
+				if (cs == null) {
+					String message = req.chargingStationId == 0 ? "No suitable charging station found"
+							: "Charging station " + req.chargingStationId + " is missing or unusable";
+					if (req.chargerType != null) {
+						record.put("errorCode", "CHARGER_TYPE_UNAVAILABLE");
+						message += " for chargerType " + chargerType;
+					}
+					ContextCreator.logger.warn("goCharging: vehicle " + req.vehicleId + ": " + message);
+					record.put("status", "error");
+					record.put("message", message);
+					jsonData.add(record);
+					continue;
+				}
 
 				// For idle taxis: defer pool cleanup until a charging dispatch succeeds.
 				boolean isPublicTaxi = !req.isPrivate && veh instanceof ElectricTaxi;
@@ -6748,16 +6771,6 @@ public class ControlMessageHandler extends MessageHandler {
 				}
 
 				if (req.chargingStationId != 0) {
-					// Specific charging station requested - replicate goCharging logic manually
-					ChargingStation cs = selectChargingStationForControl(veh, chargerType, req.chargingStationId);
-					if (cs == null) {
-						ContextCreator.logger.warn("goCharging: charging station " + req.chargingStationId
-								+ " not found, has no charger for this vehicle or has no usable arrival road");
-						record.put("status", "error");
-						jsonData.add(record);
-						continue;
-					}
-
 					int returnZoneID;
 					int returnRoadID;
 					if (isTaxiParking) {
@@ -6818,13 +6831,6 @@ public class ControlMessageHandler extends MessageHandler {
 						int returnRoadID = (rz != null && rz.getClosestRoad(true) != null)
 								? rz.getClosestRoad(true)
 								: taxi.getDestRoad();
-						ChargingStation cs = selectChargingStationForControl(taxi, chargerType, 0);
-						if (cs == null) {
-							ContextCreator.logger.warn("goCharging: no suitable station found for taxi " + req.vehicleId);
-							record.put("status", "error");
-							jsonData.add(record);
-							continue;
-						}
 						if (returnZoneID < 0) {
 							ContextCreator.logger.warn("goCharging: vehicle " + req.vehicleId + " has no valid return destination");
 							record.put("status", "error");
@@ -6840,13 +6846,6 @@ public class ControlMessageHandler extends MessageHandler {
 						}
 						removeTaxiFromIdlePools(taxi, true, parkingZoneObj);
 					} else {
-						ChargingStation cs = selectChargingStationForControl(veh, chargerType, 0);
-						if (cs == null) {
-							ContextCreator.logger.warn("goCharging: no suitable station found for vehicle " + req.vehicleId);
-							record.put("status", "error");
-							jsonData.add(record);
-							continue;
-						}
 						int returnZoneID = veh.getDestID();
 						int returnRoadID = veh.getDestRoad();
 						if (returnZoneID < 0 || returnRoadID < 0) {

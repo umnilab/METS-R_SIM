@@ -86,8 +86,8 @@ public class BSMDataStream {
 		this(vid,
 				3,                                          // utc_fix_mode: 3D fix
 				noisyLat(coordinate.x, coordinateRandomness),
-				noisyLon(coordinate.x, coordinate.y, coordinateRandomness),
-				0,                                          // altitude
+				noisyLon(coordinate.y, coordinate.x, coordinateRandomness),
+				coordinate.z,                                          // altitude
 				svInView(coordinateRandomness),
 				svUsed(coordinateRandomness),
 				false,                                      // GNSS_unavailable

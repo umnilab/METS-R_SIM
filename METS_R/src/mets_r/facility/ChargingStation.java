@@ -141,6 +141,7 @@ public class ChargingStation {
 	}
 	
 	public int capacity(int chargerType) {
+		if (chargerType == BUS) return cachedBusCapacity;
 		if(chargerType == ChargingStation.L3)
 			return cachedL3Capacity;
 		else

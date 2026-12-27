@@ -249,20 +249,29 @@ It then continues that trip, with any passengers still on board.
 ```json
 {
   "messageType": "goCharging",
-  "data": [{"vehicleId": 42, "isPrivate": true, "chargerLevel": 1, "chargingStationId": 0}]
+  "data": [{"vehicleId": 42, "isPrivate": true, "chargerType": 1, "chargingStationId": 0}]
 }
 ```
 
 | Field | Meaning |
 | --- | --- |
-| `chargerLevel` | `0` for Level 2, `1` for DC fast or `2` for a bus charger. The vehicle uses this type on arrival if the station has it. Without the field, the vehicle chooses for itself, or a given station assigns a charger. |
-| `chargingStationId` | `0` lets the simulator pick a station. Station IDs are negative. |
+| `isPrivate` | Use `true` for a private EV and `false` for a taxi or bus. |
+| `chargerType` | Optional. Use `0` for Level 2 or `1` for DC fast charging on private EVs and taxis. Buses require `2`. |
+| `chargingStationId` | Give a negative station ID, or omit the field or use `0` for automatic selection. |
 
-A record fails if no suitable station exists or the given station has no charger
-for the vehicle.
+With `chargerType`, the controller bypasses the vehicle's charging behavior and
+requires an exact match. Automatic selection looks for the nearest station with
+that type, preferring a free charger. A busy station can still accept a queue.
 
-Earlier versions used `chargerLevel` only to find a station, which then assigned the
-charger. Omit the field if you do not want to fix the type.
+An invalid value or a type incompatible with the vehicle returns
+`INVALID_CHARGER_TYPE`. If the specified station cannot serve that type or the
+automatic search finds no suitable station, the record returns
+`CHARGER_TYPE_UNAVAILABLE`. The vehicle keeps its trip and the other records
+are processed independently.
+
+Omit `chargerType` to let the vehicle choose or the specified station assign
+a charger. The legacy `chargerLevel` preference still allows fallback and
+applies only when `chargerType` is absent.
 
 ## Lane access
 

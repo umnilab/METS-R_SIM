@@ -3,9 +3,11 @@ package mets_r.communication;
 import java.util.ArrayList;
 import java.util.List;
 
+import com.google.gson.JsonElement;
 import com.google.gson.annotations.SerializedName;
 
 import mets_r.GlobalVariables;
+import mets_r.facility.ChargingStation;
 import mets_r.mobility.ElectricVehicle;
 
 public class MessageClass{
@@ -434,15 +436,23 @@ public class MessageClass{
 
     }
 
-    // isPrivate: true = private vehicle (EV/GV), false = public vehicle (taxi)
-    // chargerLevel: 0 = L2, 1 = L3, 2 = BUS; without it the vehicle chooses, or the given station assigns one
-    // chargingStationId: 0 = auto-select nearest/cheapest; negative integer = specific charging station ID
-    class VehIDVehTypeChargerTypeCSID {
-	int vehicleId;
-	boolean isPrivate;
-	Integer chargerLevel;
-	int chargingStationId;
+	static class VehIDVehTypeChargerTypeCSID {
+		int vehicleId;
+		boolean isPrivate;
+		int chargingStationId;
+		Integer chargerLevel; // Legacy preference, used only when chargerType is omitted.
+		JsonElement chargerType; // Parse per vehicle so a malformed type cannot reject the whole batch.
 
-    }
+		int parseChargerType() {
+			if (chargerType.isJsonPrimitive() && chargerType.getAsJsonPrimitive().isNumber()) {
+				try {
+					return chargerType.getAsBigDecimal().intValueExact();
+				} catch (ArithmeticException | NumberFormatException invalid) {
+					// A fractional or out-of-range number is not a charger type.
+				}
+			}
+			return ChargingStation.NONE_OF_THE_ABOVE;
+		}
+	}
 
 }

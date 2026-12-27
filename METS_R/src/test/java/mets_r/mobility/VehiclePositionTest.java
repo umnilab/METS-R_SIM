@@ -1146,7 +1146,11 @@ class VehiclePositionTest {
 	}
 
 	private ChargingStation station(int id, int numL2, int numL3) {
-		var station = new ChargingStation(id, numL2, numL3, 0, 0.3, 0.5);
+		return station(id, numL2, numL3, 0);
+	}
+
+	private ChargingStation station(int id, int numL2, int numL3, int numBus) {
+		var station = new ChargingStation(id, numL2, numL3, numBus, 0.3, 0.5);
 		station.setCoord(at(50, 0));
 		station.setClosestRoad(road.getID(), true);
 		station.setClosestRoad(road.getID(), false);
@@ -1321,11 +1325,127 @@ class VehiclePositionTest {
 	}
 
 	@Test
+	void invalidChargerTypesFailIndividuallyBeforeChangingTheTrip() {
+		installStations(station(-1, 1, 1));
+		var car = carToZone1(80);
+		ContextCreator.getVehicleContext().registerPrivateEV(42, car);
+		Behaviors.privateCharging = null;
+		var reply = message(true, "goCharging", """
+				[{"vehicleId":42,"isPrivate":true,"chargerType":-1},
+				 {"vehicleId":42,"isPrivate":true,"chargerType":3},
+				 {"vehicleId":42,"isPrivate":true,"chargerType":2},
+				 {"vehicleId":42,"isPrivate":true,"chargerType":0.5},
+				 {"vehicleId":42,"isPrivate":true,"chargerType":"L3"},
+				 {"vehicleId":42,"isPrivate":true,"chargerType":null},
+				 {"vehicleId":42,"isPrivate":true,"chargerType":1}]
+				""");
+		assertEquals("partial", reply.get("status").getAsString(), reply.toString());
+		var results = reply.getAsJsonArray("data");
+		assertEquals(7, results.size());
+		for (int i = 0; i < 6; i++) {
+			var result = results.get(i).getAsJsonObject();
+			assertEquals("error", result.get("status").getAsString());
+			assertEquals("INVALID_CHARGER_TYPE", result.get("errorCode").getAsString());
+		}
+		assertEquals("ok", results.get(6).getAsJsonObject().get("status").getAsString());
+		assertEquals(List.of(-1, 1), car.getPlan().stream().map(Plan::getDestZoneID).toList());
+	}
+
+	@ParameterizedTest
+	@CsvSource({"0,0", "1,0", "0,-2", "1,-2"})
+	void explicitChargerTypeBypassesVehicleBehaviorAndDeterminesQueue(int type, int stationId) {
+		var near = station(-1, 1, 1);
+		var far = station(-2, 1, 1);
+		far.setCoord(at(500, 0));
+		installStations(near, far);
+		var car = carToZone1(80);
+		ContextCreator.getVehicleContext().registerPrivateEV(42, car);
+		Behaviors.privateCharging = null; // Neither type selection nor station selection may consult it.
+		var reply = message(true, "goCharging", """
+				[{"vehicleId":42,"isPrivate":true,"chargerType":%d,"chargingStationId":%d}]
+				""".formatted(type, stationId));
+		assertEquals("ok", reply.get("status").getAsString(), reply.toString());
+		var selected = stationId == 0 ? near : far;
+		assertEquals(selected.getID(), car.getDestID());
+		assertEquals(type, car.getChargerType());
+		car.reachDest();
+		selected.processToAddEV();
+		assertSame(car, (type == ChargingStation.L2 ? selected.getQueueL2() : selected.getQueueL3()).peek());
+	}
+
+	@ParameterizedTest
+	@CsvSource({"0", "-1"})
+	void explicitChargerTypeCannotFallBackToAnotherType(int stationId) {
+		installStations(station(-1, 1, 0));
+		var car = carToZone1(80);
+		ContextCreator.getVehicleContext().registerPrivateEV(42, car);
+		var reply = message(true, "goCharging", """
+				[{"vehicleId":42,"isPrivate":true,"chargerType":1,"chargingStationId":%d}]
+				""".formatted(stationId));
+		var result = reply.getAsJsonArray("data").get(0).getAsJsonObject();
+		assertEquals("error", result.get("status").getAsString());
+		assertEquals("CHARGER_TYPE_UNAVAILABLE", result.get("errorCode").getAsString());
+		assertFalse(car.isOnChargingRoute());
+		assertEquals(List.of(1), car.getPlan().stream().map(Plan::getDestZoneID).toList());
+	}
+
+	@Test
+	void parkedTaxiStaysAvailableUntilARequestedChargerIsFound() {
+		installVehicleContext();
+		var fast = station(-2, 0, 1);
+		fast.setCoord(at(500, 0));
+		installStations(station(-1, 1, 0), fast);
+		var zone = new Zone(1, 5, 0);
+		zone.setClosestRoad(road.getID(), true);
+		zone.setClosestRoad(road.getID(), false);
+		ContextCreator.getZoneContext().put(1, zone);
+		var taxi = new ElectricTaxi(8);
+		taxi.initializePlan(1, road.getID(), 0);
+		assertTrue(zone.tryAddParkingVehicle());
+		taxi.getParked(zone);
+		var vehicles = ContextCreator.getVehicleContext();
+		vehicles.registerTaxi(taxi);
+		vehicles.addAvailableTaxi(taxi, 1);
+		String request = """
+				[{"vehicleId":%d,"isPrivate":false,"chargerType":1,"chargingStationId":%d}]
+				""";
+		var refused = message(true, "goCharging", request.formatted(taxi.getID(), -1));
+		assertEquals("error", refused.getAsJsonArray("data").get(0).getAsJsonObject().get("status").getAsString());
+		assertEquals(1, vehicles.getAvailableTaxiZone(taxi.getID()));
+		assertEquals(1, zone.getParkingVehicleStock());
+
+		var accepted = message(true, "goCharging", request.formatted(taxi.getID(), 0));
+		assertEquals("ok", accepted.get("status").getAsString(), accepted.toString());
+		assertEquals(fast.getID(), taxi.getDestID());
+		assertEquals(ChargingStation.L3, taxi.getChargerType());
+		assertNull(vehicles.getAvailableTaxiZone(taxi.getID()));
+		assertEquals(0, zone.getParkingVehicleStock());
+	}
+
+	@Test
+	void onlyBusChargersCanBeRequestedForBuses() {
+		installVehicleContext();
+		var near = station(-1, 0, 0, 1);
+		var far = station(-2, 1, 1, 1);
+		far.setCoord(at(500, 0));
+		installStations(near, far);
+		var bus = new ElectricBus(1, new ArrayList<>(), null);
+		bus.initializePlan(1, road.getID(), 0);
+		ContextCreator.getVehicleContext().registerBus(bus);
+		var reply = message(true, "goCharging", """
+				[{"vehicleId":%1$d,"isPrivate":false,"chargerType":0},
+				 {"vehicleId":%1$d,"isPrivate":false,"chargerType":2}]
+				""".formatted(bus.getID()));
+		var results = reply.getAsJsonArray("data");
+		assertEquals("INVALID_CHARGER_TYPE", results.get(0).getAsJsonObject().get("errorCode").getAsString());
+		assertEquals("ok", results.get(1).getAsJsonObject().get("status").getAsString());
+		assertEquals(ChargingStation.BUS, bus.getChargerType());
+		assertEquals(near.getID(), bus.getDestID());
+	}
+
+	@Test
 	void controllerChoosesTheChargerAndCannotPickAStationWithoutOne() {
-		var busOnly = new ChargingStation(-2, 0, 0, 1, 0.3, 0.5);
-		busOnly.setCoord(at(50, 0));
-		busOnly.setClosestRoad(road.getID(), true);
-		installStations(station(-1, 1, 1), busOnly);
+		installStations(station(-1, 1, 1), station(-2, 0, 0, 1));
 		var car = carToZone1(80);
 		ContextCreator.getVehicleContext().registerPrivateEV(42, car);
 		String request = "[{\"vehicleId\":42,\"isPrivate\":true,\"chargingStationId\":%d%s}]";
