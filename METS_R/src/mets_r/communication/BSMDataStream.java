@@ -85,7 +85,7 @@ public class BSMDataStream {
 	public BSMDataStream(int vid, Vehicle vehicle, Coordinate coordinate, int type, double coordinateRandomness) {
 		this(vid,
 				3,                                          // utc_fix_mode: 3D fix
-				noisyLat(coordinate.x, coordinateRandomness),
+				noisyLat(coordinate.y, coordinateRandomness),
 				noisyLon(coordinate.y, coordinate.x, coordinateRandomness),
 				coordinate.z,                                          // altitude
 				svInView(coordinateRandomness),
