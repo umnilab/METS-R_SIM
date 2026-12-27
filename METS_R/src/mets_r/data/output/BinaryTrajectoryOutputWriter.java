@@ -43,10 +43,14 @@ import mets_r.mobility.Vehicle;
  * records plus removed IDs only.
  */
 public class BinaryTrajectoryOutputWriter implements DataConsumer {
+	// --- Constants ---
+
 	private static final String FORMAT_NAME = "metsr-trajectory-binary";
 	// Version 8 advertised vehicle roadId fields but did not write their bytes.
 	private static final int FORMAT_VERSION = 9;
 	private static final String CHUNK_MAGIC = "MRTB";
+
+	// --- Private fields ---
 
 	private boolean append;
 	private boolean defaultDirectory;
@@ -54,9 +58,10 @@ public class BinaryTrajectoryOutputWriter implements DataConsumer {
 	private DataOutputStream writer;
 	private volatile Thread writingThread;
 	private volatile Throwable writingFailure;
-	protected volatile int currentTick;
 	private volatile boolean consuming;
 	private volatile boolean paused;
+
+	// Current chunk and manifest entries
 	private int fileSeriesNumber;
 	private String currentChunkFilename;
 	private int currentChunkFirstTick;
@@ -65,11 +70,19 @@ public class BinaryTrajectoryOutputWriter implements DataConsumer {
 	private int currentChunkVehicleCount;
 	private int currentChunkLinkCount;
 	private ArrayList<HashMap<String, Object>> chunks;
+
+	// Dictionaries referenced by the binary records
 	private ArrayList<String> roadIdDictionary;
 	private HashMap<String, Integer> roadIndexByOrigID;
 	private ArrayList<HashMap<String, Object>> zoneDictionary;
 	private ArrayList<HashMap<String, Object>> chargingStationDictionary;
 	private ArrayList<HashMap<String, Object>> busRouteDictionary;
+
+	// --- Protected fields ---
+
+	protected volatile int currentTick;
+
+	// --- Consumer lifecycle and writer loop ---
 
 	public BinaryTrajectoryOutputWriter() {
 		this(null, false);
@@ -116,6 +129,21 @@ public class BinaryTrajectoryOutputWriter implements DataConsumer {
 			}
 			throw failure;
 		}
+	}
+
+	public void awaitCompletion() throws InterruptedException, IOException {
+		Thread thread = this.writingThread;
+		if (thread != null) {
+			thread.join();
+		}
+		if (this.writingFailure != null) {
+			throw new IOException("Binary trajectory output did not complete", this.writingFailure);
+		}
+	}
+
+	@Override
+	public int getTick() {
+		return this.currentTick;
 	}
 
 	private void startWriting() throws Throwable {
@@ -242,34 +270,33 @@ public class BinaryTrajectoryOutputWriter implements DataConsumer {
 		this.writingThread.start();
 	}
 
-	public void awaitCompletion() throws InterruptedException, IOException {
-		Thread thread = this.writingThread;
-		if (thread != null) {
-			thread.join();
-		}
-		if (this.writingFailure != null) {
-			throw new IOException("Binary trajectory output did not complete", this.writingFailure);
-		}
-	}
+	// --- Output directory and chunk rotation ---
 
-	@Override
-	public int getTick() {
-		return this.currentTick;
-	}
+	public static File createDefaultOutputDirectory() {
+		String defaultDir = GlobalVariables.TRAJECTORY_BINARY_DEFAULT_PATH;
+		if (defaultDir == null || defaultDir.trim().length() < 1) {
+			defaultDir = System.getProperty("user.dir");
+		}
 
-	private void initializeRoadDictionary() {
-		this.roadIdDictionary = new ArrayList<String>();
-		this.roadIndexByOrigID = new HashMap<String, Integer>();
-		for (Road road : ContextCreator.getRoadContext().getAll()) {
-			if (road == null || road.getOrigID() == null) {
-				continue;
+		SimpleDateFormat formatter = new SimpleDateFormat("yyyy-MM-dd-HHmm-ss");
+		String timestamp = formatter.format(new Date());
+		File directory = new File(defaultDir, timestamp);
+		if (directory.exists()) {
+			directory = new File(defaultDir, timestamp + "_" + System.identityHashCode(timestamp));
+		}
+		try {
+			Files.createDirectories(Paths.get(directory.getAbsolutePath()));
+		} catch (IOException ioe) {
+			ioe.printStackTrace();
+			directory = new File(System.getProperty("java.io.tmpdir"),
+					GlobalVariables.TRAJECTORY_BINARY_DEFAULT_FILENAME + "_" + timestamp);
+			try {
+				Files.createDirectories(Paths.get(directory.getAbsolutePath()));
+			} catch (IOException ignored) {
+				return null;
 			}
-			this.roadIdDictionary.add(road.getOrigID());
 		}
-		Collections.sort(this.roadIdDictionary);
-		for (int i = 0; i < this.roadIdDictionary.size(); i++) {
-			this.roadIndexByOrigID.put(this.roadIdDictionary.get(i), i);
-		}
+		return directory;
 	}
 
 	private void openCurrentChunkWriter() throws IOException {
@@ -340,6 +367,9 @@ public class BinaryTrajectoryOutputWriter implements DataConsumer {
 		this.currentChunkLinkCount = 0;
 	}
 
+	// --- Manifest and record schemas ---
+	// Keep each schema's field order in sync with the corresponding binary writer.
+
 	@SuppressWarnings("unchecked")
 	private void writeManifest() throws IOException {
 		if (this.outputDirectory == null) {
@@ -404,6 +434,157 @@ public class BinaryTrajectoryOutputWriter implements DataConsumer {
 		activeChunk.put("closed", false);
 		return activeChunk;
 	}
+
+	private static HashMap<String, Object> createVehicleTypes() {
+		HashMap<String, Object> vehicleTypes = new HashMap<String, Object>();
+		vehicleTypes.put("vehicle", 0);
+		vehicleTypes.put("ev_private", 1);
+		vehicleTypes.put("ev_occupied", 2);
+		vehicleTypes.put("ev_relocation", 3);
+		vehicleTypes.put("ev_charging", 4);
+		vehicleTypes.put("bus", 5);
+		vehicleTypes.put("ev_attack", 6);
+		return vehicleTypes;
+	}
+
+	private static HashMap<String, Object> createSchemas() {
+		HashMap<String, Object> schemas = new HashMap<String, Object>();
+		schemas.put("chunkHeader", schema("magic:char[4]", "version:int32", "coordScale:int32",
+				"initialX:float64", "initialY:float64", "tickInterval:int32",
+				"linkSnapshotInterval:int32"));
+		schemas.put("frameHeader", schema("tick:int32", "matchedRequests:int32",
+				"matchedPassengers:int32", "pickupRequests:int32", "pickupPassengers:int32",
+				"dropoffRequests:int32", "dropoffPassengers:int32", "leftRequests:int32",
+				"leftPassengers:int32", "energy:float32", "numVeh:int32", "meanSpeed:float32",
+				"energyPrivateEV:float32", "energyETaxi:float32", "energyEBus:float32"));
+		schemas.put("vehicle", schema("id:int32", "x0:int32", "y0:int32", "x1:int32",
+				"y1:int32", "bearing:float32", "speed:float32", "originX:int32",
+				"originY:int32", "destX:int32", "destY:int32", "vehicleClass:int32",
+				"roadId:int32"));
+		schemas.put("ev_private", schema("id:int32", "x0:int32", "y0:int32", "x1:int32",
+				"y1:int32", "bearing:float32", "speed:float32", "originId:int32",
+				"destId:int32", "battery:float32", "energy:float32", "roadId:int32",
+				"tripNumber:int32"));
+		schemas.put("ev_taxi", schema("id:int32", "x0:int32", "y0:int32", "x1:int32",
+				"y1:int32", "bearing:float32", "speed:float32", "originId:int32",
+				"destId:int32", "battery:float32", "energy:float32", "roadId:int32",
+				"matchedRequests:int32", "matchedPassengers:int32", "pickupRequests:int32",
+				"pickupPassengers:int32", "dropoffRequests:int32", "dropoffPassengers:int32"));
+		schemas.put("bus", schema("id:int32", "routeId:int32", "x0:int32", "y0:int32",
+				"x1:int32", "y1:int32", "bearing:float32", "speed:float32",
+				"battery:float32", "energy:float32", "roadId:int32", "matchedRequests:int32",
+				"matchedPassengers:int32", "pickupRequests:int32", "pickupPassengers:int32",
+				"dropoffRequests:int32", "dropoffPassengers:int32", "stopZoneCount:int32",
+				"stopZones:int32[stopZoneCount]"));
+		schemas.put("link", schema("roadIndex:int32", "nVehicles:int32", "speed:float32",
+				"flow:int32", "energy:float32", "parkingCapacity:int32", "parkedNum:int32"));
+		schemas.put("zone", schema("updateCount:int32", "updates:zoneRecord[updateCount]",
+				"removedCount:int32", "removedIds:int32[removedCount]"));
+		schemas.put("zoneRecord", schema("id:int32", "x:int32", "y:int32", "zoneType:int32",
+				"capacity:int32", "vehicleStock:int32", "taxiRequest:int32", "busRequest:int32",
+				"generatedTaxi:int32", "generatedBus:int32", "generatedPrivateEV:int32",
+				"generatedPrivateGV:int32", "arrivedPrivateEV:int32", "arrivedPrivateGV:int32",
+				"taxiMatchedRequests:int32", "busMatchedRequests:int32",
+				"taxiDropoffRequests:int32", "busDropoffRequests:int32",
+				"leftTaxiRequests:int32", "leftBusRequests:int32", "leftTaxiPassengers:int32",
+				"leftBusPassengers:int32", "relocatedVehicles:int32", "futureSupply:int32",
+				"futureDemand:float32", "vehicleSurplus:float32", "vehicleDeficiency:float32",
+				"taxiDropoffWait:int32", "busDropoffWait:int32", "taxiLeftWait:int32",
+				"busLeftWait:int32", "taxiParkingTime:int32", "taxiCruisingTime:int32"));
+		schemas.put("chargingStation", schema("updateCount:int32",
+				"updates:chargingStationRecord[updateCount]", "removedCount:int32",
+				"removedIds:int32[removedCount]"));
+		schemas.put("chargingStationRecord", schema("id:int32", "x:int32", "y:int32",
+				"queueL2:int32", "queueL3:int32", "queueBus:int32", "chargingL2:int32",
+				"chargingL3:int32", "chargingBus:int32", "freeL2:int32", "freeL3:int32",
+				"freeBus:int32", "numL2:int32", "numL3:int32", "numBus:int32",
+				"chargedCar:int32", "chargedBus:int32", "priceL2:float32", "priceL3:float32",
+				"waitingTimeL2:float32", "waitingTimeL3:float32", "active:int32"));
+		schemas.put("busRouteDictionary", schema("routeId:int32", "routeName:string",
+				"stopZones:int32[]"));
+		return schemas;
+	}
+
+	private static ArrayList<String> schema(String... fields) {
+		ArrayList<String> schema = new ArrayList<String>();
+		for (String field : fields) {
+			schema.add(field);
+		}
+		return schema;
+	}
+
+	// --- Road, facility and route dictionaries ---
+
+	private void initializeRoadDictionary() {
+		this.roadIdDictionary = new ArrayList<String>();
+		this.roadIndexByOrigID = new HashMap<String, Integer>();
+		for (Road road : ContextCreator.getRoadContext().getAll()) {
+			if (road == null || road.getOrigID() == null) {
+				continue;
+			}
+			this.roadIdDictionary.add(road.getOrigID());
+		}
+		Collections.sort(this.roadIdDictionary);
+		for (int i = 0; i < this.roadIdDictionary.size(); i++) {
+			this.roadIndexByOrigID.put(this.roadIdDictionary.get(i), i);
+		}
+	}
+
+	private int getRoadDictionaryIndex(String origID) {
+		Integer index = this.roadIndexByOrigID.get(origID);
+		return index == null ? -1 : index.intValue();
+	}
+
+	private void initializeZoneDictionary() {
+		this.zoneDictionary = new ArrayList<HashMap<String, Object>>();
+		for (Zone zone : getZoneRecords()) {
+			HashMap<String, Object> record = new HashMap<String, Object>();
+			record.put("id", zone.getID());
+			record.put("type", zone.getZoneType());
+			record.put("capacity", zone.getCapacity());
+			if (zone.getCoord() != null) {
+				record.put("x", scaledX(zone.getCoord().x));
+				record.put("y", scaledY(zone.getCoord().y));
+			}
+			this.zoneDictionary.add(record);
+		}
+	}
+
+	private void initializeChargingStationDictionary() {
+		this.chargingStationDictionary = new ArrayList<HashMap<String, Object>>();
+		for (ChargingStation station : getChargingStationRecords()) {
+			HashMap<String, Object> record = new HashMap<String, Object>();
+			record.put("id", station.getID());
+			record.put("numL2", station.numCharger(ChargingStation.L2));
+			record.put("numL3", station.numCharger(ChargingStation.L3));
+			record.put("numBus", station.numBusCharger());
+			record.put("priceL2", station.getPriceL2());
+			record.put("priceL3", station.getPriceL3());
+			if (station.getCoord() != null) {
+				record.put("x", scaledX(station.getCoord().x));
+				record.put("y", scaledY(station.getCoord().y));
+			}
+			this.chargingStationDictionary.add(record);
+		}
+	}
+
+	private void initializeBusRouteDictionary() {
+		this.busRouteDictionary = new ArrayList<HashMap<String, Object>>();
+		if (ContextCreator.bus_schedule == null) {
+			return;
+		}
+		ArrayList<Integer> routeIDs = ContextCreator.bus_schedule.getRouteIDs();
+		Collections.sort(routeIDs);
+		for (Integer routeID : routeIDs) {
+			HashMap<String, Object> record = new HashMap<String, Object>();
+			record.put("routeId", routeID);
+			record.put("routeName", ContextCreator.bus_schedule.getRouteName(routeID));
+			record.put("stopZones", ContextCreator.bus_schedule.getStopZones(routeID));
+			this.busRouteDictionary.add(record);
+		}
+	}
+
+	// --- Tick frames and record counts ---
 
 	private void writeTickSnapshot(TickSnapshot tick) throws IOException {
 		if (this.writer == null) {
@@ -495,59 +676,25 @@ public class BinaryTrajectoryOutputWriter implements DataConsumer {
 		return summary;
 	}
 
-	private int getRoadDictionaryIndex(String origID) {
-		Integer index = this.roadIndexByOrigID.get(origID);
-		return index == null ? -1 : index.intValue();
+	private static class FrameSummary {
+		int matchedRequests = 0;
+		int matchedPassengers = 0;
+		int pickupRequests = 0;
+		int pickupPassengers = 0;
+		int dropoffRequests = 0;
+		int dropoffPassengers = 0;
+		int leftRequests = 0;
+		int leftPassengers = 0;
+		float energyConsumption = 0;
+		float privateEVEnergy = 0;
+		float eTaxiEnergy = 0;
+		float eBusEnergy = 0;
+		int vehicleCount = 0;
+		float meanSpeed = 0;
+		ArrayList<BinaryLinkRecord> links = new ArrayList<BinaryLinkRecord>();
 	}
 
-	private void initializeZoneDictionary() {
-		this.zoneDictionary = new ArrayList<HashMap<String, Object>>();
-		for (Zone zone : getZoneRecords()) {
-			HashMap<String, Object> record = new HashMap<String, Object>();
-			record.put("id", zone.getID());
-			record.put("type", zone.getZoneType());
-			record.put("capacity", zone.getCapacity());
-			if (zone.getCoord() != null) {
-				record.put("x", scaledX(zone.getCoord().x));
-				record.put("y", scaledY(zone.getCoord().y));
-			}
-			this.zoneDictionary.add(record);
-		}
-	}
-
-	private void initializeChargingStationDictionary() {
-		this.chargingStationDictionary = new ArrayList<HashMap<String, Object>>();
-		for (ChargingStation station : getChargingStationRecords()) {
-			HashMap<String, Object> record = new HashMap<String, Object>();
-			record.put("id", station.getID());
-			record.put("numL2", station.numCharger(ChargingStation.L2));
-			record.put("numL3", station.numCharger(ChargingStation.L3));
-			record.put("numBus", station.numBusCharger());
-			record.put("priceL2", station.getPriceL2());
-			record.put("priceL3", station.getPriceL3());
-			if (station.getCoord() != null) {
-				record.put("x", scaledX(station.getCoord().x));
-				record.put("y", scaledY(station.getCoord().y));
-			}
-			this.chargingStationDictionary.add(record);
-		}
-	}
-
-	private void initializeBusRouteDictionary() {
-		this.busRouteDictionary = new ArrayList<HashMap<String, Object>>();
-		if (ContextCreator.bus_schedule == null) {
-			return;
-		}
-		ArrayList<Integer> routeIDs = ContextCreator.bus_schedule.getRouteIDs();
-		Collections.sort(routeIDs);
-		for (Integer routeID : routeIDs) {
-			HashMap<String, Object> record = new HashMap<String, Object>();
-			record.put("routeId", routeID);
-			record.put("routeName", ContextCreator.bus_schedule.getRouteName(routeID));
-			record.put("stopZones", ContextCreator.bus_schedule.getStopZones(routeID));
-			this.busRouteDictionary.add(record);
-		}
-	}
+	// --- Record selection and facility sampling ---
 
 	private ArrayList<VehicleSnapshot> getVehicleRecords(TickSnapshot tick) {
 		ArrayList<VehicleSnapshot> records = new ArrayList<VehicleSnapshot>();
@@ -682,6 +829,8 @@ public class BinaryTrajectoryOutputWriter implements DataConsumer {
 		}
 	}
 
+	// --- Vehicle records ---
+
 	private void writeVehicleGroup(ArrayList<VehicleSnapshot> records) throws IOException {
 		this.writer.writeInt(records.size());
 		for (VehicleSnapshot vehicle : records) {
@@ -753,6 +902,36 @@ public class BinaryTrajectoryOutputWriter implements DataConsumer {
 			}
 		}
 	}
+
+	private void writeEVFields(int id, double prevX, double prevY, double x, double y,
+			double bearing, double speed, int originID, int destID, double batteryLevel,
+			double energyConsumption, int roadID) throws IOException {
+		this.writer.writeInt(id);
+		this.writer.writeInt(scaledX(prevX));
+		this.writer.writeInt(scaledY(prevY));
+		this.writer.writeInt(scaledX(x));
+		this.writer.writeInt(scaledY(y));
+		this.writer.writeFloat((float) bearing);
+		this.writer.writeFloat((float) speed);
+		this.writer.writeInt(originID);
+		this.writer.writeInt(destID);
+		this.writer.writeFloat((float) batteryLevel);
+		this.writer.writeFloat((float) energyConsumption);
+		this.writer.writeInt(roadID);
+	}
+
+	private int outputVehicleID(int agentID, int vehicleClass) {
+		if ((vehicleClass == Vehicle.EV || vehicleClass == Vehicle.GV)
+				&& ContextCreator.getVehicleContext() != null) {
+			int privateVID = ContextCreator.getVehicleContext().getPrivateVID(agentID);
+			if (privateVID >= 0) {
+				return privateVID;
+			}
+		}
+		return agentID;
+	}
+
+	// --- Link and facility records ---
 
 	private void writeLinkGroup(ArrayList<BinaryLinkRecord> records) throws IOException {
 		this.writer.writeInt(records.size());
@@ -842,176 +1021,7 @@ public class BinaryTrajectoryOutputWriter implements DataConsumer {
 		}
 	}
 
-	private void writeEVFields(int id, double prevX, double prevY, double x, double y,
-			double bearing, double speed, int originID, int destID, double batteryLevel,
-			double energyConsumption, int roadID) throws IOException {
-		this.writer.writeInt(id);
-		this.writer.writeInt(scaledX(prevX));
-		this.writer.writeInt(scaledY(prevY));
-		this.writer.writeInt(scaledX(x));
-		this.writer.writeInt(scaledY(y));
-		this.writer.writeFloat((float) bearing);
-		this.writer.writeFloat((float) speed);
-		this.writer.writeInt(originID);
-		this.writer.writeInt(destID);
-		this.writer.writeFloat((float) batteryLevel);
-		this.writer.writeFloat((float) energyConsumption);
-		this.writer.writeInt(roadID);
-	}
-
-	private int outputVehicleID(int agentID, int vehicleClass) {
-		if ((vehicleClass == Vehicle.EV || vehicleClass == Vehicle.GV)
-				&& ContextCreator.getVehicleContext() != null) {
-			int privateVID = ContextCreator.getVehicleContext().getPrivateVID(agentID);
-			if (privateVID >= 0) {
-				return privateVID;
-			}
-		}
-		return agentID;
-	}
-
-	private static Collection<Integer> orderedIds(Collection<Integer> ids) {
-		return ids == null ? Collections.<Integer>emptyList() : ids;
-	}
-
-	private static int scaledX(double x) {
-		return (int) ((x - GlobalVariables.INITIAL_X) * GlobalVariables.TRAJECTORY_BINARY_COORD_SCALE);
-	}
-
-	private static int scaledY(double y) {
-		return (int) ((y - GlobalVariables.INITIAL_Y) * GlobalVariables.TRAJECTORY_BINARY_COORD_SCALE);
-	}
-
-	private static int parseIntOrDefault(String value, int defaultValue) {
-		try {
-			return Integer.parseInt(value);
-		} catch (NumberFormatException nfe) {
-			return defaultValue;
-		}
-	}
-
-	public static File createDefaultOutputDirectory() {
-		String defaultDir = GlobalVariables.TRAJECTORY_BINARY_DEFAULT_PATH;
-		if (defaultDir == null || defaultDir.trim().length() < 1) {
-			defaultDir = System.getProperty("user.dir");
-		}
-
-		SimpleDateFormat formatter = new SimpleDateFormat("yyyy-MM-dd-HHmm-ss");
-		String timestamp = formatter.format(new Date());
-		File directory = new File(defaultDir, timestamp);
-		if (directory.exists()) {
-			directory = new File(defaultDir, timestamp + "_" + System.identityHashCode(timestamp));
-		}
-		try {
-			Files.createDirectories(Paths.get(directory.getAbsolutePath()));
-		} catch (IOException ioe) {
-			ioe.printStackTrace();
-			directory = new File(System.getProperty("java.io.tmpdir"),
-					GlobalVariables.TRAJECTORY_BINARY_DEFAULT_FILENAME + "_" + timestamp);
-			try {
-				Files.createDirectories(Paths.get(directory.getAbsolutePath()));
-			} catch (IOException ignored) {
-				return null;
-			}
-		}
-		return directory;
-	}
-
-	private static HashMap<String, Object> createVehicleTypes() {
-		HashMap<String, Object> vehicleTypes = new HashMap<String, Object>();
-		vehicleTypes.put("vehicle", 0);
-		vehicleTypes.put("ev_private", 1);
-		vehicleTypes.put("ev_occupied", 2);
-		vehicleTypes.put("ev_relocation", 3);
-		vehicleTypes.put("ev_charging", 4);
-		vehicleTypes.put("bus", 5);
-		vehicleTypes.put("ev_attack", 6);
-		return vehicleTypes;
-	}
-
-	private static HashMap<String, Object> createSchemas() {
-		HashMap<String, Object> schemas = new HashMap<String, Object>();
-		schemas.put("chunkHeader", schema("magic:char[4]", "version:int32", "coordScale:int32",
-				"initialX:float64", "initialY:float64", "tickInterval:int32",
-				"linkSnapshotInterval:int32"));
-		schemas.put("frameHeader", schema("tick:int32", "matchedRequests:int32",
-				"matchedPassengers:int32", "pickupRequests:int32", "pickupPassengers:int32",
-				"dropoffRequests:int32", "dropoffPassengers:int32", "leftRequests:int32",
-				"leftPassengers:int32", "energy:float32", "numVeh:int32", "meanSpeed:float32",
-				"energyPrivateEV:float32", "energyETaxi:float32", "energyEBus:float32"));
-		schemas.put("vehicle", schema("id:int32", "x0:int32", "y0:int32", "x1:int32",
-				"y1:int32", "bearing:float32", "speed:float32", "originX:int32",
-				"originY:int32", "destX:int32", "destY:int32", "vehicleClass:int32",
-				"roadId:int32"));
-		schemas.put("ev_private", schema("id:int32", "x0:int32", "y0:int32", "x1:int32",
-				"y1:int32", "bearing:float32", "speed:float32", "originId:int32",
-				"destId:int32", "battery:float32", "energy:float32", "roadId:int32",
-				"tripNumber:int32"));
-		schemas.put("ev_taxi", schema("id:int32", "x0:int32", "y0:int32", "x1:int32",
-				"y1:int32", "bearing:float32", "speed:float32", "originId:int32",
-				"destId:int32", "battery:float32", "energy:float32", "roadId:int32",
-				"matchedRequests:int32", "matchedPassengers:int32", "pickupRequests:int32",
-				"pickupPassengers:int32", "dropoffRequests:int32", "dropoffPassengers:int32"));
-		schemas.put("bus", schema("id:int32", "routeId:int32", "x0:int32", "y0:int32",
-				"x1:int32", "y1:int32", "bearing:float32", "speed:float32",
-				"battery:float32", "energy:float32", "roadId:int32", "matchedRequests:int32",
-				"matchedPassengers:int32", "pickupRequests:int32", "pickupPassengers:int32",
-				"dropoffRequests:int32", "dropoffPassengers:int32", "stopZoneCount:int32",
-				"stopZones:int32[stopZoneCount]"));
-		schemas.put("link", schema("roadIndex:int32", "nVehicles:int32", "speed:float32",
-				"flow:int32", "energy:float32", "parkingCapacity:int32", "parkedNum:int32"));
-		schemas.put("zone", schema("updateCount:int32", "updates:zoneRecord[updateCount]",
-				"removedCount:int32", "removedIds:int32[removedCount]"));
-		schemas.put("zoneRecord", schema("id:int32", "x:int32", "y:int32", "zoneType:int32",
-				"capacity:int32", "vehicleStock:int32", "taxiRequest:int32", "busRequest:int32",
-				"generatedTaxi:int32", "generatedBus:int32", "generatedPrivateEV:int32",
-				"generatedPrivateGV:int32", "arrivedPrivateEV:int32", "arrivedPrivateGV:int32",
-				"taxiMatchedRequests:int32", "busMatchedRequests:int32",
-				"taxiDropoffRequests:int32", "busDropoffRequests:int32",
-				"leftTaxiRequests:int32", "leftBusRequests:int32", "leftTaxiPassengers:int32",
-				"leftBusPassengers:int32", "relocatedVehicles:int32", "futureSupply:int32",
-				"futureDemand:float32", "vehicleSurplus:float32", "vehicleDeficiency:float32",
-				"taxiDropoffWait:int32", "busDropoffWait:int32", "taxiLeftWait:int32",
-				"busLeftWait:int32", "taxiParkingTime:int32", "taxiCruisingTime:int32"));
-		schemas.put("chargingStation", schema("updateCount:int32",
-				"updates:chargingStationRecord[updateCount]", "removedCount:int32",
-				"removedIds:int32[removedCount]"));
-		schemas.put("chargingStationRecord", schema("id:int32", "x:int32", "y:int32",
-				"queueL2:int32", "queueL3:int32", "queueBus:int32", "chargingL2:int32",
-				"chargingL3:int32", "chargingBus:int32", "freeL2:int32", "freeL3:int32",
-				"freeBus:int32", "numL2:int32", "numL3:int32", "numBus:int32",
-				"chargedCar:int32", "chargedBus:int32", "priceL2:float32", "priceL3:float32",
-				"waitingTimeL2:float32", "waitingTimeL3:float32", "active:int32"));
-		schemas.put("busRouteDictionary", schema("routeId:int32", "routeName:string",
-				"stopZones:int32[]"));
-		return schemas;
-	}
-
-	private static ArrayList<String> schema(String... fields) {
-		ArrayList<String> schema = new ArrayList<String>();
-		for (String field : fields) {
-			schema.add(field);
-		}
-		return schema;
-	}
-
-	private static class FrameSummary {
-		int matchedRequests = 0;
-		int matchedPassengers = 0;
-		int pickupRequests = 0;
-		int pickupPassengers = 0;
-		int dropoffRequests = 0;
-		int dropoffPassengers = 0;
-		int leftRequests = 0;
-		int leftPassengers = 0;
-		float energyConsumption = 0;
-		float privateEVEnergy = 0;
-		float eTaxiEnergy = 0;
-		float eBusEnergy = 0;
-		int vehicleCount = 0;
-		float meanSpeed = 0;
-		ArrayList<BinaryLinkRecord> links = new ArrayList<BinaryLinkRecord>();
-	}
+	// --- Link snapshots and facility deltas ---
 
 	private static class BinaryLinkRecord {
 		final int roadIndex;
@@ -1234,5 +1244,27 @@ public class BinaryTrajectoryOutputWriter implements DataConsumer {
 
 	private static boolean sameFloat(float left, float right) {
 		return Float.floatToIntBits(left) == Float.floatToIntBits(right);
+	}
+
+	// --- ID ordering and coordinate encoding ---
+
+	private static Collection<Integer> orderedIds(Collection<Integer> ids) {
+		return ids == null ? Collections.<Integer>emptyList() : ids;
+	}
+
+	private static int scaledX(double x) {
+		return (int) ((x - GlobalVariables.INITIAL_X) * GlobalVariables.TRAJECTORY_BINARY_COORD_SCALE);
+	}
+
+	private static int scaledY(double y) {
+		return (int) ((y - GlobalVariables.INITIAL_Y) * GlobalVariables.TRAJECTORY_BINARY_COORD_SCALE);
+	}
+
+	private static int parseIntOrDefault(String value, int defaultValue) {
+		try {
+			return Integer.parseInt(value);
+		} catch (NumberFormatException nfe) {
+			return defaultValue;
+		}
 	}
 }

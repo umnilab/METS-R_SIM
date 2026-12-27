@@ -35,38 +35,45 @@ import mets_r.runtime.ModelContext;
 import mets_r.spatial.Geography;
 
 /**
- * Inherent from A-RESCUE
- * 
- * Initialize and maintain facility agents
- **/
+ * Builds the city network and maintains its spatial indexes and routing weights.
+ * Physical roads form graph edges. Junction movements connect them.
+ *
+ * <p>Adapted from A-RESCUE.
+ */
 public class CityContext extends ModelContext<Object> {
+	// --- Constants ---
+
 	private static final double MIN_TURN_CONTROL_POINT_SEPARATION_METERS = 0.001;
+
+	// --- Private fields ---
+
 	private final ThreadLocal<GeodeticCalculator> distanceCalculators =
 			ThreadLocal.withInitial(() -> new GeodeticCalculator(
 					ContextCreator.getLaneGeography().getCRS()));
 
+	// The routing graph and its edge identifiers
 	private final SimWeightedGraph<Node, RoadEdge<Node>> roadNetwork = new SimWeightedGraph<>();
 	private final Map<RoadEdge<Node>, Integer> edgeRoadID_KeyEdge = new HashMap<>();
 	private final Map<Integer, RoadEdge<Node>> edgeIDEdge_KeyID = new HashMap<>();
+
+	// Coordinate and road lookup indexes
 	private HashMap<Coordinate, Road> coordOrigRoad_KeyCoord; // Cache the closest road
 	private HashMap<Coordinate, Road> coordDestRoad_KeyCoord; // Cache the closest road
 	private HashMap<Integer, HashMap<Integer, Road>> nodeIDRoad_KeyNodeID;
 	private HashMap<String, Integer> origRoadID_RoadID;
-	
+
 	private volatile boolean networkInitialized = false;
 	private int lastConnectorTravelTimeRefreshTick = Integer.MIN_VALUE;
 	private boolean physicalEstimatorRefreshInitialized = false;
-          
+
+	// --- Construction and facility contexts ---
+
 	public CityContext() {
 		super("CityContext");
 		this.coordOrigRoad_KeyCoord = new HashMap<Coordinate, Road>();
 		this.coordDestRoad_KeyCoord = new HashMap<Coordinate, Road>();
 		this.nodeIDRoad_KeyNodeID = new HashMap<Integer, HashMap<Integer, Road>>();
 		this.origRoadID_RoadID = new HashMap<String, Integer>();
-	}
-
-	public SimWeightedGraph<Node, RoadEdge<Node>> getRoadNetwork() {
-		return roadNetwork;
 	}
 
 	public void createSubContexts() {
@@ -78,7 +85,548 @@ public class CityContext extends ModelContext<Object> {
 		this.addSubContext(new ZoneContext());
 		this.addSubContext(new ChargingStationContext());
 	}
-	
+
+	public SimWeightedGraph<Node, RoadEdge<Node>> getRoadNetwork() {
+		return roadNetwork;
+	}
+
+	// --- Road graph construction and trip endpoints ---
+	// Retained lane transitions determine connectivity. Departure geometry also constrains where a trip can start.
+
+	public void buildRoadNetwork() {
+		Geography<Junction> junctionGeography = ContextCreator.getJunctionGeography();
+		JunctionContext junctionContext = ContextCreator.getJunctionContext();
+		GeometryFactory geomFac = new GeometryFactory();
+
+		// Create a node pair for each physical road.
+		if (GlobalVariables.NETWORK_FILE.length() == 0) {
+			// Case 1: junction is not provided so we infer it from roads and lanes, shp case
+			for (Road road : ContextCreator.getRoadContext().getAll()) {
+				Coordinate c1 = road.getStartCoord();
+				Coordinate c2 = road.getEndCoord();
+				// Create Junctions from road coordinates and add them to the
+				// JunctionGeography (if they haven't been created already)
+				Junction junc1, junc2;
+				if (!junctionContext.contains(road.getUpStreamJunction())) {
+					junc1 = new Junction(road.getUpStreamJunction());
+					junc1.setCoord(c1);
+					junctionContext.put(road.getUpStreamJunction(), junc1);
+					Point p1 = geomFac.createPoint(c1);
+					junctionGeography.move(junc1, p1);
+				} else
+					junc1 = junctionContext.get(road.getUpStreamJunction());
+
+				if (!junctionContext.contains(road.getDownStreamJunction())) {
+					junc2 = new Junction(road.getDownStreamJunction());
+					junc2.setCoord(c2);
+					junctionContext.put(road.getDownStreamJunction(), junc2);
+					Point p2 = geomFac.createPoint(c2);
+					junctionGeography.move(junc2, p2);
+				} else
+					junc2 = junctionContext.get(road.getDownStreamJunction());
+
+				// Tell the road object who its junctions are
+				road.setUpStreamJunction(junc1.getID());
+				road.setDownStreamJunction(junc2.getID());
+
+				// Tell the junctions about their road
+				junc1.addDownStreamRoad(road.getID());
+				junc2.addUpStreamRoad(road.getID());
+
+				Node node1, node2;
+				node1 = new Node(100*road.getID()+1);
+				node2 = new Node(100*road.getID()+2);
+				ContextCreator.getNodeContext().put(node1.getID(), node1);
+				ContextCreator.getNodeContext().put(node2.getID(), node2);
+				// Tell the node about their junction
+				node1.setJunction(junc1);
+				node2.setJunction(junc2);
+
+				// Tell the node about their road
+				node1.setRoad(road);
+				node2.setRoad(road);
+
+				road.setUpStreamNode(node1);
+				road.setDownStreamNode(node2);
+			}
+		}
+		else {
+			// Case 2: junction is provided, SumoXML case
+			SumoXML sxml = SumoXML.getData(GlobalVariables.NETWORK_FILE);
+			reconcileRoadConnectivityWithRetainedLanes(
+					sxml.getRoadConnection(), sxml.getRoad());
+			for (Junction j : sxml.getJunction().values()) {
+				junctionContext.put(j.getID(), j);
+			}
+			for (Road r: ContextCreator.getRoadContext().getAll()) {
+				Node node1, node2;
+				node1 = new Node(10*r.getID()+(r.getID()>0?1:-1));
+				node2 = new Node(10*r.getID()+(r.getID()>0?2:-2));
+				ContextCreator.getNodeContext().put(node1.getID(), node1);
+				ContextCreator.getNodeContext().put(node2.getID(), node2);
+				// Tell the node about their road
+				node1.setRoad(r);
+				node2.setRoad(r);
+				// Tell road about their node
+				r.setUpStreamNode(node1);
+				r.setDownStreamNode(node2);
+			}
+			for (int jid: sxml.getRoadConnection().keySet()) {
+				Junction j = junctionContext.get(jid);
+				for (List<Integer> rc: sxml.getRoadConnection(jid)) {
+					Road r1 = ContextCreator.getRoadContext().get(rc.get(0));
+					Road r2 = ContextCreator.getRoadContext().get(rc.get(1));
+					// Tell the road about their junction
+					r1.setDownStreamJunction(jid);
+					r2.setUpStreamJunction(jid);
+					// Tell the junction about their road
+					j.addUpStreamRoad(r1.getID());
+					j.addDownStreamRoad(r2.getID());
+					// Tell the node about their junction
+					Node node1 = r1.getDownStreamNode();
+					Node node2 = r2.getUpStreamNode();
+					node1.setJunction(j);
+					node2.setJunction(j);
+					// Set the signal
+					if(j.getControlType() == Junction.StaticSignal) {
+						if(sxml.getSignal().containsKey(r1.getID())) {
+							if(sxml.getSignal().get(r1.getID()).containsKey(r2.getID())) {
+								Signal s = sxml.getSignal().get(r1.getID()).get(r2.getID());
+								// Add the signal to SignalContext
+								ContextCreator.getSignalContext().put(s.getID(), s);
+								j.setSignal(r1.getID(), r2.getID(), s);
+								j.setDelay(r1.getID(), r2.getID(), s.getDelay());
+							}
+						}
+
+					}
+				}
+		    }
+
+		}
+
+		this.initializeLaneDistance();
+
+		for(Road road: ContextCreator.getRoadContext().getAll()) {
+			Node node1 = road.getUpStreamNode();
+			Node node2 = road.getDownStreamNode();
+			RoadEdge<Node> edge = new RoadEdge<>(node1, node2,
+					road.getLength() / road.getSpeedLimit());
+
+			if (roadNetwork.addEdge(edge)) {
+				this.edgeRoadID_KeyEdge.put(edge, road.getID());
+				this.edgeIDEdge_KeyID.put(road.getID(), edge);
+				if (this.nodeIDRoad_KeyNodeID.containsKey(node1.getID())) {
+					this.nodeIDRoad_KeyNodeID.get(node1.getID()).put(node2.getID(), road);
+				} else {
+					HashMap<Integer, Road> tmp = new HashMap<Integer, Road>();
+					tmp.put(node2.getID(), road);
+					this.nodeIDRoad_KeyNodeID.put(node1.getID(), tmp);
+				}
+			} else {
+				ContextCreator.logger.error("buildRoadNetwork1: this edge that has just been created "
+						+ "already exists in the RoadNetwork!");
+			}
+		}
+		ContextCreator.logger.info("Junction initialized!");
+
+		// Assign the lanes to each road (SUMO parse already attached lanes on Road objects)
+		for (Road road : ContextCreator.getRoadContext().getAll()) {
+			road.getLanes().clear();
+		}
+		for (Lane lane : ContextCreator.getLaneContext().getAll()) {
+			Road road = lane.getRoad();
+			road.addLane(lane);
+		}
+		for (Road r : ContextCreator.getRoadContext().getAll()) {
+			r.sortLanes();
+			origRoadID_RoadID.put(r.getOrigID(), r.getID());
+		}
+
+		// Complete the lane connection
+		// 1. handle the case when road is connected but there is no lane connection (U turn)
+		// 2. handle upStreamLanes and calculate the turning curves
+		for (Road r1: ContextCreator.getRoadContext().getAll()) {
+			for (int r2ID: r1.getDownStreamRoads()) {
+				Road r2 = ContextCreator.getRoadContext().get(r2ID);
+				boolean flag = true;
+				for (Lane lane1: r1.getLanes()) {
+					for (int lane2ID: lane1.getDownStreamLanes()) {
+						Lane lane2 =  ContextCreator.getLaneContext().get(lane2ID);
+						if(lane2.getRoad() == r2) {
+							flag = false;
+							break;
+						}
+					}
+					if(!flag) break;
+				}
+				if(flag) {
+					r1.getLane(0).addDownStreamLane(r2.getLane(0).getID());
+				}
+			}
+		}
+		for (Lane lane1 : ContextCreator.getLaneContext().getAll()) {
+			for (int lane2ID: lane1.getDownStreamLanes()) {
+				Lane lane2 = ContextCreator.getLaneContext().get(lane2ID);
+				if(!lane2.getUpStreamLanes().contains(lane1.getID()))
+					lane2.addUpStreamLane(lane1.getID());
+				this.initializeLaneTurningCurves(lane1, lane2);
+			}
+		}
+		
+		if(GlobalVariables.NETWORK_FILE.contains("xml")) {
+			// SUMO XML
+			for (Junction j: junctionContext.getAll()) {
+				if(j.getControlType()!=Junction.StaticSignal) {
+					// Deduce the delay time for the stop sign and yield sign
+					ArrayList<Integer> roadTypes = new ArrayList<Integer>();
+					for(int r: j.getUpStreamRoads())
+						roadTypes.add(ContextCreator.getRoadContext().get(r).getRoadType());
+					for(int r: j.getDownStreamRoads())
+						roadTypes.add(ContextCreator.getRoadContext().get(r).getRoadType());
+					Collections.sort(roadTypes);
+					if (roadTypes.size() >= 2) {
+						if (j.getControlType() == Junction.Yield) {
+							for(int r1: j.getUpStreamRoads()) {
+								for (int r2: ContextCreator.getRoadContext().get(r1).getDownStreamRoads()) {
+									if(ContextCreator.getRoadContext().get(r1).getRoadType() == Road.Highway) {
+										j.setDelay(r1, r2, 0);
+									}
+									else {
+										j.setDelay(r1, r2, (int) Math.ceil(3/GlobalVariables.SIMULATION_STEP_SIZE));
+									}
+								}
+							}
+						} else if (j.getControlType() == Junction.StopSign) {
+							for(int r1: j.getUpStreamRoads()) {
+								for (int r2: ContextCreator.getRoadContext().get(r1).getDownStreamRoads()) {
+									j.setDelay(r1, r2, (int) Math.ceil(3/GlobalVariables.SIMULATION_STEP_SIZE));
+								}
+							}
+						}
+						else { // No control
+							for(int r1: j.getUpStreamRoads()) {
+								for (int r2: ContextCreator.getRoadContext().get(r1).getDownStreamRoads()) {
+									j.setDelay(r1, r2, 0);
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		else {
+			for (Junction j: junctionContext.getAll()) {
+				// Deduce the traffic light from road types, used when no traffic light info provided
+				ArrayList<Integer> roadTypes = new ArrayList<Integer>();
+				for(int r: j.getUpStreamRoads())
+					roadTypes.add(ContextCreator.getRoadContext().get(r).getRoadType());
+				for(int r: j.getDownStreamRoads())
+					roadTypes.add(ContextCreator.getRoadContext().get(r).getRoadType());
+				Collections.sort(roadTypes);
+
+				// Establish control & signal & delay (delay for travel time estimation)
+				if (roadTypes.size() >= 2) {
+					if ((roadTypes.get(0) == Road.Street)
+							&& (roadTypes.get(j.getUpStreamRoads().size() - 1) <= Road.Highway)) {
+						if (j.getUpStreamRoads().size() > 2) {
+							j.setControlType(Junction.StaticSignal);
+							int signalIndex=0;
+							int signalNumber=j.getUpStreamRoads().size();
+							for(int r1: j.getUpStreamRoads()) {
+								for (int r2: ContextCreator.getRoadContext().get(r1).getDownStreamRoads()) {
+									Signal signal = new Signal(ContextCreator.generateAgentID(), "-1",
+											new ArrayList<Integer>(Arrays.asList(27,3,30*(signalNumber-1))),
+													signalIndex*30); // -1 as the default control group
+									ContextCreator.getSignalContext().put(signal.getID(), signal);
+									j.setSignal(r1, r2, signal);
+									j.setDelay(r1, r2, signal.getDelay());
+								}
+								signalIndex++;
+							}
+						}
+						else {
+							j.setControlType(Junction.Yield);
+							for(int r1: j.getUpStreamRoads()) {
+								for (int r2: ContextCreator.getRoadContext().get(r1).getDownStreamRoads()) {
+									if(ContextCreator.getRoadContext().get(r1).getRoadType() == Road.Highway) {
+										j.setDelay(r1, r2, 0);
+									}
+									else {
+										j.setDelay(r1, r2, (int) Math.ceil(3/GlobalVariables.SIMULATION_STEP_SIZE));
+									}
+								}
+							}
+						}
+					} else if ((roadTypes.get(0) == Road.Street)
+							&& (roadTypes.get(j.getUpStreamRoads().size() - 1) == Road.Driveway)) {
+						j.setControlType(Junction.StopSign);
+						for(int r1: j.getUpStreamRoads()) {
+							for (int r2: ContextCreator.getRoadContext().get(r1).getDownStreamRoads()) {
+								j.setDelay(r1, r2, (int) Math.ceil(3/GlobalVariables.SIMULATION_STEP_SIZE));
+							}
+						}
+					}
+					else {
+						j.setControlType(Junction.NoControl);
+						for(int r1: j.getUpStreamRoads()) {
+							for (int r2: ContextCreator.getRoadContext().get(r1).getDownStreamRoads()) {
+								j.setDelay(r1, r2, 0);
+							}
+						}
+					}
+				}
+
+			}
+		}
+
+		// Keep routing delay estimates separate from mandatory physical stops.
+		// In particular, yield and SUMO priority movements may proceed immediately
+		// when connector admission says the movement is safe.
+		for (Junction junction : junctionContext.getAll()) {
+			initializeJunctionMovementDelays(junction);
+		}
+
+		// Add upstream roads
+		for (Road r : ContextCreator.getRoadContext().getAll()) {
+			for(int dsRoadID: r.getDownStreamRoads()) {
+				Road dsRoad = ContextCreator.getRoadContext().get(dsRoadID);
+				double angle1 = CityContext.angle(r.getStartCoord(), r.getEndCoord());
+				double angle2 = CityContext.angle(dsRoad.getStartCoord(), dsRoad.getEndCoord());
+				double angleDiff = angle2 - angle1;
+				while (angleDiff > Math.PI) angleDiff -= 2 * Math.PI;
+				while (angleDiff < -Math.PI) angleDiff += 2 * Math.PI;
+				int priority;
+				if (Math.abs(angleDiff) < Math.PI / 4) {
+					priority = 0; // straight
+				} else if (angleDiff > 0) {
+					priority = 2; // left turn
+				} else {
+					priority = 1; // right turn
+				}
+				dsRoad.addUpStreamRoad(r, priority);
+			}
+		}
+
+		// Register the signal group
+		for(Signal signal: ContextCreator.getSignalContext().getAll()) {
+			ContextCreator.getSignalContext().registerSignal(signal.getGroupID(), signal);
+		}
+
+		ContextCreator.logger.info("Signal initialized!");
+
+		// Establish edges
+		for (Junction j: junctionContext.getAll()) {
+			for(int r1: j.getDelay().keySet()) {
+				for(int r2: j.getDelay().get(r1).keySet()) {
+					Node node1 = ContextCreator.getRoadContext().get(r1).getDownStreamNode();
+					Node node2 = ContextCreator.getRoadContext().get(r2).getUpStreamNode();
+					RoadEdge<Node> edge = new RoadEdge<>(node1, node2, j.getDelay(r1, r2));
+					if (roadNetwork.addEdge(edge)) {
+						this.edgeRoadID_KeyEdge.put(edge, -1); // negative value to signal this is not a road
+					} else {
+						ContextCreator.logger
+								.error("buildRoadNetwork2: this edge that has just been created "
+										+ "already exists in the RoadNetwork!");
+					}
+				}
+			}
+		}
+
+		// Mark deadend roads
+		markInvalidOrigins();
+		markInvalidDestinations();
+		ContextCreator.getRoadContext().rebuildConnectorTopology();
+
+		ContextCreator.logger.info("City initialized!");
+	}
+
+	/**
+	 * Rebuild road adjacency from retained lane transitions before constructing
+	 * SUMO movement edges. Parsed road movements unsupported by lane topology
+	 * are removed from both routing authorities.
+	 */
+	static int reconcileRoadConnectivityWithRetainedLanes(
+			Map<Integer, List<List<Integer>>> roadConnections,
+			Map<Integer, Road> retainedRoads) {
+		if (roadConnections == null || retainedRoads == null) return 0;
+
+		// Remove parser-populated adjacency first so no unsupported or stale road
+		// movement can survive independently of the retained lane topology.
+		for (Road road : retainedRoads.values()) {
+			if (road == null) continue;
+			for (Integer downstreamRoadID
+					: new ArrayList<Integer>(road.getDownStreamRoads())) {
+				if (downstreamRoadID != null) {
+					road.removeDownStreamRoad(downstreamRoadID.intValue());
+				}
+			}
+		}
+
+		int removedMovements = 0;
+		for (List<List<Integer>> junctionMovements : roadConnections.values()) {
+			if (junctionMovements == null) continue;
+			for (int i = junctionMovements.size() - 1; i >= 0; i--) {
+				List<Integer> movement = junctionMovements.get(i);
+				Road sourceRoad = movement == null || movement.size() < 2
+						? null : retainedRoads.get(movement.get(0));
+				Road targetRoad = movement == null || movement.size() < 2
+						? null : retainedRoads.get(movement.get(1));
+				if (!hasRetainedLaneTransition(sourceRoad, targetRoad)) {
+					junctionMovements.remove(i);
+					removedMovements++;
+					continue;
+				}
+				sourceRoad.addDownStreamRoad(targetRoad.getID());
+			}
+		}
+		return removedMovements;
+	}
+
+	private static boolean hasRetainedLaneTransition(
+			Road sourceRoad, Road targetRoad) {
+		if (sourceRoad == null || targetRoad == null) return false;
+		for (Lane sourceLane : sourceRoad.getLanes()) {
+			if (sourceLane == null) continue;
+			for (Integer downstreamLaneID : sourceLane.getDownStreamLanes()) {
+				if (downstreamLaneID == null) continue;
+				for (Lane targetLane : targetRoad.getLanes()) {
+					if (targetLane != null
+							&& targetLane.getID() == downstreamLaneID.intValue()) {
+						return true;
+					}
+				}
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Marks roads in dead-end branches from which a vehicle cannot reach an exit.
+	 */
+	public void markInvalidOrigins() {
+	    // 1. Initialize a worklist for propagation.
+	    Queue<Road> worklist = new LinkedList<>();
+
+	    // 2. First pass: classify physical departure geometry independently,
+	    // then find terminal dead-end roads. A bad insertion shape can prevent a
+	    // trip from starting here, but it must not change graph reachability.
+	    for (Road r : ContextCreator.getRoadContext().getAll()) {
+	        r.setHasUsableDepartureGeometry(hasUsableDepartureLaneGeometry(r));
+	        if (r.getDownStreamRoads().isEmpty()) {
+	            r.setCanBeOrigin(false);
+	            worklist.add(r);
+	        } else {
+	            // Assume valid until proven otherwise
+	            r.setCanBeOrigin(true);
+	        }
+	    }
+
+	    // 3. Propagate the "invalid origin" status backward through the graph.
+	    while (!worklist.isEmpty()) {
+	        Road currentRoad = worklist.poll();
+
+	        // Find all roads that lead to the start of our current dead-end road.
+	        int upStreamJunctionId = currentRoad.getUpStreamJunction();
+	        Junction upstreamJunction = ContextCreator.getJunctionContext().get(upStreamJunctionId);
+	        if (upstreamJunction == null) {
+	            // Source-edge and partially connected map records have no registered
+	            // upstream junction, so there are no predecessors to invalidate.
+	            continue;
+	        }
+	        for (int predecessorId : upstreamJunction.getUpStreamRoads()) {
+	            Road predecessorRoad = ContextCreator.getRoadContext().get(predecessorId);
+	            if (predecessorRoad == null) continue;
+
+	            // If this predecessor was previously considered valid, check it now.
+	            if (predecessorRoad.canBeOrigin()) {
+	                boolean hasValidExit = false;
+	                // Check if ALL of its downstream paths are now invalid.
+	                for (int successorId : predecessorRoad.getDownStreamRoads()) {
+	                    Road successorRoad = ContextCreator.getRoadContext().get(successorId);
+	                    if (successorRoad != null && successorRoad.canBeOrigin()) {
+	                        hasValidExit = true;
+	                        break; // Found a valid exit, so the predecessor is fine.
+	                    }
+	                }
+
+	                // If all exits from the predecessor lead to invalid origins...
+	                if (!hasValidExit) {
+	                    predecessorRoad.setCanBeOrigin(false); // ...then it's also an invalid origin.
+	                    worklist.add(predecessorRoad);      // Add it to the list to propagate further backward.
+	                }
+	            }
+	        }
+	    }
+	}
+
+	private boolean hasUsableDepartureLaneGeometry(Road road) {
+		for (Lane lane : road.getLanes()) {
+			if (lane.isDepartureGeometryUsable()
+					&& Double.isFinite(lane.getGeometricLength())
+					&& lane.getGeometricLength() > 0.001
+					&& Double.isFinite(lane.getLength()) && lane.getLength() > 0.001
+					&& !lane.getDownStreamLanes().isEmpty()) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Marks all roads that can only be reached from a "source" node.
+	 * A vehicle trying to travel to such a road may not find a valid path into the branch.
+	 */
+	public void markInvalidDestinations() {
+	    // 1. Initialize a worklist for propagation.
+	    Queue<Road> worklist = new LinkedList<>();
+
+	    // 2. First pass: Find all "source" roads (no roads leading to them).
+	    // These are the initial roads that cannot be destinations.
+	    for (Road r : ContextCreator.getRoadContext().getAll()) {
+	        Junction upstreamJunction = ContextCreator.getJunctionContext().get(r.getUpStreamJunction());
+	        if (upstreamJunction == null || upstreamJunction.getUpStreamRoads().isEmpty()) {
+	            r.setCanBeDest(false);
+	            worklist.add(r);
+	        } else {
+	            // Assume valid until proven otherwise
+	            r.setCanBeDest(true);
+	        }
+	    }
+
+	    // 3. Propagate the "invalid destination" status forward through the graph.
+	    while (!worklist.isEmpty()) {
+	        Road currentRoad = worklist.poll();
+
+	        // Find all roads that come after our current invalid road.
+	        for (int successorId : currentRoad.getDownStreamRoads()) {
+	            Road successorRoad = ContextCreator.getRoadContext().get(successorId);
+
+	            // If this successor was previously considered valid, check it now.
+	            if (successorRoad.canBeDest()) {
+	                boolean hasValidEntry = false;
+	                // Check if ALL of its upstream paths are now invalid.
+	                int upJunctionId = successorRoad.getUpStreamJunction();
+	                for (int predecessorId : ContextCreator.getJunctionContext().get(upJunctionId).getUpStreamRoads()) {
+	                    if (ContextCreator.getRoadContext().get(predecessorId).canBeDest()) {
+	                        hasValidEntry = true;
+	                        break; // Found a valid entry path, so the successor is fine.
+	                    }
+	                }
+
+	                // If all entry paths to the successor are invalid...
+	                if (!hasValidEntry) {
+	                    successorRoad.setCanBeDest(false); // ...then it's also an invalid destination.
+	                    worklist.add(successorRoad);    // Add it to the list to propagate further forward.
+	                }
+	            }
+	        }
+	    }
+	}
+
+	// --- Lane lengths and turning curves ---
+	// Routing uses logical lengths. Interpolation follows the measured centerline.
+
 	// Retain SUMO's declared logical lane length while also measuring the physical
 	// centerline used for coordinate interpolation and map matching.
 	private void initializeLaneDistance() {
@@ -115,26 +663,64 @@ public class CityContext extends ModelContext<Object> {
 		}
 	}
 
-	private double getHorizontalDistance(Coordinate c1, Coordinate c2) {
-		GeodeticCalculator calculator = new GeodeticCalculator(ContextCreator.getLaneGeography().getCRS());
-		calculator.setStartingGeographicPoint(c1.x, c1.y);
-		calculator.setDestinationGeographicPoint(c2.x, c2.y);
-		return calculator.getOrthodromicDistance();
+	private void initializeLaneTurningCurves(Lane lane1, Lane lane2) {
+		if (lane1.hasExplicitTurningCoords(lane2.getID())) return;
+		ArrayList<Coordinate> lane1Coords = lane1.getCoords();
+		ArrayList<Coordinate> lane2Coords = lane2.getCoords();
+		ArrayList<Coordinate> coords = new ArrayList<Coordinate>();
+		if (lane1Coords.isEmpty() || lane2Coords.isEmpty()) {
+			lane1.setTurningCoords(lane2.getID(), coords);
+			lane1.setTurningDist(lane2.getID(), 0.0);
+			return;
+		}
+
+		Coordinate p1 = lane1Coords.get(lane1Coords.size() - 1);
+		Coordinate p2 = lane2Coords.get(0);
+		if (lane1Coords.size() >= 2 && lane2Coords.size() >= 2) {
+			Coordinate p0 = lane1Coords.get(lane1Coords.size() - 2);
+			Coordinate p3 = lane2Coords.get(1);
+			coords = cleanTurnControlPoints(catmullRomInterpolate(p0, p1, p2, p3));
+			skipBehindFirstTurnControlPoints(coords);
+			if (hasSharpTurnBack(p0, coords, p3)) {
+				coords = directTurnCoords(p1, p2);
+			}
+		} else {
+			coords = directTurnCoords(p1, p2);
+		}
+		coords = cleanTurnControlPoints(coords);
+		if (coords.size() < 2) {
+			// enterNextLane already falls back directly to the next lane start
+			// when the stored turning distance is zero.
+			coords.clear();
+		}
+		double distance = 0;
+		double horizontalDistance = 0;
+		for (int i = 0; i < coords.size() - 1; i++) {
+			distance += getDistance(coords.get(i), coords.get(i+1));
+			horizontalDistance += getHorizontalDistance(coords.get(i), coords.get(i+1));
+		}
+		if (horizontalDistance <= MIN_TURN_CONTROL_POINT_SEPARATION_METERS) {
+			coords.clear();
+			distance = 0.0;
+		}
+		
+		lane1.setTurningCoords(lane2.getID(), coords);
+		lane1.setTurningDist(lane2.getID(), distance);
 	}
-	
+
 	/**
      * Catmull-Rom interpolation between four points.
      * Given points p0, p1, p2, p3 and parameter t in [0, 1], returns the interpolated point.
      */
     public ArrayList<Coordinate> catmullRomInterpolate(Coordinate p0, Coordinate p1, Coordinate p2,  Coordinate p3) {
-    	ArrayList<Coordinate> coords = new ArrayList<Coordinate>();
+		ArrayList<Coordinate> coords = new ArrayList<Coordinate>();
 		double startZ = Double.isNaN(p1.z) ? 0.0 : p1.z;
 		double endZ = Double.isNaN(p2.z) ? 0.0 : p2.z;
-    	for(double i = 0; i < 6; i++) {
-    		double t = i/5.0;
+		for(double i = 0; i < 6; i++) {
+			double t = i/5.0;
 	        double t2 = t * t;
 	        double t3 = t2 * t;
-	        
+
 	        double x = 0.5 * ((2 * p1.x) +
 	                          (-p0.x + p2.x) * t +
 	                          (2 * p0.x - 5 * p1.x + 4 * p2.x - p3.x) * t2 +
@@ -145,7 +731,7 @@ public class CityContext extends ModelContext<Object> {
 	                          (-p0.y + 3 * p1.y - 3 * p2.y + p3.y) * t3);
 	        double z = startZ + t * (endZ - startZ);
 	        coords.add(new Coordinate(x, y, z));
-    	}
+		}
         return coords;
     }
 
@@ -236,54 +822,46 @@ public class CityContext extends ModelContext<Object> {
 			coords.remove(1);
 		}
 	}
-	
-	// Calculate the turning coords and length based on two connected lanes
-	private void initializeLaneTurningCurves(Lane lane1, Lane lane2) {
-		if (lane1.hasExplicitTurningCoords(lane2.getID())) return;
-		ArrayList<Coordinate> lane1Coords = lane1.getCoords();
-		ArrayList<Coordinate> lane2Coords = lane2.getCoords();
-		ArrayList<Coordinate> coords = new ArrayList<Coordinate>();
-		if (lane1Coords.isEmpty() || lane2Coords.isEmpty()) {
-			lane1.setTurningCoords(lane2.getID(), coords);
-			lane1.setTurningDist(lane2.getID(), 0.0);
-			return;
-		}
 
-		Coordinate p1 = lane1Coords.get(lane1Coords.size() - 1);
-		Coordinate p2 = lane2Coords.get(0);
-		if (lane1Coords.size() >= 2 && lane2Coords.size() >= 2) {
-			Coordinate p0 = lane1Coords.get(lane1Coords.size() - 2);
-			Coordinate p3 = lane2Coords.get(1);
-			coords = cleanTurnControlPoints(catmullRomInterpolate(p0, p1, p2, p3));
-			skipBehindFirstTurnControlPoints(coords);
-			if (hasSharpTurnBack(p0, coords, p3)) {
-				coords = directTurnCoords(p1, p2);
-			}
-		} else {
-			coords = directTurnCoords(p1, p2);
+	// --- Geographic distance and offsets ---
+
+	public double getDistance(Coordinate c1, Coordinate c2) {
+		GeodeticCalculator calculator = this.distanceCalculators.get();
+		calculator.setStartingGeographicPoint(c1.x, c1.y);
+		calculator.setDestinationGeographicPoint(c2.x, c2.y);
+		double horizontalDist = calculator.getOrthodromicDistance();
+		if (!Double.isNaN(c1.z) && !Double.isNaN(c2.z)) {
+			double dz = c2.z - c1.z;
+			return Math.sqrt(horizontalDist * horizontalDist + dz * dz);
 		}
-		coords = cleanTurnControlPoints(coords);
-		if (coords.size() < 2) {
-			// enterNextLane already falls back directly to the next lane start
-			// when the stored turning distance is zero.
-			coords.clear();
-		}
-		double distance = 0;
-		double horizontalDistance = 0;
-		for (int i = 0; i < coords.size() - 1; i++) {
-			distance += getDistance(coords.get(i), coords.get(i+1));
-			horizontalDistance += getHorizontalDistance(coords.get(i), coords.get(i+1));
-		}
-		if (horizontalDistance <= MIN_TURN_CONTROL_POINT_SEPARATION_METERS) {
-			coords.clear();
-			distance = 0.0;
-		}
-		
-		lane1.setTurningCoords(lane2.getID(), coords);
-		lane1.setTurningDist(lane2.getID(), distance);
+		return horizontalDist;
 	}
-	
-	// Set the neighboring links/zones
+
+	private double getHorizontalDistance(Coordinate c1, Coordinate c2) {
+		GeodeticCalculator calculator = new GeodeticCalculator(ContextCreator.getLaneGeography().getCRS());
+		calculator.setStartingGeographicPoint(c1.x, c1.y);
+		calculator.setDestinationGeographicPoint(c2.x, c2.y);
+		return calculator.getOrthodromicDistance();
+	}
+
+	/** Offset a geographic coordinate horizontally in meters, preserving its elevation. */
+	public Coordinate offsetCoordinate(Coordinate origin, double bearingDegrees, double meters) {
+		GeodeticCalculator calculator = this.distanceCalculators.get();
+		calculator.setStartingGeographicPoint(origin.x, origin.y);
+		calculator.setDirection(Math.IEEEremainder(bearingDegrees, 360.0), meters);
+		var point = calculator.getDestinationGeographicPoint();
+		return new Coordinate(point.getX(), point.getY(), origin.z);
+	}
+
+	public static double angle(Coordinate p0, Coordinate p1) {
+		double dx = p1.x - p0.x;
+		double dy = p1.y - p0.y;
+
+		return Math.atan2(dy, dx);
+	}
+
+	// --- Zone and road neighborhoods ---
+
 	public void setNeighboringGraph() {
 		ContextCreator.logger.info("Building neighboring graph.");
 		Geography<Road> roadGeography = ContextCreator.getRoadGeography();
@@ -330,11 +908,11 @@ public class CityContext extends ModelContext<Object> {
 		}
 		
 		int minNeighbors = Math.min(ContextCreator.getZoneContext().size() - 1, 8);
-		for (Zone z1 : ContextCreator.getZoneContext().getAll()) { 
+		for (Zone z1 : ContextCreator.getZoneContext().getAll()) {
 			// Set up neighboring zones
 			Point point = geomFac.createPoint(z1.getCoord());
 			double searchBuffer = GlobalVariables.SEARCHING_BUFFER; // initial threshold as 5 km
-			
+
 			while (z1.getNeighboringZoneSize() < minNeighbors) {
 				Geometry buffer = point.buffer(searchBuffer);
 				// 1. Gather the raw, unordered results
@@ -367,7 +945,7 @@ public class CityContext extends ModelContext<Object> {
 				for (Road r : roadGeography.getObjectsWithin(buffer.getEnvelopeInternal(), Road.class)) {
 					if(r.canBeOrigin()) {
 						dist = this.getDistance(z1.getCoord(), r.getStartCoord());
-						
+
 						if((dist < r.getDistToZone(false)) || (dist == r.getDistToZone(false) && (z1.getID() < r.getNeighboringZone(false)))) {
 							r.setNeighboringZone(z1.getID(),false);
 							r.setDistToZone(dist, false);
@@ -379,7 +957,7 @@ public class CityContext extends ModelContext<Object> {
 					}
 					if(r.canBeDest()) {
 						dist2 = this.getDistance(z1.getCoord(), r.getEndCoord());
-						
+
 						if((dist2 < r.getDistToZone(true)) || (dist2 == r.getDistToZone(true) && (z1.getID() < r.getNeighboringZone(true)))) {
 							r.setNeighboringZone(z1.getID(),true);
 							r.setDistToZone(dist2, true);
@@ -396,7 +974,7 @@ public class CityContext extends ModelContext<Object> {
 			z1.addNeighboringLink(z1.getClosestRoad(true), true);
 		}
 		
-		for (ChargingStation cs : ContextCreator.getChargingStationContext().getAll()) { 
+		for (ChargingStation cs : ContextCreator.getChargingStationContext().getAll()) {
 			// Set up neighboring roads
 			double searchBuffer = GlobalVariables.SEARCHING_BUFFER;
 			Point point = geomFac.createPoint(cs.getCoord());
@@ -423,7 +1001,7 @@ public class CityContext extends ModelContext<Object> {
 				searchBuffer = searchBuffer * 2;
 			}
 		}
-		
+
 		// Ensure every road has a neighboring zone.
 		// When no zones are loaded yet (fully dynamic scenario) the while loops are
 		// skipped so they cannot spin forever.  The coord→road lookup maps are still
@@ -456,7 +1034,7 @@ public class CityContext extends ModelContext<Object> {
 					}
 					searchBuffer = searchBuffer * 2;
 				}
-				
+
 				searchBuffer = GlobalVariables.SEARCHING_BUFFER;
 				while(r.getNeighboringZone(true) == 0) {
 					double dist2 = Double.MAX_VALUE;
@@ -504,7 +1082,7 @@ public class CityContext extends ModelContext<Object> {
 		if (!hasZones) {
 			createMetaZone(geomFac);
 		}
-		
+
 		// Save full cache
 	    ContextCreator.logger.info("Saving neighboring graph to cache.");
 		try {
@@ -512,7 +1090,7 @@ public class CityContext extends ModelContext<Object> {
 			cacheData.markCurrentSchemaVersion();
 
 	        for (Zone z : ContextCreator.getZoneContext().getAll()) {
-	        	if (z.getID() == 0) continue; // meta zone is a runtime placeholder; do not persist it
+				if (z.getID() == 0) continue; // meta zone is a runtime placeholder; do not persist it
 	            cacheData.saveZoneNeighbor(z.getID(), z.getNeighboringZones(), z.getNeighboringLinks(false), z.getNeighboringLinks(true), z.getClosestRoad(false), z.getClosestRoad(true));
 	        }
 	        for (Road r : ContextCreator.getRoadContext().getAll()) {
@@ -537,7 +1115,7 @@ public class CityContext extends ModelContext<Object> {
 	        ContextCreator.logger.warn("Failed to save cache.", e);
 	    }
 	}
-	
+
 	/**
 	 * Creates a meta zone with ID 0 that covers every road in the network.
 	 * Called when no real zones are configured so the simulation can still start
@@ -651,563 +1229,9 @@ public class CityContext extends ModelContext<Object> {
 		ContextCreator.logger.info("Road-zone assignments refreshed after meta zone removal.");
 	}
 
-	public double getDistance(Coordinate c1, Coordinate c2) {
-		GeodeticCalculator calculator = this.distanceCalculators.get();
-		calculator.setStartingGeographicPoint(c1.x, c1.y);
-		calculator.setDestinationGeographicPoint(c2.x, c2.y);
-		double horizontalDist = calculator.getOrthodromicDistance();
-		if (!Double.isNaN(c1.z) && !Double.isNaN(c2.z)) {
-			double dz = c2.z - c1.z;
-			return Math.sqrt(horizontalDist * horizontalDist + dz * dz);
-		}
-		return horizontalDist;
-	}
+	// --- Travel time refresh and routing weights ---
+	// Collect changed edge weights before applying them to the routing graph.
 
-	/** Offset a geographic coordinate horizontally in meters, preserving its elevation. */
-	public Coordinate offsetCoordinate(Coordinate origin, double bearingDegrees, double meters) {
-		GeodeticCalculator calculator = this.distanceCalculators.get();
-		calculator.setStartingGeographicPoint(origin.x, origin.y);
-		calculator.setDirection(Math.IEEEremainder(bearingDegrees, 360.0), meters);
-		var point = calculator.getDestinationGeographicPoint();
-		return new Coordinate(point.getX(), point.getY(), origin.z);
-	}
-	
-	public void buildRoadNetwork() {
-		Geography<Junction> junctionGeography = ContextCreator.getJunctionGeography();
-		JunctionContext junctionContext = ContextCreator.getJunctionContext();
-		GeometryFactory geomFac = new GeometryFactory();
-		
-		// Create a node pair for each physical road.
-		if (GlobalVariables.NETWORK_FILE.length() == 0) {
-			// Case 1: junction is not provided so we infer it from roads and lanes, shp case
-			for (Road road : ContextCreator.getRoadContext().getAll()) {
-				Coordinate c1 = road.getStartCoord();
-				Coordinate c2 = road.getEndCoord();
-				// Create Junctions from road coordinates and add them to the
-				// JunctionGeography (if they haven't been created already)
-				Junction junc1, junc2;
-				if (!junctionContext.contains(road.getUpStreamJunction())) {
-					junc1 = new Junction(road.getUpStreamJunction());
-					junc1.setCoord(c1);
-					junctionContext.put(road.getUpStreamJunction(), junc1);
-					Point p1 = geomFac.createPoint(c1);
-					junctionGeography.move(junc1, p1);
-				} else
-					junc1 = junctionContext.get(road.getUpStreamJunction());
-
-				if (!junctionContext.contains(road.getDownStreamJunction())) {
-					junc2 = new Junction(road.getDownStreamJunction());
-					junc2.setCoord(c2);
-					junctionContext.put(road.getDownStreamJunction(), junc2);
-					Point p2 = geomFac.createPoint(c2);
-					junctionGeography.move(junc2, p2);
-				} else
-					junc2 = junctionContext.get(road.getDownStreamJunction());
-				
-				// Tell the road object who its junctions are
-				road.setUpStreamJunction(junc1.getID());
-				road.setDownStreamJunction(junc2.getID());
-				
-				// Tell the junctions about their road
-				junc1.addDownStreamRoad(road.getID());
-				junc2.addUpStreamRoad(road.getID());
-				
-				Node node1, node2;
-				node1 = new Node(100*road.getID()+1);
-				node2 = new Node(100*road.getID()+2);
-				ContextCreator.getNodeContext().put(node1.getID(), node1);
-				ContextCreator.getNodeContext().put(node2.getID(), node2);
-				// Tell the node about their junction
-				node1.setJunction(junc1);
-				node2.setJunction(junc2);
-				
-				// Tell the node about their road
-				node1.setRoad(road);
-				node2.setRoad(road);
-				
-				road.setUpStreamNode(node1);
-				road.setDownStreamNode(node2);
-			}
-		} 
-		else {
-			// Case 2: junction is provided, SumoXML case
-			SumoXML sxml = SumoXML.getData(GlobalVariables.NETWORK_FILE);
-			reconcileRoadConnectivityWithRetainedLanes(
-					sxml.getRoadConnection(), sxml.getRoad());
-			for (Junction j : sxml.getJunction().values()) {
-				junctionContext.put(j.getID(), j);
-			}
-			for (Road r: ContextCreator.getRoadContext().getAll()) {
-				Node node1, node2;
-				node1 = new Node(10*r.getID()+(r.getID()>0?1:-1));
-				node2 = new Node(10*r.getID()+(r.getID()>0?2:-2));
-				ContextCreator.getNodeContext().put(node1.getID(), node1);
-				ContextCreator.getNodeContext().put(node2.getID(), node2);
-				// Tell the node about their road
-				node1.setRoad(r);
-				node2.setRoad(r);
-				// Tell road about their node
-				r.setUpStreamNode(node1);
-				r.setDownStreamNode(node2);
-			}
-			for (int jid: sxml.getRoadConnection().keySet()) {
-				Junction j = junctionContext.get(jid);
-				for (List<Integer> rc: sxml.getRoadConnection(jid)) {
-					Road r1 = ContextCreator.getRoadContext().get(rc.get(0));
-					Road r2 = ContextCreator.getRoadContext().get(rc.get(1));
-					// Tell the road about their junction
-					r1.setDownStreamJunction(jid);
-					r2.setUpStreamJunction(jid);
-					// Tell the junction about their road
-					j.addUpStreamRoad(r1.getID());
-					j.addDownStreamRoad(r2.getID());
-					// Tell the node about their junction
-					Node node1 = r1.getDownStreamNode();
-					Node node2 = r2.getUpStreamNode();
-					node1.setJunction(j);
-					node2.setJunction(j); 
-					// Set the signal
-					if(j.getControlType() == Junction.StaticSignal) {
-						if(sxml.getSignal().containsKey(r1.getID())) {
-							if(sxml.getSignal().get(r1.getID()).containsKey(r2.getID())) {
-								Signal s = sxml.getSignal().get(r1.getID()).get(r2.getID());
-								// Add the signal to SignalContext
-								ContextCreator.getSignalContext().put(s.getID(), s);
-								j.setSignal(r1.getID(), r2.getID(), s);
-								j.setDelay(r1.getID(), r2.getID(), s.getDelay());
-							}
-						}
-						
-					}
-				}
-		    }
-			
-		}
-		
-		this.initializeLaneDistance();
-			
-		for(Road road: ContextCreator.getRoadContext().getAll()) {
-			Node node1 = road.getUpStreamNode();
-			Node node2 = road.getDownStreamNode();
-			RoadEdge<Node> edge = new RoadEdge<>(node1, node2,
-					road.getLength() / road.getSpeedLimit());
-			
-			if (roadNetwork.addEdge(edge)) {
-				this.edgeRoadID_KeyEdge.put(edge, road.getID());
-				this.edgeIDEdge_KeyID.put(road.getID(), edge);
-				if (this.nodeIDRoad_KeyNodeID.containsKey(node1.getID())) {
-					this.nodeIDRoad_KeyNodeID.get(node1.getID()).put(node2.getID(), road);
-				} else {
-					HashMap<Integer, Road> tmp = new HashMap<Integer, Road>();
-					tmp.put(node2.getID(), road);
-					this.nodeIDRoad_KeyNodeID.put(node1.getID(), tmp);
-				}
-			} else {
-				ContextCreator.logger.error("buildRoadNetwork1: this edge that has just been created "
-						+ "already exists in the RoadNetwork!");
-			}
-		}
-		ContextCreator.logger.info("Junction initialized!");
-		
-		// Assign the lanes to each road (SUMO parse already attached lanes on Road objects)
-		for (Road road : ContextCreator.getRoadContext().getAll()) {
-			road.getLanes().clear();
-		}
-		for (Lane lane : ContextCreator.getLaneContext().getAll()) {
-			Road road = lane.getRoad();
-			road.addLane(lane);
-		}
-		for (Road r : ContextCreator.getRoadContext().getAll()) {
-			r.sortLanes();
-			origRoadID_RoadID.put(r.getOrigID(), r.getID());
-		}
-		
-		// Complete the lane connection
-		// 1. handle the case when road is connected but there is no lane connection (U turn)
-		// 2. handle upStreamLanes and calculate the turning curves
-		for (Road r1: ContextCreator.getRoadContext().getAll()) {
-			for (int r2ID: r1.getDownStreamRoads()) {
-				Road r2 = ContextCreator.getRoadContext().get(r2ID);
-				boolean flag = true;
-				for (Lane lane1: r1.getLanes()) {
-					for (int lane2ID: lane1.getDownStreamLanes()) {
-						Lane lane2 =  ContextCreator.getLaneContext().get(lane2ID);
-						if(lane2.getRoad() == r2) {
-							flag = false;
-							break;
-						}
-					}
-					if(!flag) break;
-				}
-				if(flag) {
-					r1.getLane(0).addDownStreamLane(r2.getLane(0).getID());
-				}
-			}
-		}
-		for (Lane lane1 : ContextCreator.getLaneContext().getAll()) {
-			for (int lane2ID: lane1.getDownStreamLanes()) {
-				Lane lane2 = ContextCreator.getLaneContext().get(lane2ID);
-				if(!lane2.getUpStreamLanes().contains(lane1.getID()))
-					lane2.addUpStreamLane(lane1.getID());
-				this.initializeLaneTurningCurves(lane1, lane2);
-			}
-		}
-		
-		if(GlobalVariables.NETWORK_FILE.contains("xml")) {
-			// SUMO XML
-			for (Junction j: junctionContext.getAll()) {
-				if(j.getControlType()!=Junction.StaticSignal) {
-					// Deduce the delay time for the stop sign and yield sign
-					ArrayList<Integer> roadTypes = new ArrayList<Integer>();
-					for(int r: j.getUpStreamRoads()) 
-						roadTypes.add(ContextCreator.getRoadContext().get(r).getRoadType());
-					for(int r: j.getDownStreamRoads()) 
-						roadTypes.add(ContextCreator.getRoadContext().get(r).getRoadType());
-					Collections.sort(roadTypes);
-					if (roadTypes.size() >= 2) {
-						if (j.getControlType() == Junction.Yield) {
-							for(int r1: j.getUpStreamRoads()) {
-								for (int r2: ContextCreator.getRoadContext().get(r1).getDownStreamRoads()) {
-									if(ContextCreator.getRoadContext().get(r1).getRoadType() == Road.Highway) {
-										j.setDelay(r1, r2, 0);
-									}
-									else {
-										j.setDelay(r1, r2, (int) Math.ceil(3/GlobalVariables.SIMULATION_STEP_SIZE));
-									}
-								}
-							}
-						} else if (j.getControlType() == Junction.StopSign) {
-							for(int r1: j.getUpStreamRoads()) {
-								for (int r2: ContextCreator.getRoadContext().get(r1).getDownStreamRoads()) {
-									j.setDelay(r1, r2, (int) Math.ceil(3/GlobalVariables.SIMULATION_STEP_SIZE));
-								}
-							}
-						}
-						else { // No control
-							for(int r1: j.getUpStreamRoads()) {
-								for (int r2: ContextCreator.getRoadContext().get(r1).getDownStreamRoads()) {
-									j.setDelay(r1, r2, 0);
-								}
-							}
-						}
-					}
-				}
-			}			
-		}
-		else {
-			for (Junction j: junctionContext.getAll()) {
-				// Deduce the traffic light from road types, used when no traffic light info provided
-				ArrayList<Integer> roadTypes = new ArrayList<Integer>();
-				for(int r: j.getUpStreamRoads()) 
-					roadTypes.add(ContextCreator.getRoadContext().get(r).getRoadType());
-				for(int r: j.getDownStreamRoads()) 
-					roadTypes.add(ContextCreator.getRoadContext().get(r).getRoadType());
-				Collections.sort(roadTypes);
-				
-				// Establish control & signal & delay (delay for travel time estimation)
-				if (roadTypes.size() >= 2) {
-					if ((roadTypes.get(0) == Road.Street)
-							&& (roadTypes.get(j.getUpStreamRoads().size() - 1) <= Road.Highway)) {
-						if (j.getUpStreamRoads().size() > 2) {
-							j.setControlType(Junction.StaticSignal);
-							int signalIndex=0;
-							int signalNumber=j.getUpStreamRoads().size();
-							for(int r1: j.getUpStreamRoads()) {
-								for (int r2: ContextCreator.getRoadContext().get(r1).getDownStreamRoads()) {
-									Signal signal = new Signal(ContextCreator.generateAgentID(), "-1", 
-											new ArrayList<Integer>(Arrays.asList(27,3,30*(signalNumber-1))), 
-													signalIndex*30); // -1 as the default control group
-									ContextCreator.getSignalContext().put(signal.getID(), signal);
-									j.setSignal(r1, r2, signal);
-									j.setDelay(r1, r2, signal.getDelay());
-								}
-								signalIndex++;
-							}
-						}
-						else {
-							j.setControlType(Junction.Yield);
-							for(int r1: j.getUpStreamRoads()) {
-								for (int r2: ContextCreator.getRoadContext().get(r1).getDownStreamRoads()) {
-									if(ContextCreator.getRoadContext().get(r1).getRoadType() == Road.Highway) {
-										j.setDelay(r1, r2, 0);
-									}
-									else {
-										j.setDelay(r1, r2, (int) Math.ceil(3/GlobalVariables.SIMULATION_STEP_SIZE));
-									}
-								}
-							}
-						}
-					} else if ((roadTypes.get(0) == Road.Street)
-							&& (roadTypes.get(j.getUpStreamRoads().size() - 1) == Road.Driveway)) {
-						j.setControlType(Junction.StopSign);
-						for(int r1: j.getUpStreamRoads()) {
-							for (int r2: ContextCreator.getRoadContext().get(r1).getDownStreamRoads()) {
-								j.setDelay(r1, r2, (int) Math.ceil(3/GlobalVariables.SIMULATION_STEP_SIZE));
-							}
-						}
-					}
-					else {
-						j.setControlType(Junction.NoControl);
-						for(int r1: j.getUpStreamRoads()) {
-							for (int r2: ContextCreator.getRoadContext().get(r1).getDownStreamRoads()) {
-								j.setDelay(r1, r2, 0);
-							}
-						}
-					}
-				}
-				
-			}
-		}
-
-		// Keep routing delay estimates separate from mandatory physical stops.
-		// In particular, yield and SUMO priority movements may proceed immediately
-		// when connector admission says the movement is safe.
-		for (Junction junction : junctionContext.getAll()) {
-			initializeJunctionMovementDelays(junction);
-		}
-		
-		// Add upstream roads
-		for (Road r : ContextCreator.getRoadContext().getAll()) {
-			for(int dsRoadID: r.getDownStreamRoads()) {
-				Road dsRoad = ContextCreator.getRoadContext().get(dsRoadID);
-				double angle1 = CityContext.angle(r.getStartCoord(), r.getEndCoord());
-				double angle2 = CityContext.angle(dsRoad.getStartCoord(), dsRoad.getEndCoord());
-				double angleDiff = angle2 - angle1;
-				while (angleDiff > Math.PI) angleDiff -= 2 * Math.PI;
-				while (angleDiff < -Math.PI) angleDiff += 2 * Math.PI;
-				int priority;
-				if (Math.abs(angleDiff) < Math.PI / 4) {
-					priority = 0; // straight
-				} else if (angleDiff > 0) {
-					priority = 2; // left turn
-				} else {
-					priority = 1; // right turn
-				}
-				dsRoad.addUpStreamRoad(r, priority);
-			}
-		}
-		
-		// Register the signal group
-		for(Signal signal: ContextCreator.getSignalContext().getAll()) {
-			ContextCreator.getSignalContext().registerSignal(signal.getGroupID(), signal);
-		}
-		
-		ContextCreator.logger.info("Signal initialized!");
-		
-		// Establish edges
-		for (Junction j: junctionContext.getAll()) {
-			for(int r1: j.getDelay().keySet()) {
-				for(int r2: j.getDelay().get(r1).keySet()) {
-					Node node1 = ContextCreator.getRoadContext().get(r1).getDownStreamNode();
-					Node node2 = ContextCreator.getRoadContext().get(r2).getUpStreamNode();
-					RoadEdge<Node> edge = new RoadEdge<>(node1, node2, j.getDelay(r1, r2));
-					if (roadNetwork.addEdge(edge)) {
-						this.edgeRoadID_KeyEdge.put(edge, -1); // negative value to signal this is not a road
-					} else {
-						ContextCreator.logger
-								.error("buildRoadNetwork2: this edge that has just been created "
-										+ "already exists in the RoadNetwork!");
-					}
-				}
-			}
-		}
-		
-		// Mark deadend roads
-		markInvalidOrigins();
-		markInvalidDestinations();
-		ContextCreator.getRoadContext().rebuildConnectorTopology();
-		
-		ContextCreator.logger.info("City initialized!");
-	}
-	
-	
-	/**
-	 * Rebuild road adjacency from retained lane transitions before constructing
-	 * SUMO movement edges. Parsed road movements unsupported by lane topology
-	 * are removed from both routing authorities.
-	 */
-	static int reconcileRoadConnectivityWithRetainedLanes(
-			Map<Integer, List<List<Integer>>> roadConnections,
-			Map<Integer, Road> retainedRoads) {
-		if (roadConnections == null || retainedRoads == null) return 0;
-
-		// Remove parser-populated adjacency first so no unsupported or stale road
-		// movement can survive independently of the retained lane topology.
-		for (Road road : retainedRoads.values()) {
-			if (road == null) continue;
-			for (Integer downstreamRoadID
-					: new ArrayList<Integer>(road.getDownStreamRoads())) {
-				if (downstreamRoadID != null) {
-					road.removeDownStreamRoad(downstreamRoadID.intValue());
-				}
-			}
-		}
-
-		int removedMovements = 0;
-		for (List<List<Integer>> junctionMovements : roadConnections.values()) {
-			if (junctionMovements == null) continue;
-			for (int i = junctionMovements.size() - 1; i >= 0; i--) {
-				List<Integer> movement = junctionMovements.get(i);
-				Road sourceRoad = movement == null || movement.size() < 2
-						? null : retainedRoads.get(movement.get(0));
-				Road targetRoad = movement == null || movement.size() < 2
-						? null : retainedRoads.get(movement.get(1));
-				if (!hasRetainedLaneTransition(sourceRoad, targetRoad)) {
-					junctionMovements.remove(i);
-					removedMovements++;
-					continue;
-				}
-				sourceRoad.addDownStreamRoad(targetRoad.getID());
-			}
-		}
-		return removedMovements;
-	}
-
-	private static boolean hasRetainedLaneTransition(
-			Road sourceRoad, Road targetRoad) {
-		if (sourceRoad == null || targetRoad == null) return false;
-		for (Lane sourceLane : sourceRoad.getLanes()) {
-			if (sourceLane == null) continue;
-			for (Integer downstreamLaneID : sourceLane.getDownStreamLanes()) {
-				if (downstreamLaneID == null) continue;
-				for (Lane targetLane : targetRoad.getLanes()) {
-					if (targetLane != null
-							&& targetLane.getID() == downstreamLaneID.intValue()) {
-						return true;
-					}
-				}
-			}
-		}
-		return false;
-	}
-
-	/**
-	 * Marks roads in dead-end branches from which a vehicle cannot reach an exit.
-	 */
-	public void markInvalidOrigins() {
-	    // 1. Initialize a worklist for propagation.
-	    Queue<Road> worklist = new LinkedList<>();
-
-	    // 2. First pass: classify physical departure geometry independently,
-	    // then find terminal dead-end roads. A bad insertion shape can prevent a
-	    // trip from starting here, but it must not change graph reachability.
-	    for (Road r : ContextCreator.getRoadContext().getAll()) {
-	        r.setHasUsableDepartureGeometry(hasUsableDepartureLaneGeometry(r));
-	        if (r.getDownStreamRoads().isEmpty()) {
-	            r.setCanBeOrigin(false);
-	            worklist.add(r);
-	        } else {
-	            // Assume valid until proven otherwise
-	            r.setCanBeOrigin(true); 
-	        }
-	    }
-
-	    // 3. Propagate the "invalid origin" status backward through the graph.
-	    while (!worklist.isEmpty()) {
-	        Road currentRoad = worklist.poll();
-
-	        // Find all roads that lead to the start of our current dead-end road.
-	        int upStreamJunctionId = currentRoad.getUpStreamJunction();
-	        Junction upstreamJunction = ContextCreator.getJunctionContext().get(upStreamJunctionId);
-	        if (upstreamJunction == null) {
-	            // Source-edge and partially connected map records have no registered
-	            // upstream junction, so there are no predecessors to invalidate.
-	            continue;
-	        }
-	        for (int predecessorId : upstreamJunction.getUpStreamRoads()) {
-	            Road predecessorRoad = ContextCreator.getRoadContext().get(predecessorId);
-	            if (predecessorRoad == null) continue;
-
-	            // If this predecessor was previously considered valid, check it now.
-	            if (predecessorRoad.canBeOrigin()) {
-	                boolean hasValidExit = false;
-	                // Check if ALL of its downstream paths are now invalid.
-	                for (int successorId : predecessorRoad.getDownStreamRoads()) {
-	                    Road successorRoad = ContextCreator.getRoadContext().get(successorId);
-	                    if (successorRoad != null && successorRoad.canBeOrigin()) {
-	                        hasValidExit = true;
-	                        break; // Found a valid exit, so the predecessor is fine.
-	                    }
-	                }
-
-	                // If all exits from the predecessor lead to invalid origins...
-	                if (!hasValidExit) {
-	                    predecessorRoad.setCanBeOrigin(false); // ...then it's also an invalid origin.
-	                    worklist.add(predecessorRoad);      // Add it to the list to propagate further backward.
-	                }
-	            }
-	        }
-	    }
-	}
-
-	private boolean hasUsableDepartureLaneGeometry(Road road) {
-		for (Lane lane : road.getLanes()) {
-			if (lane.isDepartureGeometryUsable()
-					&& Double.isFinite(lane.getGeometricLength())
-					&& lane.getGeometricLength() > 0.001
-					&& Double.isFinite(lane.getLength()) && lane.getLength() > 0.001
-					&& !lane.getDownStreamLanes().isEmpty()) {
-				return true;
-			}
-		}
-		return false;
-	}
-
-
-	/**
-	 * Marks all roads that can only be reached from a "source" node.
-	 * A vehicle trying to travel to such a road may not find a valid path into the branch.
-	 */
-	public void markInvalidDestinations() {
-	    // 1. Initialize a worklist for propagation.
-	    Queue<Road> worklist = new LinkedList<>();
-
-	    // 2. First pass: Find all "source" roads (no roads leading to them).
-	    // These are the initial roads that cannot be destinations.
-	    for (Road r : ContextCreator.getRoadContext().getAll()) {
-	        Junction upstreamJunction = ContextCreator.getJunctionContext().get(r.getUpStreamJunction());
-	        if (upstreamJunction == null || upstreamJunction.getUpStreamRoads().isEmpty()) {
-	            r.setCanBeDest(false);
-	            worklist.add(r);
-	        } else {
-	            // Assume valid until proven otherwise
-	            r.setCanBeDest(true);
-	        }
-	    }
-
-	    // 3. Propagate the "invalid destination" status forward through the graph.
-	    while (!worklist.isEmpty()) {
-	        Road currentRoad = worklist.poll();
-
-	        // Find all roads that come after our current invalid road.
-	        for (int successorId : currentRoad.getDownStreamRoads()) {
-	            Road successorRoad = ContextCreator.getRoadContext().get(successorId);
-
-	            // If this successor was previously considered valid, check it now.
-	            if (successorRoad.canBeDest()) {
-	                boolean hasValidEntry = false;
-	                // Check if ALL of its upstream paths are now invalid.
-	                int upJunctionId = successorRoad.getUpStreamJunction();
-	                for (int predecessorId : ContextCreator.getJunctionContext().get(upJunctionId).getUpStreamRoads()) {
-	                    if (ContextCreator.getRoadContext().get(predecessorId).canBeDest()) {
-	                        hasValidEntry = true;
-	                        break; // Found a valid entry path, so the successor is fine.
-	                    }
-	                }
-	                
-	                // If all entry paths to the successor are invalid...
-	                if (!hasValidEntry) {
-	                    successorRoad.setCanBeDest(false); // ...then it's also an invalid destination.
-	                    worklist.add(successorRoad);    // Add it to the list to propagate further forward.
-	                }
-	            }
-	        }
-	    }
-	}
-
-	
-
-	// Update node based routing
 	public void modifyRoadNetwork() {
 		// At beginning, initialize route object
 		if (!this.networkInitialized) {
@@ -1373,6 +1397,8 @@ public class CityContext extends ModelContext<Object> {
 				ContextCreator.getRoadContext().getAll());
 	}
 
+	// --- Adding roads, nodes and lane connections ---
+
 	public void registerAddedRoad(Road road, List<Road> upstreamRoads, List<Road> downstreamRoads,
 			Integer upstreamJunctionControlType, Integer downstreamJunctionControlType) {
 		if (road == null) return;
@@ -1519,6 +1545,25 @@ public class CityContext extends ModelContext<Object> {
 		connectLanes(fromRoad, toRoad);
 	}
 
+	private void connectLanes(Road fromRoad, Road toRoad) {
+		int laneCount = Math.min(fromRoad.getLanes().size(), toRoad.getLanes().size());
+		for (int i = 0; i < laneCount; i++) {
+			Lane fromLane = fromRoad.getLane(i);
+			Lane toLane = toRoad.getLane(i);
+			if (!fromLane.getDownStreamLanes().contains(toLane.getID())) {
+				fromLane.addDownStreamLane(toLane.getID());
+			}
+			if (!toLane.getUpStreamLanes().contains(fromLane.getID())) {
+				toLane.addUpStreamLane(fromLane.getID());
+			}
+			if (fromLane.getCoords().size() >= 2 && toLane.getCoords().size() >= 2) {
+				this.initializeLaneTurningCurves(fromLane, toLane);
+			}
+		}
+	}
+
+	// --- Turn priority, control delays and transition edges ---
+
 	private int turningPriority(Road fromRoad, Road toRoad) {
 		double angle1 = CityContext.angle(fromRoad.getStartCoord(), fromRoad.getEndCoord());
 		double angle2 = CityContext.angle(toRoad.getStartCoord(), toRoad.getEndCoord());
@@ -1582,22 +1627,7 @@ public class CityContext extends ModelContext<Object> {
 		this.edgeRoadID_KeyEdge.put(edge, -1);
 	}
 
-	private void connectLanes(Road fromRoad, Road toRoad) {
-		int laneCount = Math.min(fromRoad.getLanes().size(), toRoad.getLanes().size());
-		for (int i = 0; i < laneCount; i++) {
-			Lane fromLane = fromRoad.getLane(i);
-			Lane toLane = toRoad.getLane(i);
-			if (!fromLane.getDownStreamLanes().contains(toLane.getID())) {
-				fromLane.addDownStreamLane(toLane.getID());
-			}
-			if (!toLane.getUpStreamLanes().contains(fromLane.getID())) {
-				toLane.addUpStreamLane(fromLane.getID());
-			}
-			if (fromLane.getCoords().size() >= 2 && toLane.getCoords().size() >= 2) {
-				this.initializeLaneTurningCurves(fromLane, toLane);
-			}
-		}
-	}
+	// --- Road removal ---
 
 	public void removeRoadReferences(Road road) {
 		if (road == null) return;
@@ -1639,120 +1669,21 @@ public class CityContext extends ModelContext<Object> {
 		roadNetwork.removeVertex(node);
 	}
 
-	public void clearRoadLookupCaches() {
-		this.coordOrigRoad_KeyCoord.clear();
-		this.coordDestRoad_KeyCoord.clear();
+	// --- Road lookup and coordinate caches ---
+
+	public Road findRoadWithOrigID(String origID) {
+		Integer roadID = this.origRoadID_RoadID.get(origID);
+		return roadID == null ? null : ContextCreator.getRoadContext().get(roadID);
 	}
 
 	public int getRoadIDFromEdge(RoadEdge<Node> edge) {
 		return this.edgeRoadID_KeyEdge.get(edge);
 	}
 
-	// Swap between L2 and DCFC when the network has none of the requested type; -1 when neither exists.
-	private static int availableChargerType(int chargerType) {
-		var stations = ContextCreator.getChargingStationContext();
-		if (stations.hasCharger(chargerType)) return chargerType;
-		int other = chargerType == ChargingStation.L2 ? ChargingStation.L3
-				: chargerType == ChargingStation.L3 ? ChargingStation.L2 : -1;
-		return other >= 0 && stations.hasCharger(other) ? other : -1;
+	public Road findRoadAtCoordinates(Coordinate coord, boolean toDest) throws NullPointerException {
+		return findRoadAtCoordinates(coord, toDest, null);
 	}
 
-	// Return the cheapest charging station, no matter whether they are full or not
-	public ChargingStation findCheapestChargingStation(Coordinate coord, int chargerType) {
-		chargerType = availableChargerType(chargerType);
-		if (chargerType < 0) return null;
-		GeometryFactory geomFac = new GeometryFactory();
-		Geography<ChargingStation> csGeography = ContextCreator.getChargingStationGeography();
-		// Use a buffer for efficiency
-		Point point = geomFac.createPoint(coord);
-		double searchBuffer = 5 * GlobalVariables.SEARCHING_BUFFER; // Beyond this range is considered unreachable
-		Geometry buffer = point.buffer(searchBuffer);
-		ChargingStation cheapestChargingStation = findChargingStationIn(
-				csGeography.getObjectsWithin(buffer.getEnvelopeInternal(), ChargingStation.class),
-				coord, chargerType, true, true);
-		if (cheapestChargingStation == null) {
-			cheapestChargingStation = findChargingStationIn(
-					ContextCreator.getChargingStationContext().getAll(), coord, chargerType, true, true);
-		}
-		return cheapestChargingStation;
-	}
-
-	// Return the closest charging station which has available chargers with specified charger type from the current location
-	public ChargingStation findNearestChargingStation(Coordinate coord, int chargerType) {
-		chargerType = availableChargerType(chargerType);
-		if (chargerType < 0) return null;
-		GeometryFactory geomFac = new GeometryFactory();
-		Geography<ChargingStation> csGeography = ContextCreator.getChargingStationGeography();
-		// Use a buffer for efficiency
-		Point point = geomFac.createPoint(coord);
-		double searchBuffer = GlobalVariables.SEARCHING_BUFFER;
-		Geometry buffer = point.buffer(searchBuffer);
-		ChargingStation nearestChargingStation = null;
-		int num_tried = 0;
-		while (nearestChargingStation == null && num_tried < 5) {
-			nearestChargingStation = findChargingStationIn(
-					csGeography.getObjectsWithin(buffer.getEnvelopeInternal(), ChargingStation.class),
-					coord, chargerType, true, false);
-			num_tried += 1;
-			searchBuffer *= 2;
-			buffer = point.buffer(searchBuffer);
-		}
-		
-		if (nearestChargingStation == null) {
-			nearestChargingStation = findChargingStationIn(
-					ContextCreator.getChargingStationContext().getAll(), coord, chargerType, true, false);
-		}
-		if (nearestChargingStation == null) { // Cannot find instant available charger, go the closest one and wait there
-			nearestChargingStation = findChargingStationIn(
-					ContextCreator.getChargingStationContext().getAll(), coord, chargerType, false, false);
-		}
-		if (nearestChargingStation == null) {
-			ContextCreator.logger.error(
-					"CityContext: findNearestChargingStation (Coordinate coord): ERROR: couldn't find a charging station at these coordinates:\n\t"
-							+ coord.toString());
-		}
-		return nearestChargingStation;
-	}
-
-	/** The cheapest usable station if prices count, otherwise the nearest. Distance settles equal prices, then the lower ID. */
-	private ChargingStation findChargingStationIn(Iterable<ChargingStation> chargingStations, Coordinate coord,
-			int chargerType, boolean requireCapacity, boolean pricesCount) {
-		ChargingStation best = null;
-		double minPrice = Double.MAX_VALUE;
-		double minDist = Double.MAX_VALUE;
-		for (ChargingStation cs : sortedChargingStations(chargingStations)) {
-			if (!isUsableChargingStation(cs, chargerType, requireCapacity)) continue;
-			double thisPrice = pricesCount ? cs.getPrice(chargerType) : 0.0;
-			double thisDist = this.getDistance(coord, cs.getCoord());
-			if (Double.isNaN(thisDist) || Double.isInfinite(thisDist)) continue;
-			if (best == null || thisPrice < minPrice || (thisPrice == minPrice && thisDist < minDist)) {
-				minPrice = thisPrice;
-				minDist = thisDist;
-				best = cs;
-			}
-		}
-		return best;
-	}
-
-	private List<ChargingStation> sortedChargingStations(Iterable<ChargingStation> chargingStations) {
-		List<ChargingStation> orderedChargingStations = new ArrayList<ChargingStation>();
-		if (chargingStations == null) return orderedChargingStations;
-		for (ChargingStation cs : chargingStations) {
-			if (cs != null) {
-				orderedChargingStations.add(cs);
-			}
-		}
-		orderedChargingStations.sort((a, b) -> Integer.compare(a.getID(), b.getID()));
-		return orderedChargingStations;
-	}
-
-	private boolean isUsableChargingStation(ChargingStation cs, int chargerType, boolean requireCapacity) {
-		if (cs == null || cs.getCoord() == null || cs.getClosestRoad(true) == null) return false;
-		if (cs.numCharger(chargerType) <= 0) return false;
-		return !requireCapacity || cs.capacity(chargerType) > 0;
-	}
-	
-	// Returns the closest road from the currentLocation 
 	public Road findRoadAtCoordinates(Coordinate coord, boolean toDest, Road excludedRoad) throws NullPointerException {
 		if (coord == null) {
 			throw new NullPointerException("CityContext: findRoadAtCoordinates: ERROR: the input coordinate is null");
@@ -1839,22 +1770,115 @@ public class CityContext extends ModelContext<Object> {
 			}
 		}
 	}
-	
-	// Returns the closest road from the currentLocation 
-	public Road findRoadAtCoordinates(Coordinate coord, boolean toDest) throws NullPointerException {
-		return findRoadAtCoordinates(coord, toDest, null);
+
+	public void clearRoadLookupCaches() {
+		this.coordOrigRoad_KeyCoord.clear();
+		this.coordDestRoad_KeyCoord.clear();
 	}
 
-	public Road findRoadWithOrigID(String origID) {
-		Integer roadID = this.origRoadID_RoadID.get(origID);
-		return roadID == null ? null : ContextCreator.getRoadContext().get(roadID);
+	// --- Charging station search ---
+
+	/** Choose the cheapest station with available capacity nearby, widening the search if needed. */
+	public ChargingStation findCheapestChargingStation(Coordinate coord, int chargerType) {
+		chargerType = availableChargerType(chargerType);
+		if (chargerType < 0) return null;
+		GeometryFactory geomFac = new GeometryFactory();
+		Geography<ChargingStation> csGeography = ContextCreator.getChargingStationGeography();
+		// Use a buffer for efficiency
+		Point point = geomFac.createPoint(coord);
+		double searchBuffer = 5 * GlobalVariables.SEARCHING_BUFFER; // Beyond this range is considered unreachable
+		Geometry buffer = point.buffer(searchBuffer);
+		ChargingStation cheapestChargingStation = findChargingStationIn(
+				csGeography.getObjectsWithin(buffer.getEnvelopeInternal(), ChargingStation.class),
+				coord, chargerType, true, true);
+		if (cheapestChargingStation == null) {
+			cheapestChargingStation = findChargingStationIn(
+					ContextCreator.getChargingStationContext().getAll(), coord, chargerType, true, true);
+		}
+		return cheapestChargingStation;
 	}
 
-	public static double angle(Coordinate p0, Coordinate p1) {
-		double dx = p1.x - p0.x;
-		double dy = p1.y - p0.y;
+	/** Find a nearby free charger of the selected type, falling back to a station with a wait. */
+	public ChargingStation findNearestChargingStation(Coordinate coord, int chargerType) {
+		chargerType = availableChargerType(chargerType);
+		if (chargerType < 0) return null;
+		GeometryFactory geomFac = new GeometryFactory();
+		Geography<ChargingStation> csGeography = ContextCreator.getChargingStationGeography();
+		// Use a buffer for efficiency
+		Point point = geomFac.createPoint(coord);
+		double searchBuffer = GlobalVariables.SEARCHING_BUFFER;
+		Geometry buffer = point.buffer(searchBuffer);
+		ChargingStation nearestChargingStation = null;
+		int num_tried = 0;
+		while (nearestChargingStation == null && num_tried < 5) {
+			nearestChargingStation = findChargingStationIn(
+					csGeography.getObjectsWithin(buffer.getEnvelopeInternal(), ChargingStation.class),
+					coord, chargerType, true, false);
+			num_tried += 1;
+			searchBuffer *= 2;
+			buffer = point.buffer(searchBuffer);
+		}
 
-		return Math.atan2(dy, dx);
+		if (nearestChargingStation == null) {
+			nearestChargingStation = findChargingStationIn(
+					ContextCreator.getChargingStationContext().getAll(), coord, chargerType, true, false);
+		}
+		if (nearestChargingStation == null) { // Cannot find instant available charger, go the closest one and wait there
+			nearestChargingStation = findChargingStationIn(
+					ContextCreator.getChargingStationContext().getAll(), coord, chargerType, false, false);
+		}
+		if (nearestChargingStation == null) {
+			ContextCreator.logger.error(
+					"CityContext: findNearestChargingStation (Coordinate coord): ERROR: couldn't find a charging station at these coordinates:\n\t"
+							+ coord.toString());
+		}
+		return nearestChargingStation;
 	}
 
+	// Fall back to the other car charger type only if the requested type is absent network-wide.
+	private static int availableChargerType(int chargerType) {
+		var stations = ContextCreator.getChargingStationContext();
+		if (stations.hasCharger(chargerType)) return chargerType;
+		int other = chargerType == ChargingStation.L2 ? ChargingStation.L3
+				: chargerType == ChargingStation.L3 ? ChargingStation.L2 : -1;
+		return other >= 0 && stations.hasCharger(other) ? other : -1;
+	}
+
+	/** The cheapest usable station if prices count, otherwise the nearest. Distance settles equal prices, then the lower ID. */
+	private ChargingStation findChargingStationIn(Iterable<ChargingStation> chargingStations, Coordinate coord,
+			int chargerType, boolean requireCapacity, boolean pricesCount) {
+		ChargingStation best = null;
+		double minPrice = Double.MAX_VALUE;
+		double minDist = Double.MAX_VALUE;
+		for (ChargingStation cs : sortedChargingStations(chargingStations)) {
+			if (!isUsableChargingStation(cs, chargerType, requireCapacity)) continue;
+			double thisPrice = pricesCount ? cs.getPrice(chargerType) : 0.0;
+			double thisDist = this.getDistance(coord, cs.getCoord());
+			if (Double.isNaN(thisDist) || Double.isInfinite(thisDist)) continue;
+			if (best == null || thisPrice < minPrice || (thisPrice == minPrice && thisDist < minDist)) {
+				minPrice = thisPrice;
+				minDist = thisDist;
+				best = cs;
+			}
+		}
+		return best;
+	}
+
+	private List<ChargingStation> sortedChargingStations(Iterable<ChargingStation> chargingStations) {
+		List<ChargingStation> orderedChargingStations = new ArrayList<ChargingStation>();
+		if (chargingStations == null) return orderedChargingStations;
+		for (ChargingStation cs : chargingStations) {
+			if (cs != null) {
+				orderedChargingStations.add(cs);
+			}
+		}
+		orderedChargingStations.sort((a, b) -> Integer.compare(a.getID(), b.getID()));
+		return orderedChargingStations;
+	}
+
+	private boolean isUsableChargingStation(ChargingStation cs, int chargerType, boolean requireCapacity) {
+		if (cs == null || cs.getCoord() == null || cs.getClosestRoad(true) == null) return false;
+		if (cs.numCharger(chargerType) <= 0) return false;
+		return !requireCapacity || cs.capacity(chargerType) > 0;
+	}
 }

@@ -34,8 +34,6 @@ import mets_r.mobility.Vehicle;
  * web-interface/visualization. Each JSON file consists of two entries for two
  * ticksnaphots. Each ticksnapshot starts with the tick and consists of a list
  * of lists to stores entries for different vehicle snapshots.
- * 
- * @author Christopher Thompson, Hemant Gehlot
   **/
 
 public class JsonOutputWriter implements DataConsumer {

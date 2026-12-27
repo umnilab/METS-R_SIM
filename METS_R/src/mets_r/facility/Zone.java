@@ -1,13 +1,5 @@
 package mets_r.facility;
 
-/**
- * Demand zone/Bus stop
- * Each zone has two queues of passengers, one for buses and one for taxis
- * Any problem please contact lei67@purdue.edu
- * 
- * @author: Zengixang Lei
- **/
-
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedList;
@@ -37,50 +29,64 @@ import mets_r.mobility.Request;
 import mets_r.mobility.Vehicle;
 import mets_r.routing.RouteContext;
 
+/**
+ * A demand zone or bus stop that generates trips and tracks waiting passengers and vehicle supply.
+ * Shared taxi requests are grouped by destination for dispatch.
+ */
 public class Zone {
-	/* Constants */
-	public final static int ZONE = 0;
-	public final static int HUB = 1;
-	
-	/* Private variables */
+	// --- Constants ---
+
+	public static final int ZONE = 0;
+	public static final int HUB = 1;
+
+	// --- Private fields ---
+
 	private int zoneType; // 0 for normal zone, 1 for hub
 	private int capacity; // total parking spaces; -1 means unlimited
 	private int cachedCapacity; // snapshot for deterministic parallel reads
 	private int nRequestForTaxi; // number of requests for Taxi
 	private int nRequestForBus; // number of requests for Bus
 	private AtomicInteger parkingVehicleStock; // number of parking vehicles at this zone
+
 	private int publicTripTimeIndex = -1;
 	private int privateTripTimeIndex = 0;
+
+	// Current and pending hourly mode choices
 	private int modeSplitCacheHour = -1;
 	private long modeSplitAccessEpoch = Long.MIN_VALUE;
 	private Map<Integer, ModeSplitChoice> modeSplitCache;
 	private int pendingModeSplitCacheHour = -1;
 	private Map<Integer, ModeSplitChoice> pendingModeSplitCache;
 	private ModeSplitRouteCostCache activeModeSplitRouteCostCache;
-	
-	// For vehicle repositioning
+
+	// Supply and demand for repositioning
 	private int lastDemandUpdateHour = -1; // the last time for updating the demand generation rate
 	private double futureDemand; // demand in the near future
 	private AtomicInteger futureSupply; // supply in the near future
 	private double vehicleSurplus;
 	private double vehicleDeficiency;
-	
-	// For multi-thread mode
+
+	// Cross-thread transfers waiting for the zone to drain them.
 	private ConcurrentLinkedQueue<Request> toAddRequestForTaxi; // demand from integrated services
 	private ConcurrentLinkedQueue<Request> toAddRequestForBus; // demand from integrated services
-	
-	/* Protected variables */
+
+	// --- Protected fields ---
+
 	protected int ID;
 	protected Coordinate coord;
-	protected Random rand; // Random seed for things other than demand generation
-	protected Random rand_demand_only; // Random seed only for demand generation
-	protected Random rand_diffusion_only; // Random seed only for demand generation
-	protected Random rand_mode_only; // Random seed only for demand generation
-	protected Random rand_share_only; // Random seed only for demand generation
-	protected Random rand_relocate_only; // Random seed only for demand generation
+
+	// Independent random streams for demand, mode choice, sharing and relocation
+	protected Random rand;
+	protected Random rand_demand_only;
+	protected Random rand_diffusion_only;
+	protected Random rand_mode_only;
+	protected Random rand_share_only;
+	protected Random rand_relocate_only;
+
 	protected Queue<Request> requestInQueueForTaxi; // Nonsharable passenger queue for taxis
 	protected Map<Integer, Queue<Request>> sharableRequestForTaxi; // Shareable passenger for taxis
 	protected Queue<Request> requestInQueueForBus; // Passenger queue for bus
+
 	protected List<Integer> neighboringZones; // Sorted neighboring Zone from the closest to the farthest
 	protected Integer closestDepartureRoad; // Exit of the facility
 	protected Integer closestArrivalRoad; // Entrance of the facility
@@ -88,47 +94,61 @@ public class Zone {
 	protected List<Integer> neighboringArrivalLinks; // Surrounding links for vehicle to choose within the destination zone
 	protected double distToDepartureRoad;
 	protected double distToArrivalRoad;
-	
-	/* Public variables */
-	// For mode choice
+
+	// --- Public fields ---
+
+	// Bus routes available for mode choice
 	public ConcurrentHashMap<Integer, List<Integer>> traversingBusRoutes;
-	
-	// Service metrics
+
+	// Generated requests and private trips
 	public int numberOfGeneratedTaxiRequest;
 	public int numberOfGeneratedBusRequest;
 	public int numberOfGeneratedPrivateEVTrip;
 	public int numberOfGeneratedPrivateGVTrip;
 	public int arrivedPrivateEVTrip;
 	public int arrivedPrivateGVTrip;
+
 	// Legacy "pickup" counters are updated when requests are matched/assigned.
 	public int taxiPickupRequest;
 	public int busPickupRequest;
 	public int taxiPickupPassengers;
 	public int busPickupPassengers;
+
 	// Actual pickup counters are updated when passengers board a taxi or bus.
 	public int taxiPickedUpRequest;
 	public int busPickedUpRequest;
 	public int taxiPickedUpPassengers;
 	public int busPickedUpPassengers;
+
+	// Completed service
 	public int taxiServedRequest;
 	public int busServedRequest;
 	public int taxiServedPassengers;
 	public int busServedPassengers;
+
+	// Abandoned requests and passengers
 	public int numberOfLeavedTaxiRequest;
 	public int numberOfLeavedBusRequest;
+
 	/** Sum of {@link Request#getNumPeople()} for taxi requests that abandoned queues (shareable + main). */
 	public int numberOfLeavedTaxiPassengers;
+
 	/** Sum of {@link Request#getNumPeople()} for bus requests that abandoned queues. */
 	public int numberOfLeavedBusPassengers;
+
 	public int numberOfRelocatedVehicles;
-	public int taxiServedPassWaitingTime; // Waiting time of served Passengers
+
+	// Waiting time by service outcome
+	public int taxiServedPassWaitingTime;
 	public int busServedPassWaitingTime;
-	public int taxiLeavedPassWaitingTime; // Waiting time of served Passengers
+	public int taxiLeavedPassWaitingTime;
 	public int busLeavedPassWaitingTime;
+
 	public int taxiParkingTime;
 	public int taxiCruisingTime;
-	
-    // Constructor
+
+	// --- Construction and location ---
+
 	public Zone(int ID, int capacity, int type) {
 		rand = new Random(GlobalVariables.RandomGenerator.nextInt());
 		rand_demand_only = new Random(rand.nextInt());
@@ -163,23 +183,26 @@ public class Zone {
 		this.vehicleDeficiency = 0.0;
 		this.traversingBusRoutes = new ConcurrentHashMap<Integer, List<Integer>>();
 	}
-	
+
+	public int getID() {
+		return ID;
+	}
+
+	public int getZoneType() {
+		return this.zoneType;
+	}
+
 	public Coordinate getCoord() {
 		return this.coord;
 	}
-	
+
 	public void setCoord(Coordinate coord) {
 		this.coord = coord;
 	}
-	
-	public double getVehicleSurplus() {
-		return this.vehicleSurplus;
-	}
-	
-	public double getVehicleDeficiency() {
-		return this.vehicleDeficiency;
-	}
-	
+
+	// --- Simulation tick ---
+	// Part 1 admits transfers, serves requests and generates trips. Part 2 ages queues and updates supply.
+
 	public void stepPart1() {
 		try {
 			stepPart1Unsafe();
@@ -218,7 +241,7 @@ public class Zone {
 		// Handle public vehicle requests
 		this.generatePassenger();
 	}
-	
+
 	public void stepPart2() {
 		try {
 			stepPart2Unsafe();
@@ -242,8 +265,9 @@ public class Zone {
 		// Happens at time step t + 1 when other things are settled
 		this.updateSupplyStates();
 	}
-	
-	// Generate EV/GV trips
+
+	// --- Private vehicle trips ---
+
 	protected void generatePrivateEVTrip() {
 		// Loop over private trip demand
 		for (Entry<Integer, Integer> oneTrip: ContextCreator.travel_demand.getPrivateEVTravelDemand(privateTripTimeIndex, ID).entrySet()) {
@@ -315,7 +339,24 @@ public class Zone {
 			}
 		}
 	}
-	
+
+	private double getPrivateEVRouteDistance(int originRoadID, int destinationRoadID) {
+		Road originRoad = ContextCreator.getRoadContext().get(originRoadID);
+		Road destinationRoad = ContextCreator.getRoadContext().get(destinationRoadID);
+		if (originRoad == null || destinationRoad == null) {
+			return Double.POSITIVE_INFINITY;
+		}
+		List<Road> path = RouteContext.shortestPathRoute(originRoad, destinationRoad, this.rand, LaneAccessControl.PRIVATE_EV);
+		if (path == null || path.isEmpty()) {
+			return Double.POSITIVE_INFINITY;
+		}
+		double distance = 0.0;
+		for (Road road : path) {
+			if (road != null) distance += road.getLength();
+		}
+		return Double.isFinite(distance) ? distance : Double.POSITIVE_INFINITY;
+	}
+
 	protected void generatePrivateGVTrip() {
 		for (Entry<Integer, Integer> oneTrip: ContextCreator.travel_demand.getPrivateGVTravelDemand(privateTripTimeIndex, ID).entrySet()) {
 			Vehicle v = ContextCreator.getVehicleContext().getPrivateGV(oneTrip.getKey());
@@ -354,11 +395,11 @@ public class Zone {
 			}
 		}
 	}
-	
-	
-	// Generate passenger
+
+	// --- Passenger generation and mode selection ---
+
 	protected void generatePassenger() {
-		this.publicTripTimeIndex = this.currentPublicTripTimeIndex();
+		this.publicTripTimeIndex = currentModeSplitHour();
 		if (this.lastDemandUpdateHour != this.publicTripTimeIndex) {
 			this.futureDemand = 0.0;
 		}
@@ -407,21 +448,39 @@ public class Zone {
 		}
 	}
 
-	private double getPrivateEVRouteDistance(int originRoadID, int destinationRoadID) {
-		Road originRoad = ContextCreator.getRoadContext().get(originRoadID);
-		Road destinationRoad = ContextCreator.getRoadContext().get(destinationRoadID);
-		if (originRoad == null || destinationRoad == null) {
-			return Double.POSITIVE_INFINITY;
+	private void generateTaxiRequest(Zone destZone, int destination, double sharableRate) {
+		if (Behaviors.passenger.sharesRide(sharableRate, rand_share_only)) {
+			Request newPass = new Request(this.ID, destination, this.getClosestRoad(false),
+					destZone.sampleRoad(true), 1);
+			newPass.setWillingToShare(true);
+			this.addSharableTaxiPass(newPass, destination);
+		} else {
+			Request newPass = new Request(this.ID, destination, this.sampleRoad(false),
+					destZone.sampleRoad(true), 1);
+			this.addTaxiPass(newPass);
 		}
-		List<Road> path = RouteContext.shortestPathRoute(originRoad, destinationRoad, this.rand, LaneAccessControl.PRIVATE_EV);
-		if (path == null || path.isEmpty()) {
-			return Double.POSITIVE_INFINITY;
-		}
-		double distance = 0.0;
-		for (Road road : path) {
-			if (road != null) distance += road.getLength();
-		}
-		return Double.isFinite(distance) ? distance : Double.POSITIVE_INFINITY;
+		this.numberOfGeneratedTaxiRequest += 1;
+	}
+
+	private boolean generateBusRequest(Zone destZone, int destination, int routeID) {
+		Integer originRoadID = this.getClosestRoad(false);
+		Integer destRoadID = destZone.getClosestRoad(true);
+		if (originRoadID == null || destRoadID == null) return false;
+
+		Request newPass = new Request(this.ID, destination, originRoadID, destRoadID, 1);
+		newPass.setBusRoute(routeID);
+		this.addBusPass(newPass);
+		this.numberOfGeneratedBusRequest += 1;
+		return true;
+	}
+
+	// --- Hourly mode choices ---
+	// Workers prepare choices separately so the scheduler can publish or discard the entire batch.
+
+	public static int currentModeSplitHour() {
+		if (GlobalVariables.HOUR_OF_DEMAND <= 0) return 0;
+		return (ContextCreator.getCurrentTick() / GlobalVariables.SIMULATION_DEMAND_REFRESH_INTERVAL)
+				% GlobalVariables.HOUR_OF_DEMAND;
 	}
 
 	private void refreshModeSplitCacheIfNeeded() {
@@ -430,6 +489,34 @@ public class Zone {
 		this.modeSplitCache.clear();
 		this.modeSplitCacheHour = this.publicTripTimeIndex;
 		this.modeSplitAccessEpoch = epoch;
+	}
+
+	private ModeSplitChoice getModeSplitChoice(Zone destZone, int destination) {
+		refreshModeSplitCacheIfNeeded();
+		ModeSplitChoice cachedChoice = this.modeSplitCache.get(destination);
+		if (cachedChoice != null) {
+			return cachedChoice;
+		}
+
+		ModeSplitChoice choice = this.computeModeSplitChoice(destZone, destination);
+		this.modeSplitCache.put(destination, choice);
+		return choice;
+	}
+
+	private ModeSplitChoice computeModeSplitChoice(Zone destZone, int destination) {
+		BusModeChoice busChoice = this.findBestBusModeChoice(destination);
+		if (busChoice == null) {
+			return ModeSplitChoice.taxiOnly();
+		}
+
+		TravelCost taxiCost = this.getTaxiTravelCost(destZone);
+		if (taxiCost == null) {
+			return ModeSplitChoice.taxiOnly();
+		}
+
+		double busShare = Behaviors.passenger.busShare(taxiCost.time, taxiCost.distance,
+				busChoice.time, busChoice.distance);
+		return new ModeSplitChoice(busChoice.routeID, busShare);
 	}
 
 	/**
@@ -477,65 +564,14 @@ public class Zone {
 		this.activeModeSplitRouteCostCache = null;
 	}
 
-	public static int currentModeSplitHour() {
-		if (GlobalVariables.HOUR_OF_DEMAND <= 0) return 0;
-		return (ContextCreator.getCurrentTick() / GlobalVariables.SIMULATION_DEMAND_REFRESH_INTERVAL)
-				% GlobalVariables.HOUR_OF_DEMAND;
-	}
-
-	private ModeSplitChoice getModeSplitChoice(Zone destZone, int destination) {
-		refreshModeSplitCacheIfNeeded();
-		ModeSplitChoice cachedChoice = this.modeSplitCache.get(destination);
-		if (cachedChoice != null) {
-			return cachedChoice;
+	public void invalidateModeSplitCache() {
+		this.modeSplitCacheHour = -1;
+		if (this.modeSplitCache != null) {
+			this.modeSplitCache.clear();
 		}
-
-		ModeSplitChoice choice = this.computeModeSplitChoice(destZone, destination);
-		this.modeSplitCache.put(destination, choice);
-		return choice;
 	}
 
-	private ModeSplitChoice computeModeSplitChoice(Zone destZone, int destination) {
-		BusModeChoice busChoice = this.findBestBusModeChoice(destination);
-		if (busChoice == null) {
-			return ModeSplitChoice.taxiOnly();
-		}
-
-		TravelCost taxiCost = this.getTaxiTravelCost(destZone);
-		if (taxiCost == null) {
-			return ModeSplitChoice.taxiOnly();
-		}
-
-		double busShare = Behaviors.passenger.busShare(taxiCost.time, taxiCost.distance,
-				busChoice.time, busChoice.distance);
-		return new ModeSplitChoice(busChoice.routeID, busShare);
-	}
-
-	private void generateTaxiRequest(Zone destZone, int destination, double sharableRate) {
-		if (Behaviors.passenger.sharesRide(sharableRate, rand_share_only)) {
-			Request newPass = new Request(this.ID, destination, this.getClosestRoad(false),
-					destZone.sampleRoad(true), 1);
-			newPass.setWillingToShare(true);
-			this.addSharableTaxiPass(newPass, destination);
-		} else {
-			Request newPass = new Request(this.ID, destination, this.sampleRoad(false),
-					destZone.sampleRoad(true), 1);
-			this.addTaxiPass(newPass);
-		}
-		this.numberOfGeneratedTaxiRequest += 1;
-	}
-
-	private boolean generateBusRequest(Zone destZone, int destination, int routeID) {
-		Integer originRoadID = this.getClosestRoad(false);
-		Integer destRoadID = destZone.getClosestRoad(true);
-		if (originRoadID == null || destRoadID == null) return false;
-
-		Request newPass = new Request(this.ID, destination, originRoadID, destRoadID, 1);
-		newPass.setBusRoute(routeID);
-		this.addBusPass(newPass);
-		this.numberOfGeneratedBusRequest += 1;
-		return true;
-	}
+	// --- Bus and taxi travel costs ---
 
 	private BusModeChoice findBestBusModeChoice(int destination) {
 		if (ContextCreator.bus_schedule == null) return null;
@@ -701,23 +737,85 @@ public class Zone {
 			return this.busRouteID >= 0 && this.busShare > 0.0;
 		}
 	}
-	
-	// Precompute vehicle supply status
-	protected void updateSupplyStates() {
-		this.vehicleSurplus = this.getVehicleStock() - this.nRequestForTaxi + 0.8 * this.futureSupply.get();
-		this.vehicleSurplus = this.vehicleSurplus>0?this.vehicleSurplus:0;
-		this.vehicleDeficiency = this.nRequestForTaxi - this.getVehicleStock();
-		this.vehicleDeficiency = this.vehicleDeficiency>0?this.vehicleDeficiency:0;
-		
-		ContextCreator.logger.debug("current buss pass is" + this.numberOfGeneratedBusRequest);
-		ContextCreator.logger.debug("current taxi pass is" + this.numberOfGeneratedTaxiRequest);
 
-		if (this.lastDemandUpdateHour != this.publicTripTimeIndex) {
-			this.lastDemandUpdateHour = this.publicTripTimeIndex;
-		}
-		
-		this.cachedCapacity = this.getRemainingParkingCapacity();
+	// --- Incoming transfers and waiting queues ---
+	// Incoming requests remain visible to control queries until the next drain.
+
+	public void insertTaxiPass(Request new_pass) {
+		this.toAddRequestForTaxi.add(new_pass);
+		registerPendingTaxiRequest(new_pass, "toAdd");
 	}
+
+	public void insertBusPass(Request new_pass) {
+		this.toAddRequestForBus.add(new_pass);
+	}
+
+	protected void processToAddPassengers() {
+		for (Request q : Inbox.drain(this.toAddRequestForTaxi, Request::getID)) {
+			this.addTaxiPass(q);
+		}
+		for (Request q : Inbox.drain(this.toAddRequestForBus, Request::getID)) {
+			this.addBusPass(q);
+		}
+	}
+
+	protected void addTaxiPass(Request request) {
+		enqueueTaxiRequest(request, requestInQueueForTaxi, "queue");
+	}
+
+	protected void addSharableTaxiPass(Request request, int destination) {
+		Queue<Request> queue = sharableRequestForTaxi.computeIfAbsent(destination, ignored -> new LinkedList<>());
+		enqueueTaxiRequest(request, queue, "sharable");
+	}
+
+	private void enqueueTaxiRequest(Request request, Queue<Request> queue, String kind) {
+		nRequestForTaxi++;
+		if (!request.hasExplicitMaxWaitingTime()) {
+			request.setGeneratedMaxWaitingTime(Behaviors.passenger.maxTaxiWait(currentModeSplitHour()));
+		}
+		queue.add(request);
+		registerPendingTaxiRequest(request, kind);
+	}
+
+	protected void addBusPass(Request new_pass) {
+		this.nRequestForBus += 1;
+		if (!new_pass.hasExplicitMaxWaitingTime()) {
+			new_pass.setGeneratedMaxWaitingTime(Behaviors.passenger.maxBusWait());
+		}
+		this.requestInQueueForBus.add(new_pass);
+	}
+
+	private void registerPendingTaxiRequest(Request request, String queueKind) {
+		if (ContextCreator.vehicleContext != null) {
+			ContextCreator.vehicleContext.registerPendingTaxiRequest(request, this.ID, queueKind);
+		}
+	}
+
+	private void unregisterPendingTaxiRequest(Request request) {
+		if (request != null && ContextCreator.vehicleContext != null) {
+			ContextCreator.vehicleContext.unregisterPendingTaxiRequest(request.getID());
+		}
+	}
+
+	public int getTaxiRequestNum() {
+		return nRequestForTaxi;
+	}
+
+	public int getBusRequestNum() {
+		return nRequestForBus;
+	}
+
+	public Queue<Request> getTaxiRequestQueue() { return this.requestInQueueForTaxi; }
+	public Queue<Request> getBusRequestQueue() { return this.requestInQueueForBus; }
+	public Map<Integer, Queue<Request>> getSharableRequestForTaxi() { return this.sharableRequestForTaxi; }
+
+	// Requests inserted via insertTaxiPass/insertBusPass that haven't been
+	// drained by processToAddPassengers yet. Exposed so the Control API can
+	// look up / cancel requests in the same tick they were inserted.
+	public Queue<Request> getToAddTaxiRequestQueue() { return this.toAddRequestForTaxi; }
+	public Queue<Request> getToAddBusRequestQueue() { return this.toAddRequestForBus; }
+
+	// --- Taxi dispatch, relocation and bus boarding ---
 
 	/** Match requests, already taken off this zone's queues, to one of its available taxis. */
 	public void assignTaxi(ElectricTaxi taxi, List<Request> requests) {
@@ -750,7 +848,6 @@ public class Zone {
 		target.addFutureSupply();
 	}
 
-	// Serve passenger using Bus
 	public int servePassengerByBus(ElectricBus b) {
 		int maxPassNum = b.remainingCapacity();
 		ArrayList<Request> passToServe = new ArrayList<Request>();
@@ -779,13 +876,13 @@ public class Zone {
 		return 0;
 	}
 
-	// Passenger waiting
+	// --- Waiting times and abandonment ---
+
 	protected void passengerWaitTaxi() {
 		for (Queue<Request> queue : this.sharableRequestForTaxi.values()) this.ageRequests(queue, this::abandonTaxi);
 		this.ageRequests(this.requestInQueueForTaxi, this::abandonTaxi);
 	}
 
-	// Passenger waiting for bus
 	protected void passengerWaitBus() {
 		this.ageRequests(this.requestInQueueForBus, gone -> {
 			busLeavedPassWaitingTime += gone.getCurrentWaitingTime();
@@ -793,6 +890,12 @@ public class Zone {
 			nRequestForBus -= 1;
 			numberOfLeavedBusPassengers += gone.getNumPeople();
 		});
+	}
+
+	// Age every request, then drop expired ones from the head until one is still willing to wait.
+	private void ageRequests(Queue<Request> queue, Consumer<Request> onLeave) {
+		for (Request p : queue) p.waitNextTime(GlobalVariables.SIMULATION_ZONE_REFRESH_INTERVAL);
+		while (!queue.isEmpty() && queue.peek().check()) onLeave.accept(queue.poll());
 	}
 
 	private void abandonTaxi(Request gone) {
@@ -804,60 +907,58 @@ public class Zone {
 		numberOfLeavedTaxiPassengers += gone.getNumPeople();
 	}
 
-	// Age every request, then drop expired ones from the head until one is still willing to wait.
-	private void ageRequests(Queue<Request> queue, Consumer<Request> onLeave) {
-		for (Request p : queue) p.waitNextTime(GlobalVariables.SIMULATION_ZONE_REFRESH_INTERVAL);
-		while (!queue.isEmpty() && queue.peek().check()) onLeave.accept(queue.poll());
-	}
-
-	// Taxi waiting for passenger, extend this if the relocation is based on the taxiWaiting time
 	protected void taxiWaitPassenger() {
 		this.taxiParkingTime += this.parkingVehicleStock.get() * GlobalVariables.SIMULATION_ZONE_REFRESH_INTERVAL;
 	}
 
-	private int currentPublicTripTimeIndex() {
-		return currentModeSplitHour();
-	}
-    
-	// Get/Set states
-	protected void processToAddPassengers() {
-		for (Request q : Inbox.drain(this.toAddRequestForTaxi, Request::getID)) {
-			this.addTaxiPass(q);
+	// --- Vehicle supply and future demand ---
+
+	protected void updateSupplyStates() {
+		this.vehicleSurplus = this.getVehicleStock() - this.nRequestForTaxi + 0.8 * this.futureSupply.get();
+		this.vehicleSurplus = this.vehicleSurplus>0?this.vehicleSurplus:0;
+		this.vehicleDeficiency = this.nRequestForTaxi - this.getVehicleStock();
+		this.vehicleDeficiency = this.vehicleDeficiency>0?this.vehicleDeficiency:0;
+
+		ContextCreator.logger.debug("current buss pass is" + this.numberOfGeneratedBusRequest);
+		ContextCreator.logger.debug("current taxi pass is" + this.numberOfGeneratedTaxiRequest);
+
+		if (this.lastDemandUpdateHour != this.publicTripTimeIndex) {
+			this.lastDemandUpdateHour = this.publicTripTimeIndex;
 		}
-		for (Request q : Inbox.drain(this.toAddRequestForBus, Request::getID)) {
-			this.addBusPass(q);
-		}
+
+		this.cachedCapacity = this.getRemainingParkingCapacity();
 	}
 
-	protected void addTaxiPass(Request new_pass) {
-		this.nRequestForTaxi += 1;
-		if (!new_pass.hasExplicitMaxWaitingTime()) {
-			new_pass.setGeneratedMaxWaitingTime(Behaviors.passenger.maxTaxiWait(currentModeSplitHour()));
-		}
-		this.requestInQueueForTaxi.add(new_pass);
-		registerPendingTaxiRequest(new_pass, "queue");
+	public double getVehicleSurplus() {
+		return this.vehicleSurplus;
 	}
 
-	protected void addSharableTaxiPass(Request new_pass, int destination) {
-		this.nRequestForTaxi += 1;
-		if (!new_pass.hasExplicitMaxWaitingTime()) {
-			new_pass.setGeneratedMaxWaitingTime(Behaviors.passenger.maxTaxiWait(currentModeSplitHour()));
-		}
-		if (!this.sharableRequestForTaxi.containsKey(destination)) {
-			this.sharableRequestForTaxi.put(destination, new LinkedList<Request>());
-		}
-		this.sharableRequestForTaxi.get(destination).add(new_pass);
-		registerPendingTaxiRequest(new_pass, "sharable");
+	public double getVehicleDeficiency() {
+		return this.vehicleDeficiency;
 	}
-	
-	protected void addBusPass(Request new_pass) {
-		this.nRequestForBus += 1;
-		if (!new_pass.hasExplicitMaxWaitingTime()) {
-			new_pass.setGeneratedMaxWaitingTime(Behaviors.passenger.maxBusWait());
-		}
-		this.requestInQueueForBus.add(new_pass);
+
+	public boolean hasEnoughTaxi(double H) { // H represents future steps (horizon) to consider
+		return (this.vehicleSurplus - H * this.futureDemand) > 0 && this.vehicleDeficiency < 0.0001;
 	}
-	
+
+	public void addFutureSupply() {
+		this.futureSupply.addAndGet(1);
+	}
+
+	public void removeFutureSupply() {
+		this.futureSupply.addAndGet(-1);
+	}
+
+	public double getFutureDemand() {
+		return this.futureDemand;
+	}
+
+	public int getFutureSupply() {
+		return this.futureSupply.get();
+	}
+
+	// --- Parking stock and capacity ---
+
 	public void addParkingVehicleStock(int vehicle_num) {
 		this.parkingVehicleStock.addAndGet(vehicle_num);
 	}
@@ -870,7 +971,7 @@ public class Zone {
 			if (this.parkingVehicleStock.compareAndSet(parked, parked + 1)) return true;
 		}
 	}
-	
+
 	public void removeOneParkingVehicle() {
 		while (true) {
 			int parked = this.parkingVehicleStock.get();
@@ -886,42 +987,130 @@ public class Zone {
 		return this.parkingVehicleStock.get();
 	}
 
-	public int getZoneType() {
-		return this.zoneType;
-	}
-	
-	public boolean hasEnoughTaxi(double H) { // H represents future steps (horizon) to consider
-		return (this.vehicleSurplus - H * this.futureDemand) > 0 && this.vehicleDeficiency < 0.0001;
+	/** Remaining spaces at the last supply refresh; -1 means unlimited. */
+	public int getCapacity() {
+		return this.cachedCapacity;
 	}
 
-	public void insertTaxiPass(Request new_pass) {
-		this.toAddRequestForTaxi.add(new_pass);
-		registerPendingTaxiRequest(new_pass, "toAdd");
+	/** Live remaining spaces for parking admission and API responses. */
+	public int getRemainingParkingCapacity() {
+		return this.capacity == -1 ? -1 : Math.max(0, this.capacity - this.parkingVehicleStock.get());
 	}
 
-	private void registerPendingTaxiRequest(Request request, String queueKind) {
-		if (ContextCreator.vehicleContext != null) {
-			ContextCreator.vehicleContext.registerPendingTaxiRequest(request, this.ID, queueKind);
+	public boolean hasParkingSpace() {
+		return this.capacity == -1 || this.parkingVehicleStock.get() < this.capacity;
+	}
+
+	public int getParkingVehicleStock() { return this.parkingVehicleStock.get(); }
+
+	public void setParkingVehicleStock(int v) {
+		this.parkingVehicleStock.set(Math.max(0, v));
+		this.cachedCapacity = this.getRemainingParkingCapacity();
+	}
+
+	// --- Trip endpoints and neighboring roads ---
+
+	public int sampleRoad(boolean goDest) {
+		Integer sampledRoad;
+		if(this.zoneType == Zone.HUB || !GlobalVariables.DEMAND_DIFFUSION){
+			sampledRoad = this.getClosestRoad(goDest);
+		}else {
+			int candidateCount = this.getNeighboringLinkSize(goDest);
+			sampledRoad = candidateCount == 0 ? null
+					: this.getNeighboringLink(rand_diffusion_only.nextInt(candidateCount), goDest);
+		}
+		if (isTaxiTripEndpoint(sampledRoad, goDest)) {
+			return sampledRoad;
+		}
+		// A cache produced under older road-eligibility rules may still contain an
+		// invalid entry. Keep the fallback deterministic and directional.
+		for (Integer roadID : this.getNeighboringLinks(goDest)) {
+			if (isTaxiTripEndpoint(roadID, goDest)) return roadID;
+		}
+		throw new IllegalStateException("Zone " + this.ID
+				+ " has no eligible " + (goDest ? "destination" : "origin") + " road");
+	}
+
+	private boolean isTaxiTripEndpoint(Integer roadID, boolean goDest) {
+		Road road = roadID == null ? null : ContextCreator.getRoadContext().get(roadID);
+		return road != null && (goDest ? road.canBeTripDestination() : road.canBeTripOrigin());
+	}
+
+	public void addNeighboringZone(int z) {
+		if(!this.neighboringZones.contains(z)) {
+			this.neighboringZones.add(z);
 		}
 	}
 
-	private void unregisterPendingTaxiRequest(Request request) {
-		if (request != null && ContextCreator.vehicleContext != null) {
-			ContextCreator.vehicleContext.unregisterPendingTaxiRequest(request.getID());
-		}
-	}
-	
-	public void insertBusPass(Request new_pass) {
-		this.toAddRequestForBus.add(new_pass);
-	}
-	
-	public void addFutureSupply() {
-		this.futureSupply.addAndGet(1);
+	public void setClosestRoad(int r, boolean goDest) {
+		if(goDest) this.closestArrivalRoad = r;
+		else this.closestDepartureRoad = r;
 	}
 
-	public void removeFutureSupply() {
-		this.futureSupply.addAndGet(-1);
+	public Integer getClosestRoad(boolean goDest) {
+		if(goDest) return this.closestArrivalRoad;
+		return this.closestDepartureRoad;
 	}
+
+	public double getDistToRoad(boolean goDest) {
+		if (goDest) return distToArrivalRoad;
+		else return distToDepartureRoad;
+	}
+
+	public void setDistToRoad(double distToRoad, boolean goDest) {
+		if (goDest) this.distToArrivalRoad = distToRoad; 
+		else this.distToDepartureRoad = distToRoad;
+	}
+
+	public void addNeighboringLink(int r, boolean goDest) {
+		if(goDest) {
+			if(!this.neighboringArrivalLinks.contains(r)) {
+				this.neighboringArrivalLinks.add(r);
+			}
+		}
+		else {
+			if(!this.neighboringDepartureLinks.contains(r)) {
+				this.neighboringDepartureLinks.add(r);
+			}
+		}
+	}
+
+	public int getNeighboringLinkSize(boolean goDest) {
+		if(goDest) {
+			return this.neighboringArrivalLinks.size();
+		}
+		else {
+			return this.neighboringDepartureLinks.size();
+		}
+	}
+
+	public List<Integer> getNeighboringLinks(boolean goDest){
+		if(goDest){
+			return this.neighboringArrivalLinks;
+		}
+		else{
+			return this.neighboringDepartureLinks;
+		}
+	}
+
+	public Integer getNeighboringLink(int index, boolean goDest) {
+		if(goDest) {
+			return this.neighboringArrivalLinks.get(index);
+		}
+		else {
+			return this.neighboringDepartureLinks.get(index);
+		}
+	}
+
+	public List<Integer> getNeighboringZones(){
+		return this.neighboringZones;
+	}
+
+	public int getNeighboringZoneSize() {
+		return this.neighboringZones.size();
+	}
+
+	// --- Runtime reset and snapshot state ---
 
 	public void clearRuntimeState() {
 		for (Request request : this.requestInQueueForTaxi) unregisterPendingTaxiRequest(request);
@@ -976,148 +1165,13 @@ public class Zone {
 		this.toAddRequestForBus.clear();
 	}
 
-	public double getFutureDemand() {
-		return this.futureDemand;
-	}
-
-	public int getFutureSupply() {
-		return this.futureSupply.get();
-	}
-	
-	public int getTaxiRequestNum() {
-		return nRequestForTaxi;
-	}
-
-	public int getBusRequestNum() {
-		return nRequestForBus;
-	}
-	
-	public int sampleRoad(boolean goDest) {
-		Integer sampledRoad;
-		if(this.zoneType == Zone.HUB || !GlobalVariables.DEMAND_DIFFUSION){
-			sampledRoad = this.getClosestRoad(goDest);
-		}else {
-			int candidateCount = this.getNeighboringLinkSize(goDest);
-			sampledRoad = candidateCount == 0 ? null
-					: this.getNeighboringLink(rand_diffusion_only.nextInt(candidateCount), goDest);
-		}
-		if (isTaxiTripEndpoint(sampledRoad, goDest)) {
-			return sampledRoad;
-		}
-		// A cache produced under older road-eligibility rules may still contain an
-		// invalid entry. Keep the fallback deterministic and directional.
-		for (Integer roadID : this.getNeighboringLinks(goDest)) {
-			if (isTaxiTripEndpoint(roadID, goDest)) return roadID;
-		}
-		throw new IllegalStateException("Zone " + this.ID
-				+ " has no eligible " + (goDest ? "destination" : "origin") + " road");
-	}
-
-	private boolean isTaxiTripEndpoint(Integer roadID, boolean goDest) {
-		Road road = roadID == null ? null : ContextCreator.getRoadContext().get(roadID);
-		return road != null && (goDest ? road.canBeTripDestination() : road.canBeTripOrigin());
-	}
-
-	public int getID() {
-		return ID;
-	}
-
-	/** Remaining spaces at the last supply refresh; -1 means unlimited. */
-	public int getCapacity() {
-		return this.cachedCapacity;
-	}
-
-	/** Live remaining spaces for parking admission and API responses. */
-	public int getRemainingParkingCapacity() {
-		return this.capacity == -1 ? -1 : Math.max(0, this.capacity - this.parkingVehicleStock.get());
-	}
-
-	public boolean hasParkingSpace() {
-		return this.capacity == -1 || this.parkingVehicleStock.get() < this.capacity;
-	}
-	
-	public void addNeighboringZone(int z) {
-		if(!this.neighboringZones.contains(z)) {
-			this.neighboringZones.add(z);
-		}
-	}
-	
-	public void setClosestRoad(int r, boolean goDest) {
-		if(goDest) this.closestArrivalRoad = r;
-		else this.closestDepartureRoad = r;
-	}
-	
-	public Integer getClosestRoad(boolean goDest) {
-		if(goDest) return this.closestArrivalRoad;
-		return this.closestDepartureRoad;
-	}
-	
-	public double getDistToRoad(boolean goDest) {
-		if (goDest) return distToArrivalRoad;
-		else return distToDepartureRoad;
-	}
-
-	public void setDistToRoad(double distToRoad, boolean goDest) {
-		if (goDest) this.distToArrivalRoad = distToRoad; 
-		else this.distToDepartureRoad = distToRoad;
-	}
-	
-	public void addNeighboringLink(int r, boolean goDest) {
-		if(goDest) {
-			if(!this.neighboringArrivalLinks.contains(r)) {
-				this.neighboringArrivalLinks.add(r);
-			}
-		}
-		else {
-			if(!this.neighboringDepartureLinks.contains(r)) {
-				this.neighboringDepartureLinks.add(r);
-			}
-		}
-	}
-	
-	public int getNeighboringLinkSize(boolean goDest) {
-		if(goDest) {
-			return this.neighboringArrivalLinks.size();
-		}
-		else {
-			return this.neighboringDepartureLinks.size();
-		}
-	}
-	
-	public List<Integer> getNeighboringLinks(boolean goDest){
-		if(goDest){
-			return this.neighboringArrivalLinks;
-		}
-		else{
-			return this.neighboringDepartureLinks;
-		}
-	}
-	
-	public Integer getNeighboringLink(int index, boolean goDest) {
-		if(goDest) {
-			return this.neighboringArrivalLinks.get(index);
-		}
-		else {
-			return this.neighboringDepartureLinks.get(index);
-		}
-	}
-	
-	public List<Integer> getNeighboringZones(){
-		return this.neighboringZones;
-	}
-	
-	public int getNeighboringZoneSize() {
-		return this.neighboringZones.size();
-	}
-	
-	/* Getters and setters for save/load support */
 	public Random getRandom() { return this.rand; }
 	public Random getRandomDemand() { return this.rand_demand_only; }
 	public Random getRandomDiffusion() { return this.rand_diffusion_only; }
 	public Random getRandomMode() { return this.rand_mode_only; }
 	public Random getRandomShare() { return this.rand_share_only; }
 	public Random getRandomRelocate() { return this.rand_relocate_only; }
-	
+
 	public void setRandom(Random r) { this.rand = r; }
 	public void setRandomDemand(Random r) { this.rand_demand_only = r; }
 	public void setRandomDiffusion(Random r) { this.rand_diffusion_only = r; }
@@ -1128,32 +1182,15 @@ public class Zone {
 	public int getPublicTripTimeIndex() { return this.publicTripTimeIndex; }
 	public int getPrivateTripTimeIndex() { return this.privateTripTimeIndex; }
 	public int getLastDemandUpdateHour() { return this.lastDemandUpdateHour; }
+
 	public void setPublicTripTimeIndex(int v) {
 		this.publicTripTimeIndex = v;
 		this.invalidateModeSplitCache();
 	}
+
 	public void setPrivateTripTimeIndex(int v) { this.privateTripTimeIndex = v; }
 	public void setLastDemandUpdateHour(int v) { this.lastDemandUpdateHour = v; }
-	public void invalidateModeSplitCache() {
-		this.modeSplitCacheHour = -1;
-		if (this.modeSplitCache != null) {
-			this.modeSplitCache.clear();
-		}
-	}
 
-	public int getParkingVehicleStock() { return this.parkingVehicleStock.get(); }
-	public void setParkingVehicleStock(int v) {
-		this.parkingVehicleStock.set(Math.max(0, v));
-		this.cachedCapacity = this.getRemainingParkingCapacity();
-	}
-	public Queue<Request> getTaxiRequestQueue() { return this.requestInQueueForTaxi; }
-	public Queue<Request> getBusRequestQueue() { return this.requestInQueueForBus; }
-	public Map<Integer, Queue<Request>> getSharableRequestForTaxi() { return this.sharableRequestForTaxi; }
-	// Requests inserted via insertTaxiPass/insertBusPass that haven't been
-	// drained by processToAddPassengers yet. Exposed so the Control API can
-	// look up / cancel requests in the same tick they were inserted.
-	public Queue<Request> getToAddTaxiRequestQueue() { return this.toAddRequestForTaxi; }
-	public Queue<Request> getToAddBusRequestQueue() { return this.toAddRequestForBus; }
 	public void setFutureDemand(double v) { this.futureDemand = v; }
 	public void setFutureSupply(int v) { this.futureSupply.set(v); }
 	public void setVehicleSurplus(double v) { this.vehicleSurplus = v; }

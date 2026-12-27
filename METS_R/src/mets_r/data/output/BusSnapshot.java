@@ -72,7 +72,7 @@ public class BusSnapshot {
 	final public int dropoffRequests;
 	final public int dropoffPassengers;
 
-	/** The origin X-axis (longitude) position within the simulation. */ /** @author Jiawei Xue */
+	/** The origin X-axis (longitude) position within the simulation. */
 //    final public double originX;
 //    
 //    /** The origin Y position of the vehicle within the simulation. */

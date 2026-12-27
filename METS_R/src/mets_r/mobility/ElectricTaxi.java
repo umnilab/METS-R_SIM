@@ -15,9 +15,6 @@ import mets_r.communication.SimulationEventJournal;
 
 /**
  * Electric taxis
- * 
- * @author Zengxiang Lei, Jiawei Xue, Juan Suarez
- *
  */
 
 public class ElectricTaxi extends ElectricVehicle {

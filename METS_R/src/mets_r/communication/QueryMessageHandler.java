@@ -41,38 +41,43 @@ import mets_r.mobility.VehicleContext;
 import mets_r.routing.RouteContext;
 import mets_r.communication.MessageClass.*;
 
+/**
+ * Answers controller queries about simulation state and routing.
+ * The constructor maps each wire name to its handler. Related handlers share
+ * record builders so that identifiers and positions use the same conventions.
+ */
 public class QueryMessageHandler extends MessageHandler {
+	// --- Constants and shared references ---
+
 	private static final double MILE_IN_METERS = 1609.344;
 	private static final double DEFAULT_ALMOST_FINISHED_TAXI_MILES = 5.0;
+	private static final double ROUTING_GRAPH_EPSILON = 1e-9;
+	private static final Object ROUTING_TOPOLOGY_CACHE_LOCK = new Object();
+
+	// --- Private fields ---
+
+	// Connections share the topology cache, keyed by road context and topology version.
+	private static RoadContext cachedRoutingTopologyContext = null;
+	private static long cachedRoutingTopologyVersion = Long.MIN_VALUE;
+	private static List<RoutingTopologyEntry> cachedRoutingTopology =
+			Collections.emptyList();
+
 	private Random routeRandom;
 	private long routeEpoch = -1;
 
 	private HashMap<String, Integer> roadIndexByOrigIDCache = null;
 	private int roadIndexCacheRoadCount = -1;
 	private Object roadIndexCacheRoadContext = null;
+
+	// Each connection tracks its own routing snapshot and update cursor.
 	private HashMap<String, RoutingGraphRoadState> routingGraphRoadStates = null;
 	private Object routingGraphRoadContext = null;
 	private long routingGraphMetricVersion = 0L;
 	private long routingGraphTopologyVersion = 0L;
 	private long routingGraphMetricCursor = 0L;
 	private long routingGraphBaselineTopologyVersion = 0L;
-	private static final double ROUTING_GRAPH_EPSILON = 1e-9;
-	private static final Object ROUTING_TOPOLOGY_CACHE_LOCK = new Object();
-	private static RoadContext cachedRoutingTopologyContext = null;
-	private static long cachedRoutingTopologyVersion = Long.MIN_VALUE;
-	private static List<RoutingTopologyEntry> cachedRoutingTopology =
-			Collections.emptyList();
 
-	// Opening a socket must not consume a vehicle seed. A socket can survive
-	// reset, so restart its independent route choices with the simulation.
-	private Random routeRandom() {
-		long epoch = ContextCreator.getRunEpoch();
-		if (routeEpoch != epoch) {
-			routeRandom = new Random(GlobalVariables.RANDOM_SEED ^ 0x524f555445L); // "ROUTE"
-			routeEpoch = epoch;
-		}
-		return routeRandom;
-	}
+	// --- Query registration, dispatch and simulation status ---
 
 	public QueryMessageHandler() {
 		messageHandlers.put("tick", this::getTick);
@@ -190,46 +195,6 @@ public class QueryMessageHandler extends MessageHandler {
 	return jsonObj;
 	}
 
-	/** Query named lanes, or all configured access-controlled lanes when data is omitted. */
-	private HashMap<String, Object> getLaneAccess(JSONObject message) {
-		HashMap<String, Object> response = new HashMap<String, Object>();
-		try {
-			LaneAccessControl.PolicyConfig[] selected = message.containsKey("data")
-					? new Gson().fromJson(message.get("data").toString(), LaneAccessControl.PolicyConfig[].class) : null;
-			if (message.containsKey("data") && selected == null) {
-				throw new IllegalArgumentException("data must be a lane identifier array");
-			}
-			return ContextCreator.runAtStepBoundary(() -> {
-				HashMap<String, Object> result = new HashMap<String, Object>();
-				ArrayList<Object> records = new ArrayList<Object>();
-				if (selected == null) {
-					for (Lane lane : LaneAccessControl.getControlledLanes()) records.add(LaneAccessControl.describe(lane));
-				} else for (LaneAccessControl.PolicyConfig config : selected) {
-					try { records.add(LaneAccessControl.describe(LaneAccessControl.resolveLane(config))); }
-					catch (IllegalArgumentException invalid) {
-						Map<String, Object> record = new LinkedHashMap<String, Object>();
-						if (config != null && config.laneId != null) record.put("laneId", config.laneId);
-						if (config != null && config.laneOrigId != null) record.put("laneOrigId", config.laneOrigId);
-						record.put("status", "error");
-						record.put("errorCode", "INVALID_LANE_ACCESS");
-						record.put("message", invalid.getMessage());
-						records.add(record);
-					}
-				}
-				result.put("status", "ok");
-				result.put("tick", ContextCreator.getCurrentTick());
-				result.put("data", records);
-				return result;
-			});
-		} catch (Exception failure) {
-			response.put("status", "error");
-			response.put("errorCode", failure instanceof IllegalStateException
-					? "SIMULATION_BOUNDARY_UNAVAILABLE" : "INVALID_LANE_ACCESS");
-			response.put("message", failure.getMessage());
-			return response;
-		}
-	}
-
 	public HashMap<String, Object> getStepStatus(JSONObject jsonMsg) {
 		HashMap<String, Object> jsonObj = new HashMap<String, Object>();
 		jsonObj.put("status", "ok");
@@ -252,9 +217,7 @@ public class QueryMessageHandler extends MessageHandler {
 		return jsonObj;
 	}
 
-	// =============================================================
-	// VEHICLES
-	// =============================================================
+	// --- Vehicles, fleets and routes ---
 
 	/**
 	* Fetch live state for one or more vehicles.
@@ -334,294 +297,6 @@ public class QueryMessageHandler extends MessageHandler {
 		return jsonObj;
 		}
 
-	}
-
-	/**
-	* Return active roads from the active-road index.
-	*
-	* <p>DATA contains compact live counts keyed by segmentId and segmentType.
-	* Use {@code road} for topology, connector paths, and detailed metrics.
-	*/
-	public HashMap<String, Object> getActiveRoad(JSONObject jsonMsg) {
-		HashMap<String, Object> jsonObj = new HashMap<String, Object>();
-		ArrayList<Object> jsonData = new ArrayList<Object>();
-
-		try {
-			if (ContextCreator.getRoadContext() != null) {
-				for (Road road : ContextCreator.getRoadContext().getActiveRoadsSnapshot()) {
-					if (road == null) continue;
-					int vehicleCount =
-							ContextCreator.getRoadContext().getQueryableVehicleCount(road);
-					if (vehicleCount == 0 && road.getPendingDepartureVehicleNum() == 0) continue;
-					jsonData.add(activeSegmentRecord(road, vehicleCount));
-				}
-				for (ConnectorRoad connector
-						: ContextCreator.getRoadContext().getActiveConnectorsSnapshot()) {
-					jsonData.add(activeSegmentRecord(connector, connector.getVehicleNum()));
-				}
-			}
-			jsonObj.put("data", jsonData);
-			jsonObj.put("status", "ok");
-			return jsonObj;
-		}
-		catch (Exception e) {
-			ContextCreator.logger.error("Error processing getActiveRoad: " + e.toString());
-			jsonObj.put("status", "error");
-			return jsonObj;
-		}
-	}
-
-	private HashMap<String, Object> activeSegmentRecord(Road road, int vehicleCount) {
-		HashMap<String, Object> record = new HashMap<String, Object>();
-		record.put("segmentId", road.getOrigID());
-		record.put("segmentType", road instanceof ConnectorRoad ? "connector" : "road");
-		record.put("vehicleCount", vehicleCount);
-		record.put("queuedVehicleCount", road.getPendingDepartureVehicleNum());
-		record.put("status", "ok");
-		return record;
-	}
-
-	/**
-	* Return IDs for vehicles currently on roads.
-	*
-	* <p>Without DATA, output fields mirror {@link #getVehicle}'s no-DATA ID
-	* lists across all active roads. With DATA, input is a single original road
-	* ID, a list of original road IDs, or records carrying
-	* {@code roadId}/{@code ID}/{@code origID}; output DATA contains one record
-	* per requested road with {@code private_vids} and {@code public_vids}.
-	*
-	* <p>The no-DATA query walks only the active-road snapshot. A road-filtered
-	* query walks only each requested road's macro vehicle chain.
-	*/
-	public HashMap<String, Object> getOnRoadVehicles(JSONObject jsonMsg) {
-		HashMap<String, Object> jsonObj = new HashMap<String, Object>();
-
-		try {
-			if (jsonMsg.containsKey("data")) {
-				ArrayList<Object> jsonData = new ArrayList<Object>();
-				for (String roadId : parseRoadIDs(jsonMsg.get("data"))) {
-					Road road = findQueryableRoad(roadId);
-					if (road != null) {
-						jsonData.add(onRoadVehicleRecord(road));
-					} else {
-						HashMap<String, Object> record = new HashMap<String, Object>();
-						record.put("segmentId", roadId);
-						record.put("status", "error");
-						jsonData.add(record);
-					}
-				}
-				jsonObj.put("data", jsonData);
-				jsonObj.put("status", "ok");
-				return jsonObj;
-			}
-
-			ArrayList<Integer> privateVehicleIDs = new ArrayList<Integer>();
-			ArrayList<Integer> publicVehicleIDs = new ArrayList<Integer>();
-			if (ContextCreator.getRoadContext() != null) {
-				for (Road road : ContextCreator.getRoadContext().getActiveRoadsSnapshot()) {
-					appendOnRoadVehicleIDs(road, privateVehicleIDs, publicVehicleIDs);
-				}
-				for (ConnectorRoad connector
-						: ContextCreator.getRoadContext().getActiveConnectorsSnapshot()) {
-					appendOnRoadVehicleIDs(connector, privateVehicleIDs, publicVehicleIDs);
-				}
-			}
-			jsonObj.put("privateVehicleIds", privateVehicleIDs);
-			jsonObj.put("publicVehicleIds", publicVehicleIDs);
-			jsonObj.put("status", "ok");
-			return jsonObj;
-		}
-		catch (Exception e) {
-			ContextCreator.logger.error("Error processing getOnRoadVehicles: " + e.toString());
-			jsonObj.put("status", "error");
-			return jsonObj;
-		}
-	}
-
-	private HashMap<String, Object> onRoadVehicleRecord(Road road) {
-		HashMap<String, Object> record = new HashMap<String, Object>();
-		ArrayList<Integer> privateVehicleIDs = new ArrayList<Integer>();
-		ArrayList<Integer> publicVehicleIDs = new ArrayList<Integer>();
-		appendOnRoadVehicleIDs(road, privateVehicleIDs, publicVehicleIDs);
-		record.put("segmentId", road.getOrigID());
-		record.put("privateVehicleIds", privateVehicleIDs);
-		record.put("publicVehicleIds", publicVehicleIDs);
-		record.put("segmentType", road instanceof ConnectorRoad ? "connector" : "road");
-		if (road instanceof ConnectorRoad) record.put("laneIndex", null);
-		record.put("status", "ok");
-		return record;
-	}
-
-	private void appendOnRoadVehicleIDs(Road road, ArrayList<Integer> privateVehicleIDs,
-			ArrayList<Integer> publicVehicleIDs) {
-		if (road == null) return;
-		if (road instanceof ConnectorRoad) {
-			for (Vehicle vehicle : ((ConnectorRoad) road).getActiveVehiclesSnapshot()) {
-				if (!vehicle.isOnConnector()) continue;
-				if (bridgeVehicleType(vehicle)) {
-					privateVehicleIDs.add(bridgeVehicleID(vehicle));
-				} else {
-					publicVehicleIDs.add(vehicle.getID());
-				}
-			}
-			return;
-		}
-		Vehicle vehicle = road.firstVehicle();
-		while (vehicle != null) {
-			Vehicle nextVehicle = vehicle.macroTrailing();
-			if (vehicle.isOnRoad() && !vehicle.isOnConnector()) {
-				if (bridgeVehicleType(vehicle)) {
-					privateVehicleIDs.add(bridgeVehicleID(vehicle));
-				} else {
-					publicVehicleIDs.add(vehicle.getID());
-				}
-			}
-			vehicle = nextVehicle;
-		}
-	}
-	/**
-	* Snapshot of every vehicle currently on a co-simulation road, plus vehicles
-	* still externally controlled on a connector touching a controlled road
-	* (i.e. roads previously marked via the {@code setCoSimRoad} control
-	* API). Used by the bridge to a CARLA / SUMO simulator.
-	*
-	* <p>Output DATA includes vehicleId, isPrivate, coordinateTrail and current
-	* segment/lane state. Fetch assigned routes separately through vehicleRoute;
-	* connector topology is available through road and connectorPath.
-	*/
-	public  HashMap<String, Object> getCoSimVehicle(JSONObject jsonMsg) {
-		HashMap<String, Object> jsonObj = new HashMap<String, Object>();
-		PositionReference ref;
-		try {
-			ref = PositionReference.of(jsonMsg, null);
-		} catch (IllegalArgumentException ex) {
-			return positionError(null, ex);
-		}
-
-		LinkedHashMap<Integer, Vehicle> vehiclesByID =
-				new LinkedHashMap<Integer, Vehicle>();
-		RoadContext roadContext = ContextCreator.getRoadContext();
-		for (Road road : roadContext.getCoSimPhysicalRoadsSnapshot()) {
-			Vehicle vehicle = road.firstVehicle();
-			while (vehicle != null) {
-				Vehicle nextVehicle = vehicle.macroTrailing();
-				vehiclesByID.put(vehicle.getID(), vehicle);
-				vehicle = nextVehicle;
-			}
-		}
-		for (ConnectorRoad connector : roadContext.getCoSimConnectorsSnapshot()) {
-			for (Vehicle vehicle : connector.getActiveVehiclesSnapshot()) {
-				// Only vehicles still on the connector belong to CoSim control.
-				// The vehicle-ID map deduplicates connector and physical-road scans.
-				if (vehicle.isOnConnector()) {
-					vehiclesByID.put(vehicle.getID(), vehicle);
-				}
-			}
-		}
-
-		ArrayList<Object> jsonData = new ArrayList<Object>(vehiclesByID.size());
-		for (Vehicle vehicle : vehiclesByID.values()) {
-			appendBridgeVehicleRecord(jsonData, vehicle, ref);
-		}
-
-		jsonObj.put("data", jsonData);
-
-		return jsonObj;
-	}
-
-	/**
-	 * Native vehicles near the entry of physical roads immediately downstream
-	 * of CoSim-controlled connectors. The bridge can mirror these blockers
-	 * without taking control of them or recreating connector reservations.
-	 *
-	 * <p>Requires a top-level {@code boundaryDist} parameter in meters, which must
-	 * be finite and non-negative. Records use the same schema as coSimVehicle,
-	 * with the actual native road/lane and controlMode. Entry distance is measured
-	 * on the current lane and must be strictly less than {@code boundaryDist}.
-	 */
-	public HashMap<String, Object> queryBoundaryVeh(JSONObject jsonMsg) {
-		HashMap<String, Object> jsonObj = new HashMap<String, Object>();
-		PositionReference ref;
-		try {
-			ref = PositionReference.of(jsonMsg, null);
-		} catch (IllegalArgumentException ex) {
-			return positionError(null, ex);
-		}
-		Double boundaryDist = parseDouble(jsonMsg.get("boundaryDist"));
-		if (boundaryDist == null || !Double.isFinite(boundaryDist) || boundaryDist < 0.0) {
-			jsonObj.put("status", "error");
-			jsonObj.put("errorCode", "INVALID_BOUNDARY_DIST");
-			jsonObj.put("message", "boundaryDist is required and must be a finite, non-negative distance in meters");
-			return jsonObj;
-		}
-
-		LinkedHashMap<Integer, Road> boundaryRoads = new LinkedHashMap<Integer, Road>();
-		RoadContext roadContext = ContextCreator.getRoadContext();
-		for (ConnectorRoad connector : roadContext.getCoSimConnectorsSnapshot()) {
-			Road targetRoad = connector.getTargetRoad();
-			if (targetRoad != null && !(targetRoad instanceof ConnectorRoad)
-					&& targetRoad.getControlType() != Road.COSIM) {
-				boundaryRoads.put(targetRoad.getID(), targetRoad);
-			}
-		}
-
-		ArrayList<Object> jsonData = new ArrayList<Object>();
-		for (Road road : boundaryRoads.values()) {
-			Vehicle vehicle = road.firstVehicle();
-			while (vehicle != null) {
-				Vehicle nextVehicle = vehicle.macroTrailing();
-				Lane lane = vehicle.getLane();
-				if (vehicle.isOnRoad() && vehicle.getRoad() == road
-						&& !vehicle.isOnConnector() && lane != null && lane.getRoad() == road) {
-					double distanceToEnd = vehicle.getDistanceToNextJunction();
-					double distanceFromEntry = lane.getLength() - distanceToEnd;
-					if (Double.isFinite(distanceToEnd) && distanceToEnd >= 0.0
-							&& Double.isFinite(distanceFromEntry) && distanceFromEntry >= 0.0
-							&& distanceFromEntry < boundaryDist) {
-						appendBridgeVehicleRecord(jsonData, vehicle, ref);
-					}
-				}
-				vehicle = nextVehicle;
-			}
-		}
-		jsonObj.put("data", jsonData);
-		return jsonObj;
-	}
-
-	public HashMap<String, Object> getCoSimRoad(JSONObject jsonMsg) {
-		HashMap<String, Object> jsonObj = new HashMap<String, Object>();
-		ArrayList<Object> jsonData = new ArrayList<Object>();
-		for (Road road : ContextCreator.getRoadContext().getCoSimSegmentsSnapshot()) {
-			if (road instanceof ConnectorRoad) {
-				jsonData.add(connectorRoadRecord((ConnectorRoad) road));
-			} else {
-				jsonData.add(physicalRoadRecord(road));
-			}
-		}
-		jsonObj.put("data", jsonData);
-		jsonObj.put("status", "ok");
-		return jsonObj;
-	}
-
-	private void appendBridgeVehicleRecord(ArrayList<Object> jsonData, Vehicle vehicle, PositionReference ref) {
-		if (vehicle == null) return;
-		int bridgeVehicleID;
-		boolean privateVehicle;
-		if (vehicle.getVehicleClass() == Vehicle.EV || vehicle.getVehicleClass() == Vehicle.GV) {
-			bridgeVehicleID = ContextCreator.getVehicleContext().getPrivateVID(vehicle.getID());
-			privateVehicle = true;
-		} else {
-			bridgeVehicleID = vehicle.getID();
-			privateVehicle = false;
-		}
-		if (bridgeVehicleID == -1) return;
-
-		HashMap<String, Object> record = new HashMap<String, Object>();
-		record.put("vehicleId", bridgeVehicleID);
-		record.put("isPrivate", privateVehicle);
-		record.put("coordinateTrail", vehicle.getRecentCoordMap(6, true, ref.offset(vehicle)));
-		addVehicleRoadFields(record, vehicle, ref);
-		jsonData.add(record);
 	}
 
 	/**
@@ -772,6 +447,395 @@ public class QueryMessageHandler extends MessageHandler {
 		}
 	}
 
+	/**
+	 * Fetch the currently assigned remaining route for one or more vehicles.
+	 *
+	 * <p>Input DATA: one record or a list of {@code {vehicleId, isPrivate}}.
+	 * The route is read from the vehicle; this query does not calculate or change
+	 * a route. The ordered segmentIds path, connector-aware distance, and
+	 * mean/P90 travel-time metrics are returned.
+	 */
+	public HashMap<String, Object> getVehicleRoute(JSONObject jsonMsg) {
+		HashMap<String, Object> jsonObj = new HashMap<String, Object>();
+		jsonObj.put("tick", ContextCreator.getCurrentTick());
+		if (!jsonMsg.containsKey("data")) {
+			jsonObj.put("publicVehicleIds", ContextCreator.getVehicleContext().getPublicVehicleIDList());
+			jsonObj.put("privateVehicleIds", ContextCreator.getVehicleContext().getPrivateVehicleIDList());
+			return jsonObj;
+		}
+
+		try {
+			Gson gson = new Gson();
+			String dataJson = jsonMsg.get("data").toString();
+			ArrayList<VehIDVehType> requests = new ArrayList<VehIDVehType>();
+			if (dataJson.trim().startsWith("[")) {
+				TypeToken<Collection<VehIDVehType>> collectionType =
+						new TypeToken<Collection<VehIDVehType>>() {};
+				Collection<VehIDVehType> parsed = gson.fromJson(dataJson, collectionType.getType());
+				if (parsed != null) requests.addAll(parsed);
+			}
+			else {
+				VehIDVehType parsed = gson.fromJson(dataJson, VehIDVehType.class);
+				if (parsed != null) requests.add(parsed);
+			}
+
+			ArrayList<Object> jsonData = new ArrayList<Object>();
+			for (VehIDVehType request : requests) {
+				int requestedID = request.vehicleId;
+				PositionReference ref;
+				try {
+					ref = PositionReference.of(jsonMsg, request.posRef);
+				} catch (IllegalArgumentException ex) {
+					jsonData.add(positionError(requestedID, ex));
+					continue;
+				}
+				Vehicle vehicle = request.isPrivate
+						? ContextCreator.getVehicleContext().getPrivateVehicle(requestedID)
+						: ContextCreator.getVehicleContext().getPublicVehicle(requestedID);
+				if (vehicle == null) {
+					HashMap<String, Object> error = errorRecord("vehicleId", requestedID);
+					error.put("isPrivate", request.isPrivate);
+					error.put("errorCode", "VEHICLE_NOT_FOUND");
+					error.put("message", "Vehicle was not found.");
+					jsonData.add(error);
+					continue;
+				}
+
+				HashMap<String, Object> record = new HashMap<String, Object>();
+				record.put("vehicleId", bridgeVehicleID(vehicle));
+				record.put("internalVehicleId", vehicle.getID());
+				record.put("isPrivate", request.isPrivate);
+				record.put("vehicleClass", vehicle.getVehicleClass());
+				record.put("state", vehicle.getState());
+				record.put("originZoneId", vehicle.getOriginID());
+				record.put("destinationZoneId", vehicle.getDestID());
+				addVehicleRoadFields(record, vehicle, ref);
+
+				List<Road> route = vehicle.getRoadPathSnapshot();
+				if (route.isEmpty()) {
+					record.put("status", "error");
+					record.put("errorCode", "ROUTE_NOT_AVAILABLE");
+					record.put("message", "The vehicle currently has no assigned route.");
+					jsonData.add(record);
+					continue;
+				}
+
+				record.put("routeScope", "remainingAssignedRoute");
+				addRouteMetrics(record, route, vehicle);
+				addRemainingDistanceFields(record, vehicle);
+				record.put("status", "ok");
+				if (!RouteContext.isRouteAccessible(route, vehicle.getAccessCategory(), vehicle.canLeaveRestrictedOrigin())) {
+					record.put("status", "error");
+					record.put("errorCode", "ROUTE_ACCESS_RESTRICTED");
+					record.put("travelTime", null);
+					record.put("travelTimeP90", null);
+				}
+				jsonData.add(record);
+			}
+			jsonObj.put("data", jsonData);
+			return jsonObj;
+		}
+		catch (Exception e) {
+			ContextCreator.logger.error("Error processing vehicle-route query: " + e.toString());
+			jsonObj.put("status", "error");
+			jsonObj.put("errorCode", "INVALID_VEHICLE_ROUTE_QUERY");
+			return jsonObj;
+		}
+	}
+
+	// --- Active roads and co-simulation boundaries ---
+
+	/**
+	* Return active roads from the active-road index.
+	*
+	* <p>DATA contains compact live counts keyed by segmentId and segmentType.
+	* Use {@code road} for topology, connector paths, and detailed metrics.
+	*/
+	public HashMap<String, Object> getActiveRoad(JSONObject jsonMsg) {
+		HashMap<String, Object> jsonObj = new HashMap<String, Object>();
+		ArrayList<Object> jsonData = new ArrayList<Object>();
+
+		try {
+			if (ContextCreator.getRoadContext() != null) {
+				for (Road road : ContextCreator.getRoadContext().getActiveRoadsSnapshot()) {
+					if (road == null) continue;
+					int vehicleCount =
+							ContextCreator.getRoadContext().getQueryableVehicleCount(road);
+					if (vehicleCount == 0 && road.getPendingDepartureVehicleNum() == 0) continue;
+					jsonData.add(activeSegmentRecord(road, vehicleCount));
+				}
+				for (ConnectorRoad connector
+						: ContextCreator.getRoadContext().getActiveConnectorsSnapshot()) {
+					jsonData.add(activeSegmentRecord(connector, connector.getVehicleNum()));
+				}
+			}
+			jsonObj.put("data", jsonData);
+			jsonObj.put("status", "ok");
+			return jsonObj;
+		}
+		catch (Exception e) {
+			ContextCreator.logger.error("Error processing getActiveRoad: " + e.toString());
+			jsonObj.put("status", "error");
+			return jsonObj;
+		}
+	}
+
+	private HashMap<String, Object> activeSegmentRecord(Road road, int vehicleCount) {
+		HashMap<String, Object> record = new HashMap<String, Object>();
+		record.put("segmentId", road.getOrigID());
+		record.put("segmentType", road instanceof ConnectorRoad ? "connector" : "road");
+		record.put("vehicleCount", vehicleCount);
+		record.put("queuedVehicleCount", road.getPendingDepartureVehicleNum());
+		record.put("status", "ok");
+		return record;
+	}
+
+	/**
+	* Return IDs for vehicles currently on roads.
+	*
+	* <p>Without DATA, output fields mirror {@link #getVehicle}'s no-DATA ID
+	* lists across all active roads. With DATA, input is a single original road
+	* ID, a list of original road IDs, or records carrying
+	* {@code roadId}/{@code ID}/{@code origID}; output DATA contains one record
+	* per requested road with {@code private_vids} and {@code public_vids}.
+	*
+	* <p>The no-DATA query walks only the active-road snapshot. A road-filtered
+	* query walks only each requested road's macro vehicle chain.
+	*/
+	public HashMap<String, Object> getOnRoadVehicles(JSONObject jsonMsg) {
+		HashMap<String, Object> jsonObj = new HashMap<String, Object>();
+
+		try {
+			if (jsonMsg.containsKey("data")) {
+				ArrayList<Object> jsonData = new ArrayList<Object>();
+				for (String roadId : parseRoadIDs(jsonMsg.get("data"))) {
+					Road road = findQueryableRoad(roadId);
+					if (road != null) {
+						jsonData.add(onRoadVehicleRecord(road));
+					} else {
+						HashMap<String, Object> record = new HashMap<String, Object>();
+						record.put("segmentId", roadId);
+						record.put("status", "error");
+						jsonData.add(record);
+					}
+				}
+				jsonObj.put("data", jsonData);
+				jsonObj.put("status", "ok");
+				return jsonObj;
+			}
+
+			ArrayList<Integer> privateVehicleIDs = new ArrayList<Integer>();
+			ArrayList<Integer> publicVehicleIDs = new ArrayList<Integer>();
+			if (ContextCreator.getRoadContext() != null) {
+				for (Road road : ContextCreator.getRoadContext().getActiveRoadsSnapshot()) {
+					appendOnRoadVehicleIDs(road, privateVehicleIDs, publicVehicleIDs);
+				}
+				for (ConnectorRoad connector
+						: ContextCreator.getRoadContext().getActiveConnectorsSnapshot()) {
+					appendOnRoadVehicleIDs(connector, privateVehicleIDs, publicVehicleIDs);
+				}
+			}
+			jsonObj.put("privateVehicleIds", privateVehicleIDs);
+			jsonObj.put("publicVehicleIds", publicVehicleIDs);
+			jsonObj.put("status", "ok");
+			return jsonObj;
+		}
+		catch (Exception e) {
+			ContextCreator.logger.error("Error processing getOnRoadVehicles: " + e.toString());
+			jsonObj.put("status", "error");
+			return jsonObj;
+		}
+	}
+
+	private HashMap<String, Object> onRoadVehicleRecord(Road road) {
+		HashMap<String, Object> record = new HashMap<String, Object>();
+		ArrayList<Integer> privateVehicleIDs = new ArrayList<Integer>();
+		ArrayList<Integer> publicVehicleIDs = new ArrayList<Integer>();
+		appendOnRoadVehicleIDs(road, privateVehicleIDs, publicVehicleIDs);
+		record.put("segmentId", road.getOrigID());
+		record.put("privateVehicleIds", privateVehicleIDs);
+		record.put("publicVehicleIds", publicVehicleIDs);
+		record.put("segmentType", road instanceof ConnectorRoad ? "connector" : "road");
+		if (road instanceof ConnectorRoad) record.put("laneIndex", null);
+		record.put("status", "ok");
+		return record;
+	}
+
+	private void appendOnRoadVehicleIDs(Road road, ArrayList<Integer> privateVehicleIDs,
+			ArrayList<Integer> publicVehicleIDs) {
+		if (road == null) return;
+		if (road instanceof ConnectorRoad) {
+			for (Vehicle vehicle : ((ConnectorRoad) road).getActiveVehiclesSnapshot()) {
+				if (!vehicle.isOnConnector()) continue;
+				if (bridgeVehicleType(vehicle)) {
+					privateVehicleIDs.add(bridgeVehicleID(vehicle));
+				} else {
+					publicVehicleIDs.add(vehicle.getID());
+				}
+			}
+			return;
+		}
+		Vehicle vehicle = road.firstVehicle();
+		while (vehicle != null) {
+			Vehicle nextVehicle = vehicle.macroTrailing();
+			if (vehicle.isOnRoad() && !vehicle.isOnConnector()) {
+				if (bridgeVehicleType(vehicle)) {
+					privateVehicleIDs.add(bridgeVehicleID(vehicle));
+				} else {
+					publicVehicleIDs.add(vehicle.getID());
+				}
+			}
+			vehicle = nextVehicle;
+		}
+	}
+
+	/**
+	* Snapshot of every vehicle currently on a co-simulation road, plus vehicles
+	* still externally controlled on a connector touching a controlled road
+	* (i.e. roads previously marked via the {@code setCoSimRoad} control
+	* API). Used by the bridge to a CARLA / SUMO simulator.
+	*
+	* <p>Output DATA includes vehicleId, isPrivate, coordinateTrail and current
+	* segment/lane state. Fetch assigned routes separately through vehicleRoute;
+	* connector topology is available through road and connectorPath.
+	*/
+	public  HashMap<String, Object> getCoSimVehicle(JSONObject jsonMsg) {
+		HashMap<String, Object> jsonObj = new HashMap<String, Object>();
+		PositionReference ref;
+		try {
+			ref = PositionReference.of(jsonMsg, null);
+		} catch (IllegalArgumentException ex) {
+			return positionError(null, ex);
+		}
+
+		LinkedHashMap<Integer, Vehicle> vehiclesByID =
+				new LinkedHashMap<Integer, Vehicle>();
+		RoadContext roadContext = ContextCreator.getRoadContext();
+		for (Road road : roadContext.getCoSimPhysicalRoadsSnapshot()) {
+			Vehicle vehicle = road.firstVehicle();
+			while (vehicle != null) {
+				Vehicle nextVehicle = vehicle.macroTrailing();
+				vehiclesByID.put(vehicle.getID(), vehicle);
+				vehicle = nextVehicle;
+			}
+		}
+		for (ConnectorRoad connector : roadContext.getCoSimConnectorsSnapshot()) {
+			for (Vehicle vehicle : connector.getActiveVehiclesSnapshot()) {
+				// Only vehicles still on the connector belong to CoSim control.
+				// The vehicle-ID map deduplicates connector and physical-road scans.
+				if (vehicle.isOnConnector()) {
+					vehiclesByID.put(vehicle.getID(), vehicle);
+				}
+			}
+		}
+
+		ArrayList<Object> jsonData = new ArrayList<Object>(vehiclesByID.size());
+		for (Vehicle vehicle : vehiclesByID.values()) {
+			appendBridgeVehicleRecord(jsonData, vehicle, ref);
+		}
+
+		jsonObj.put("data", jsonData);
+
+		return jsonObj;
+	}
+
+	/**
+	 * Native vehicles near the entry of physical roads immediately downstream
+	 * of CoSim-controlled connectors. The bridge can mirror these blockers
+	 * without taking control of them or recreating connector reservations.
+	 *
+	 * <p>Requires a top-level {@code boundaryDist} parameter in meters, which must
+	 * be finite and non-negative. Records use the same schema as coSimVehicle,
+	 * with the actual native road/lane and controlMode. Entry distance is measured
+	 * on the current lane and must be strictly less than {@code boundaryDist}.
+	 */
+	public HashMap<String, Object> queryBoundaryVeh(JSONObject jsonMsg) {
+		HashMap<String, Object> jsonObj = new HashMap<String, Object>();
+		PositionReference ref;
+		try {
+			ref = PositionReference.of(jsonMsg, null);
+		} catch (IllegalArgumentException ex) {
+			return positionError(null, ex);
+		}
+		Double boundaryDist = parseDouble(jsonMsg.get("boundaryDist"));
+		if (boundaryDist == null || !Double.isFinite(boundaryDist) || boundaryDist < 0.0) {
+			jsonObj.put("status", "error");
+			jsonObj.put("errorCode", "INVALID_BOUNDARY_DIST");
+			jsonObj.put("message", "boundaryDist is required and must be a finite, non-negative distance in meters");
+			return jsonObj;
+		}
+
+		LinkedHashMap<Integer, Road> boundaryRoads = new LinkedHashMap<Integer, Road>();
+		RoadContext roadContext = ContextCreator.getRoadContext();
+		for (ConnectorRoad connector : roadContext.getCoSimConnectorsSnapshot()) {
+			Road targetRoad = connector.getTargetRoad();
+			if (targetRoad != null && !(targetRoad instanceof ConnectorRoad)
+					&& targetRoad.getControlType() != Road.COSIM) {
+				boundaryRoads.put(targetRoad.getID(), targetRoad);
+			}
+		}
+
+		ArrayList<Object> jsonData = new ArrayList<Object>();
+		for (Road road : boundaryRoads.values()) {
+			Vehicle vehicle = road.firstVehicle();
+			while (vehicle != null) {
+				Vehicle nextVehicle = vehicle.macroTrailing();
+				Lane lane = vehicle.getLane();
+				if (vehicle.isOnRoad() && vehicle.getRoad() == road
+						&& !vehicle.isOnConnector() && lane != null && lane.getRoad() == road) {
+					double distanceToEnd = vehicle.getDistanceToNextJunction();
+					double distanceFromEntry = lane.getLength() - distanceToEnd;
+					if (Double.isFinite(distanceToEnd) && distanceToEnd >= 0.0
+							&& Double.isFinite(distanceFromEntry) && distanceFromEntry >= 0.0
+							&& distanceFromEntry < boundaryDist) {
+						appendBridgeVehicleRecord(jsonData, vehicle, ref);
+					}
+				}
+				vehicle = nextVehicle;
+			}
+		}
+		jsonObj.put("data", jsonData);
+		return jsonObj;
+	}
+
+	public HashMap<String, Object> getCoSimRoad(JSONObject jsonMsg) {
+		HashMap<String, Object> jsonObj = new HashMap<String, Object>();
+		ArrayList<Object> jsonData = new ArrayList<Object>();
+		for (Road road : ContextCreator.getRoadContext().getCoSimSegmentsSnapshot()) {
+			if (road instanceof ConnectorRoad) {
+				jsonData.add(connectorRoadRecord((ConnectorRoad) road));
+			} else {
+				jsonData.add(physicalRoadRecord(road));
+			}
+		}
+		jsonObj.put("data", jsonData);
+		jsonObj.put("status", "ok");
+		return jsonObj;
+	}
+
+	private void appendBridgeVehicleRecord(ArrayList<Object> jsonData, Vehicle vehicle, PositionReference ref) {
+		if (vehicle == null) return;
+		int bridgeVehicleID;
+		boolean privateVehicle;
+		if (vehicle.getVehicleClass() == Vehicle.EV || vehicle.getVehicleClass() == Vehicle.GV) {
+			bridgeVehicleID = ContextCreator.getVehicleContext().getPrivateVID(vehicle.getID());
+			privateVehicle = true;
+		} else {
+			bridgeVehicleID = vehicle.getID();
+			privateVehicle = false;
+		}
+		if (bridgeVehicleID == -1) return;
+
+		HashMap<String, Object> record = new HashMap<String, Object>();
+		record.put("vehicleId", bridgeVehicleID);
+		record.put("isPrivate", privateVehicle);
+		record.put("coordinateTrail", vehicle.getRecentCoordMap(6, true, ref.offset(vehicle)));
+		addVehicleRoadFields(record, vehicle, ref);
+		jsonData.add(record);
+	}
+
+	// --- Vehicle positions, road references and energy ---
+
 	private void addRemainingDistanceFields(HashMap<String, Object> record, Vehicle vehicle) {
 		if (!shouldReportRemainingDistance(vehicle)) return;
 		double remainingDistance = remainingDistance(vehicle);
@@ -905,6 +969,57 @@ public class QueryMessageHandler extends MessageHandler {
 		return ContextCreator.getRoadContext().getEnteringRoadForVehicle(vehicle);
 	}
 
+    private void addVehicleCoordinateFields(HashMap<String, Object> record, Vehicle vehicle,
+            boolean transformCoordinates, PositionReference ref) {
+        Coordinate prevCoord = coordinateForQuery(vehicle.previousCoordBehindFront(ref.offset(vehicle)), transformCoordinates);
+        Coordinate originCoord = null;
+        Coordinate destCoord = null;
+
+        try {
+            originCoord = coordinateForQuery(vehicle.getOriginCoord(), transformCoordinates);
+        } catch (NullPointerException ignored) {
+            originCoord = coordinateForQuery(vehicle.getCurrentCoord(), transformCoordinates);
+        }
+
+        try {
+            destCoord = coordinateForQuery(vehicle.getDestCoord(), transformCoordinates);
+        } catch (NullPointerException ignored) {
+            destCoord = coordinateForQuery(vehicle.getCurrentCoord(), transformCoordinates);
+        }
+
+        putXY(record, "prev", prevCoord);
+        putXY(record, "origin", originCoord);
+        putXY(record, "dest", destCoord);
+    }
+
+    private void addElectricVehicleFields(HashMap<String, Object> record, ElectricVehicle vehicle) {
+        record.put("battery", vehicle.getBatteryLevel());
+        record.put("totalEnergyConsumed", vehicle.getTotalConsume());
+        record.put("tripNumber", vehicle.getNumTrips());
+    }
+
+    private Coordinate coordinateForQuery(Coordinate coord, boolean transformCoordinates) {
+        if (coord == null) return null;
+        Coordinate copy = new Coordinate();
+        copy.x = coord.x;
+        copy.y = coord.y;
+        copy.z = coord.z;
+        if (!transformCoordinates) return copy;
+        try {
+            JTS.transform(copy, copy, SumoXML.getData(GlobalVariables.NETWORK_FILE).transform.inverse());
+        } catch (TransformException e) {
+            ContextCreator.logger.error("Coordinates transformation failed, input x: " + coord.x + " y:" + coord.y);
+        }
+        return copy;
+    }
+
+    private void putXY(HashMap<String, Object> record, String prefix, Coordinate coord) {
+        if (coord == null) return;
+        record.put(prefix + "X", coord.x);
+        record.put(prefix + "Y", coord.y);
+    }
+
+	// --- Live frame summaries ---
 
     private void addFrameSummaryFields(HashMap<String, Object> record) {
         int matchedRequests = 0;
@@ -985,56 +1100,6 @@ public class QueryMessageHandler extends MessageHandler {
         summary.speedCount++;
     }
 
-    private void addVehicleCoordinateFields(HashMap<String, Object> record, Vehicle vehicle,
-            boolean transformCoordinates, PositionReference ref) {
-        Coordinate prevCoord = coordinateForQuery(vehicle.previousCoordBehindFront(ref.offset(vehicle)), transformCoordinates);
-        Coordinate originCoord = null;
-        Coordinate destCoord = null;
-
-        try {
-            originCoord = coordinateForQuery(vehicle.getOriginCoord(), transformCoordinates);
-        } catch (NullPointerException ignored) {
-            originCoord = coordinateForQuery(vehicle.getCurrentCoord(), transformCoordinates);
-        }
-
-        try {
-            destCoord = coordinateForQuery(vehicle.getDestCoord(), transformCoordinates);
-        } catch (NullPointerException ignored) {
-            destCoord = coordinateForQuery(vehicle.getCurrentCoord(), transformCoordinates);
-        }
-
-        putXY(record, "prev", prevCoord);
-        putXY(record, "origin", originCoord);
-        putXY(record, "dest", destCoord);
-    }
-
-    private void addElectricVehicleFields(HashMap<String, Object> record, ElectricVehicle vehicle) {
-        record.put("battery", vehicle.getBatteryLevel());
-        record.put("totalEnergyConsumed", vehicle.getTotalConsume());
-        record.put("tripNumber", vehicle.getNumTrips());
-    }
-
-    private Coordinate coordinateForQuery(Coordinate coord, boolean transformCoordinates) {
-        if (coord == null) return null;
-        Coordinate copy = new Coordinate();
-        copy.x = coord.x;
-        copy.y = coord.y;
-        copy.z = coord.z;
-        if (!transformCoordinates) return copy;
-        try {
-            JTS.transform(copy, copy, SumoXML.getData(GlobalVariables.NETWORK_FILE).transform.inverse());
-        } catch (TransformException e) {
-            ContextCreator.logger.error("Coordinates transformation failed, input x: " + coord.x + " y:" + coord.y);
-        }
-        return copy;
-    }
-
-    private void putXY(HashMap<String, Object> record, String prefix, Coordinate coord) {
-        if (coord == null) return;
-        record.put(prefix + "X", coord.x);
-        record.put(prefix + "Y", coord.y);
-    }
-
     private static class LiveFrameSummary {
         double privateEVEnergy = 0.0;
         double eTaxiEnergy = 0.0;
@@ -1044,9 +1109,109 @@ public class QueryMessageHandler extends MessageHandler {
         int speedCount = 0;
     }
 
-	// =============================================================
-	// ROADS & GEOMETRY
-	// =============================================================
+	// --- Road entry queues ---
+
+	/**
+	* Query vehicles waiting to enter one or more roads from the road departure
+	* queue. For co-simulation roads, this is the queue that is intentionally
+	* held until the external simulator releases the head vehicle.
+	*
+	* <p>Input DATA: list of original segment IDs, or records carrying
+	* {@code segmentId}. If omitted, all queryable segment IDs are returned.
+	* <p>Each queue item carries its effective {@code departureTick}, including
+	* any recovery delay. Compare it with the response's {@code tick} for timing
+	* eligibility; queue order and entrance gap checks still govern admission.
+	*/
+	public HashMap<String, Object> getEnteringVehicleQueue(JSONObject jsonMsg) {
+		HashMap<String, Object> jsonObj = new HashMap<String, Object>();
+		jsonObj.put("tick", ContextCreator.getCurrentTick());
+		if (!jsonMsg.containsKey("data")) {
+			addSegmentIdLists(jsonObj, ContextCreator.getRoadContext().getQueryableOrigIDList());
+			jsonObj.put("status", "ok");
+			return jsonObj;
+		}
+		try {
+			ArrayList<Object> jsonData = new ArrayList<Object>();
+			for (String roadId : parseRoadIDs(jsonMsg.get("data"))) {
+				Road road = findQueryableRoad(roadId);
+				if (road != null) {
+					jsonData.add(roadEnteringQueueRecord(road));
+				} else {
+					HashMap<String, Object> record = new HashMap<String, Object>();
+					record.put("segmentId", roadId);
+					record.put("status", "error");
+					jsonData.add(record);
+				}
+			}
+			jsonObj.put("data", jsonData);
+			jsonObj.put("status", "ok");
+			return jsonObj;
+		} catch (Exception e) {
+			ContextCreator.logger.error("Error processing query: " + e.toString());
+			jsonObj.put("status", "error");
+			return jsonObj;
+		}
+	}
+
+	/**
+	* Convenience query for every co-simulation road's entering queue.
+	*/
+	public HashMap<String, Object> getCoSimEnteringVehicleQueue(JSONObject jsonMsg) {
+		HashMap<String, Object> jsonObj = new HashMap<String, Object>();
+		jsonObj.put("tick", ContextCreator.getCurrentTick());
+		try {
+			ArrayList<Object> jsonData = new ArrayList<Object>();
+			for (Road road : ContextCreator.coSimRoads.values()) {
+				jsonData.add(roadEnteringQueueRecord(road));
+			}
+			jsonObj.put("data", jsonData);
+			jsonObj.put("status", "ok");
+			return jsonObj;
+		} catch (Exception e) {
+			ContextCreator.logger.error("Error processing query: " + e.toString());
+			jsonObj.put("status", "error");
+			return jsonObj;
+		}
+	}
+
+	private HashMap<String, Object> roadEnteringQueueRecord(Road road) {
+		HashMap<String, Object> record = new HashMap<String, Object>();
+		ArrayList<Object> queue = new ArrayList<Object>();
+		for (Vehicle vehicle : road.getEnteringVehicleQueueSnapshot()) {
+			int visibleID = bridgeVehicleID(vehicle);
+			HashMap<String, Object> vehicleRecord = new HashMap<String, Object>();
+			vehicleRecord.put("vehicleId", visibleID);
+			vehicleRecord.put("internalVehicleId", vehicle.getID());
+			vehicleRecord.put("isPrivate", bridgeVehicleType(vehicle));
+			vehicleRecord.put("vehicleClass", vehicle.getVehicleClass());
+			int ready = vehicle.getEarliestEntryTick();
+			vehicleRecord.put("departureTick", ready == Integer.MAX_VALUE ? null : ready);
+			queue.add(vehicleRecord);
+		}
+		record.put("segmentId", road.getOrigID());
+		record.put("controlMode", controlModeName(road.getControlType()));
+		record.put("segmentType", road instanceof ConnectorRoad ? "connector" : "road");
+		if (road instanceof ConnectorRoad) {
+			record.put("laneIndex", null);
+		}
+		record.put("queue", queue);
+		record.put("status", "ok");
+		return record;
+	}
+
+	private int bridgeVehicleID(Vehicle vehicle) {
+		if (bridgeVehicleType(vehicle)) {
+			int privateID = ContextCreator.getVehicleContext().getPrivateVID(vehicle.getID());
+			return privateID >= 0 ? privateID : vehicle.getID();
+		}
+		return vehicle.getID();
+	}
+
+	private boolean bridgeVehicleType(Vehicle vehicle) {
+		return vehicle.getVehicleClass() == Vehicle.EV || vehicle.getVehicleClass() == Vehicle.GV;
+	}
+
+	// --- Road conditions and lane access ---
 
 	/**
 	* Fetch live state for one or more roads.
@@ -1225,101 +1390,47 @@ public class QueryMessageHandler extends MessageHandler {
 		double endLength = 0.0;
 	}
 
-	/**
-	 * Fetch the currently assigned remaining route for one or more vehicles.
-	 *
-	 * <p>Input DATA: one record or a list of {@code {vehicleId, isPrivate}}.
-	 * The route is read from the vehicle; this query does not calculate or change
-	 * a route. The ordered segmentIds path, connector-aware distance, and
-	 * mean/P90 travel-time metrics are returned.
-	 */
-	public HashMap<String, Object> getVehicleRoute(JSONObject jsonMsg) {
-		HashMap<String, Object> jsonObj = new HashMap<String, Object>();
-		jsonObj.put("tick", ContextCreator.getCurrentTick());
-		if (!jsonMsg.containsKey("data")) {
-			jsonObj.put("publicVehicleIds", ContextCreator.getVehicleContext().getPublicVehicleIDList());
-			jsonObj.put("privateVehicleIds", ContextCreator.getVehicleContext().getPrivateVehicleIDList());
-			return jsonObj;
-		}
-
+	/** Query named lanes, or all configured access-controlled lanes when data is omitted. */
+	private HashMap<String, Object> getLaneAccess(JSONObject message) {
+		HashMap<String, Object> response = new HashMap<String, Object>();
 		try {
-			Gson gson = new Gson();
-			String dataJson = jsonMsg.get("data").toString();
-			ArrayList<VehIDVehType> requests = new ArrayList<VehIDVehType>();
-			if (dataJson.trim().startsWith("[")) {
-				TypeToken<Collection<VehIDVehType>> collectionType =
-						new TypeToken<Collection<VehIDVehType>>() {};
-				Collection<VehIDVehType> parsed = gson.fromJson(dataJson, collectionType.getType());
-				if (parsed != null) requests.addAll(parsed);
+			LaneAccessControl.PolicyConfig[] selected = message.containsKey("data")
+					? new Gson().fromJson(message.get("data").toString(), LaneAccessControl.PolicyConfig[].class) : null;
+			if (message.containsKey("data") && selected == null) {
+				throw new IllegalArgumentException("data must be a lane identifier array");
 			}
-			else {
-				VehIDVehType parsed = gson.fromJson(dataJson, VehIDVehType.class);
-				if (parsed != null) requests.add(parsed);
-			}
-
-			ArrayList<Object> jsonData = new ArrayList<Object>();
-			for (VehIDVehType request : requests) {
-				int requestedID = request.vehicleId;
-				PositionReference ref;
-				try {
-					ref = PositionReference.of(jsonMsg, request.posRef);
-				} catch (IllegalArgumentException ex) {
-					jsonData.add(positionError(requestedID, ex));
-					continue;
+			return ContextCreator.runAtStepBoundary(() -> {
+				HashMap<String, Object> result = new HashMap<String, Object>();
+				ArrayList<Object> records = new ArrayList<Object>();
+				if (selected == null) {
+					for (Lane lane : LaneAccessControl.getControlledLanes()) records.add(LaneAccessControl.describe(lane));
+				} else for (LaneAccessControl.PolicyConfig config : selected) {
+					try { records.add(LaneAccessControl.describe(LaneAccessControl.resolveLane(config))); }
+					catch (IllegalArgumentException invalid) {
+						Map<String, Object> record = new LinkedHashMap<String, Object>();
+						if (config != null && config.laneId != null) record.put("laneId", config.laneId);
+						if (config != null && config.laneOrigId != null) record.put("laneOrigId", config.laneOrigId);
+						record.put("status", "error");
+						record.put("errorCode", "INVALID_LANE_ACCESS");
+						record.put("message", invalid.getMessage());
+						records.add(record);
+					}
 				}
-				Vehicle vehicle = request.isPrivate
-						? ContextCreator.getVehicleContext().getPrivateVehicle(requestedID)
-						: ContextCreator.getVehicleContext().getPublicVehicle(requestedID);
-				if (vehicle == null) {
-					HashMap<String, Object> error = errorRecord("vehicleId", requestedID);
-					error.put("isPrivate", request.isPrivate);
-					error.put("errorCode", "VEHICLE_NOT_FOUND");
-					error.put("message", "Vehicle was not found.");
-					jsonData.add(error);
-					continue;
-				}
-
-				HashMap<String, Object> record = new HashMap<String, Object>();
-				record.put("vehicleId", bridgeVehicleID(vehicle));
-				record.put("internalVehicleId", vehicle.getID());
-				record.put("isPrivate", request.isPrivate);
-				record.put("vehicleClass", vehicle.getVehicleClass());
-				record.put("state", vehicle.getState());
-				record.put("originZoneId", vehicle.getOriginID());
-				record.put("destinationZoneId", vehicle.getDestID());
-				addVehicleRoadFields(record, vehicle, ref);
-
-				List<Road> route = vehicle.getRoadPathSnapshot();
-				if (route.isEmpty()) {
-					record.put("status", "error");
-					record.put("errorCode", "ROUTE_NOT_AVAILABLE");
-					record.put("message", "The vehicle currently has no assigned route.");
-					jsonData.add(record);
-					continue;
-				}
-
-				record.put("routeScope", "remainingAssignedRoute");
-				addRouteMetrics(record, route, vehicle);
-				addRemainingDistanceFields(record, vehicle);
-				record.put("status", "ok");
-				if (!RouteContext.isRouteAccessible(route, vehicle.getAccessCategory(), vehicle.canLeaveRestrictedOrigin())) {
-					record.put("status", "error");
-					record.put("errorCode", "ROUTE_ACCESS_RESTRICTED");
-					record.put("travelTime", null);
-					record.put("travelTimeP90", null);
-				}
-				jsonData.add(record);
-			}
-			jsonObj.put("data", jsonData);
-			return jsonObj;
-		}
-		catch (Exception e) {
-			ContextCreator.logger.error("Error processing vehicle-route query: " + e.toString());
-			jsonObj.put("status", "error");
-			jsonObj.put("errorCode", "INVALID_VEHICLE_ROUTE_QUERY");
-			return jsonObj;
+				result.put("status", "ok");
+				result.put("tick", ContextCreator.getCurrentTick());
+				result.put("data", records);
+				return result;
+			});
+		} catch (Exception failure) {
+			response.put("status", "error");
+			response.put("errorCode", failure instanceof IllegalStateException
+					? "SIMULATION_BOUNDARY_UNAVAILABLE" : "INVALID_LANE_ACCESS");
+			response.put("message", failure.getMessage());
+			return response;
 		}
 	}
+
+	// --- Connector paths and road geometry ---
 
 	/**
 	 * Query lane-to-lane paths belonging to a movement-level connector.
@@ -1558,17 +1669,6 @@ public class QueryMessageHandler extends MessageHandler {
 		response.put("connectorIds", connectorIds);
 	}
 
-	private HashMap<String, Object> errorRecord(String idField, Object id) {
-		HashMap<String, Object> record = new HashMap<String, Object>();
-		if (idField != null) record.put(idField, id);
-		record.put("status", "error");
-		return record;
-	}
-
-	private String controlModeName(int controlType) {
-		return controlType == Road.COSIM ? "cosim" : "native";
-	}
-
 	private ArrayList<String> connectorOrigIDs(Collection<Integer> connectorInternalIDs) {
 		ArrayList<String> result = new ArrayList<String>();
 		if (connectorInternalIDs == null) return result;
@@ -1588,6 +1688,149 @@ public class QueryMessageHandler extends MessageHandler {
 		return ContextCreator.getRoadContext() == null ? null
 				: ContextCreator.getRoadContext().getConnector(origID);
 	}
+
+	/**
+	* Fetch the polyline of a road or one of its lanes.
+	*
+	* <p>Input DATA: list of {@code {roadId, laneIndex, transformCoordinates}}.
+	* Use {@code laneIndex = -1} for the road's start/end coordinates;
+	* otherwise the coordinates of the specified lane are returned. If
+	* {@code transformCoordinates} is {@code true} the coordinates are
+	* back-transformed into the network file's source CRS.
+	*
+	* <p>Output DATA: list of {@code {ID, centerline}} records where
+	* {@code centerline} is an array of {@code [x, y, z]} points.
+	*/
+	public HashMap<String, Object> getCenterLine(JSONObject jsonMsg) {
+		HashMap<String, Object> jsonObj = new HashMap<String, Object>();
+		if(!jsonMsg.containsKey("data")) {
+			addSegmentIdLists(jsonObj, ContextCreator.getRoadContext().getQueryableOrigIDList());
+			return jsonObj;
+		}
+		try {
+			Gson gson = new Gson();
+			TypeToken<Collection<RoadIDLaneIndexTransform>> collectionType = new TypeToken<Collection<RoadIDLaneIndexTransform>>() {};
+		Collection<RoadIDLaneIndexTransform> roadIDLaneIndexTransforms = gson.fromJson(jsonMsg.get("data").toString(), collectionType.getType());
+		ArrayList<Object> jsonData = new ArrayList<Object>();
+
+		for(RoadIDLaneIndexTransform roadIDLaneIndexTransform: roadIDLaneIndexTransforms) {
+			Road road = findQueryableRoad(roadIDLaneIndexTransform.segmentId);
+				if (road != null) {
+					HashMap<String, Object> record2 = new HashMap<String, Object>();
+					record2.put("segmentId", road.getOrigID());
+					ArrayList<ArrayList<Double>> res = new ArrayList<ArrayList<Double>>();
+					int laneIndex = roadIDLaneIndexTransform.laneIndex;
+					boolean transformCoordinates = roadIDLaneIndexTransform.transformCoordinates;
+					if (road instanceof ConnectorRoad) {
+						ConnectorRoad connector = (ConnectorRoad) road;
+						record2.put("segmentType", "connector");
+						record2.put("laneIndex", null);
+						res = coordinatesForQuery(
+								connector.getRepresentativeCenterLine(), transformCoordinates);
+						ArrayList<Object> allCenterLines = new ArrayList<Object>();
+						for (List<Coordinate> centerLine : connector.getCenterLines()) {
+							allCenterLines.add(coordinatesForQuery(
+									centerLine, transformCoordinates));
+						}
+						record2.put("centerlines", allCenterLines);
+					}
+					else if(laneIndex < 0) {
+						record2.put("segmentType", "road");
+						Coordinate startCoord = road.getStartCoord();
+						Coordinate endCoord = road.getEndCoord();
+						if(transformCoordinates) {
+							try {
+								JTS.transform(startCoord, startCoord,
+										SumoXML.getData(GlobalVariables.NETWORK_FILE).transform.inverse());
+								JTS.transform(endCoord, endCoord,
+										SumoXML.getData(GlobalVariables.NETWORK_FILE).transform.inverse());
+							} catch (TransformException e) {
+								ContextCreator.logger
+										.error("Coordinates transformation failed, start x: " + startCoord.x + " y:" + startCoord.y);
+								e.printStackTrace();
+							}
+						}
+						ArrayList<Double> startXYZ = new ArrayList<Double>();
+						startXYZ.add(startCoord.x);
+						startXYZ.add(startCoord.y);
+						startXYZ.add(startCoord.z);
+						res.add(startXYZ);
+						ArrayList<Double> endXYZ = new ArrayList<Double>();
+						endXYZ.add(endCoord.x);
+						endXYZ.add(endCoord.y);
+						endXYZ.add(endCoord.z);
+						res.add(endXYZ);
+					}
+					else if(laneIndex < road.getLanes().size()) {
+						record2.put("segmentType", "road");
+						record2.put("laneIndex", laneIndex);
+						if(transformCoordinates) {
+							for(Coordinate coord: road.getLane(laneIndex).getCoords()) {
+								if(coord != null) {
+									Coordinate coord2 = new Coordinate();
+									coord2.x = coord.x;
+									coord2.y = coord.y;
+									coord2.z = coord.z;
+									ArrayList<Double> xyz = new ArrayList<Double>();
+									try {
+										JTS.transform(coord2, coord2,
+												SumoXML.getData(GlobalVariables.NETWORK_FILE).transform.inverse());
+										xyz.add(coord2.x);
+										xyz.add(coord2.y);
+										xyz.add(coord2.z);
+									} catch (TransformException e) {
+										ContextCreator.logger
+												.error("Coordinates transformation failed, input x: " + coord.x + " y:" + coord.y);
+										e.printStackTrace();
+									}
+									res.add(xyz);
+								}
+							}
+						}
+						else {
+							for(Coordinate coord: road.getLane(laneIndex).getCoords()) {
+								ArrayList<Double> xyz = new ArrayList<Double>();
+								xyz.add(coord.x);
+								xyz.add(coord.y);
+								xyz.add(coord.z);
+								res.add(xyz);
+							}
+						}
+					}
+					record2.put("centerline", res);
+					jsonData.add(record2);
+				}
+				else jsonData.add(errorRecord("segmentId", roadIDLaneIndexTransform.segmentId));
+		}
+			jsonObj.put("data", jsonData);
+			return jsonObj;
+		}
+		catch (Exception e) {
+		// Log error and return KO in case of exception
+		ContextCreator.logger.error("Error processing query: " + e.toString());
+		jsonObj.put("status", "error");
+		return jsonObj;
+		}
+	}
+
+	private ArrayList<ArrayList<Double>> coordinatesForQuery(
+			List<Coordinate> coordinates, boolean transformCoordinates) {
+		ArrayList<ArrayList<Double>> result = new ArrayList<ArrayList<Double>>();
+		if (coordinates == null) return result;
+		for (Coordinate coordinate : coordinates) {
+			if (coordinate == null) continue;
+			Coordinate output = coordinateForQuery(coordinate, transformCoordinates);
+			if (output == null) continue;
+			ArrayList<Double> xyz = new ArrayList<Double>();
+			xyz.add(output.x);
+			xyz.add(output.y);
+			xyz.add(output.z);
+			result.add(xyz);
+		}
+		return result;
+	}
+
+	// --- Routing topology and visualization indexes ---
 
 	public HashMap<String, Object> getRoutingTopology(JSONObject jsonMsg) {
 		HashMap<String, Object> jsonObj = new HashMap<String, Object>();
@@ -1717,6 +1960,42 @@ public class QueryMessageHandler extends MessageHandler {
 			this.centerY = centerY;
 		}
 	}
+
+	private synchronized int getVisualizationRoadIndex(Road road) {
+		if (road == null || road.getOrigID() == null || ContextCreator.getRoadContext() == null) {
+			return -1;
+		}
+		int roadCount = ContextCreator.getRoadContext().getAll().size();
+		if (this.roadIndexByOrigIDCache == null || this.roadIndexCacheRoadContext != ContextCreator.getRoadContext()
+				|| this.roadIndexCacheRoadCount != roadCount
+				|| !this.roadIndexByOrigIDCache.containsKey(road.getOrigID())) {
+			rebuildVisualizationRoadIndexCache(roadCount);
+		}
+		Integer index = this.roadIndexByOrigIDCache.get(road.getOrigID());
+		return index == null ? -1 : index.intValue();
+	}
+
+	private void rebuildVisualizationRoadIndexCache(int roadCount) {
+		ArrayList<String> roadIds = new ArrayList<String>();
+		for (Road road : ContextCreator.getRoadContext().getAll()) {
+			if (road == null || road.getOrigID() == null) {
+				continue;
+			}
+			roadIds.add(road.getOrigID());
+		}
+		Collections.sort(roadIds);
+		HashMap<String, Integer> roadIndexByOrigID = new HashMap<String, Integer>();
+		for (int i = 0; i < roadIds.size(); i++) {
+			roadIndexByOrigID.put(roadIds.get(i), i);
+		}
+		this.roadIndexByOrigIDCache = roadIndexByOrigID;
+		this.roadIndexCacheRoadCount = roadCount;
+		this.roadIndexCacheRoadContext = ContextCreator.getRoadContext();
+	}
+
+	// --- Incremental routing metrics ---
+	// Updates depend on the last road snapshot. A changed topology requires a new baseline.
+
 	/**
 	* Return road-level routing metric updates since the last full road snapshot
 	* (loaded through {@link #getRoad}) or the last update query.
@@ -2021,738 +2300,18 @@ public class QueryMessageHandler extends MessageHandler {
 		}
 	}
 
-	private synchronized int getVisualizationRoadIndex(Road road) {
-		if (road == null || road.getOrigID() == null || ContextCreator.getRoadContext() == null) {
-			return -1;
+	// --- Route alternatives and edge weights ---
+
+	// Opening a socket must not consume a vehicle seed. A socket can survive
+	// reset, so restart its independent route choices with the simulation.
+	private Random routeRandom() {
+		long epoch = ContextCreator.getRunEpoch();
+		if (routeEpoch != epoch) {
+			routeRandom = new Random(GlobalVariables.RANDOM_SEED ^ 0x524f555445L); // "ROUTE"
+			routeEpoch = epoch;
 		}
-		int roadCount = ContextCreator.getRoadContext().getAll().size();
-		if (this.roadIndexByOrigIDCache == null || this.roadIndexCacheRoadContext != ContextCreator.getRoadContext()
-				|| this.roadIndexCacheRoadCount != roadCount
-				|| !this.roadIndexByOrigIDCache.containsKey(road.getOrigID())) {
-			rebuildVisualizationRoadIndexCache(roadCount);
-		}
-		Integer index = this.roadIndexByOrigIDCache.get(road.getOrigID());
-		return index == null ? -1 : index.intValue();
+		return routeRandom;
 	}
-
-	private void rebuildVisualizationRoadIndexCache(int roadCount) {
-		ArrayList<String> roadIds = new ArrayList<String>();
-		for (Road road : ContextCreator.getRoadContext().getAll()) {
-			if (road == null || road.getOrigID() == null) {
-				continue;
-			}
-			roadIds.add(road.getOrigID());
-		}
-		Collections.sort(roadIds);
-		HashMap<String, Integer> roadIndexByOrigID = new HashMap<String, Integer>();
-		for (int i = 0; i < roadIds.size(); i++) {
-			roadIndexByOrigID.put(roadIds.get(i), i);
-		}
-		this.roadIndexByOrigIDCache = roadIndexByOrigID;
-		this.roadIndexCacheRoadCount = roadCount;
-		this.roadIndexCacheRoadContext = ContextCreator.getRoadContext();
-	}
-
-	/**
-	* Query vehicles waiting to enter one or more roads from the road departure
-	* queue. For co-simulation roads, this is the queue that is intentionally
-	* held until the external simulator releases the head vehicle.
-	*
-	* <p>Input DATA: list of original segment IDs, or records carrying
-	* {@code segmentId}. If omitted, all queryable segment IDs are returned.
-	* <p>Each queue item carries its effective {@code departureTick}, including
-	* any recovery delay. Compare it with the response's {@code tick} for timing
-	* eligibility; queue order and entrance gap checks still govern admission.
-	*/
-	public HashMap<String, Object> getEnteringVehicleQueue(JSONObject jsonMsg) {
-		HashMap<String, Object> jsonObj = new HashMap<String, Object>();
-		jsonObj.put("tick", ContextCreator.getCurrentTick());
-		if (!jsonMsg.containsKey("data")) {
-			addSegmentIdLists(jsonObj, ContextCreator.getRoadContext().getQueryableOrigIDList());
-			jsonObj.put("status", "ok");
-			return jsonObj;
-		}
-		try {
-			ArrayList<Object> jsonData = new ArrayList<Object>();
-			for (String roadId : parseRoadIDs(jsonMsg.get("data"))) {
-				Road road = findQueryableRoad(roadId);
-				if (road != null) {
-					jsonData.add(roadEnteringQueueRecord(road));
-				} else {
-					HashMap<String, Object> record = new HashMap<String, Object>();
-					record.put("segmentId", roadId);
-					record.put("status", "error");
-					jsonData.add(record);
-				}
-			}
-			jsonObj.put("data", jsonData);
-			jsonObj.put("status", "ok");
-			return jsonObj;
-		} catch (Exception e) {
-			ContextCreator.logger.error("Error processing query: " + e.toString());
-			jsonObj.put("status", "error");
-			return jsonObj;
-		}
-	}
-
-	private ArrayList<Integer> requestIDs(Queue<Request> requests) {
-		ArrayList<Integer> ids = new ArrayList<Integer>();
-		if (requests != null) {
-			for (Request request : requests) {
-				if (request != null) {
-					ids.add(request.getID());
-				}
-			}
-		}
-		return ids;
-	}
-
-	/**
-	* Convenience query for every co-simulation road's entering queue.
-	*/
-	public HashMap<String, Object> getCoSimEnteringVehicleQueue(JSONObject jsonMsg) {
-		HashMap<String, Object> jsonObj = new HashMap<String, Object>();
-		jsonObj.put("tick", ContextCreator.getCurrentTick());
-		try {
-			ArrayList<Object> jsonData = new ArrayList<Object>();
-			for (Road road : ContextCreator.coSimRoads.values()) {
-				jsonData.add(roadEnteringQueueRecord(road));
-			}
-			jsonObj.put("data", jsonData);
-			jsonObj.put("status", "ok");
-			return jsonObj;
-		} catch (Exception e) {
-			ContextCreator.logger.error("Error processing query: " + e.toString());
-			jsonObj.put("status", "error");
-			return jsonObj;
-		}
-	}
-
-	private HashMap<String, Object> roadEnteringQueueRecord(Road road) {
-		HashMap<String, Object> record = new HashMap<String, Object>();
-		ArrayList<Object> queue = new ArrayList<Object>();
-		for (Vehicle vehicle : road.getEnteringVehicleQueueSnapshot()) {
-			int visibleID = bridgeVehicleID(vehicle);
-			HashMap<String, Object> vehicleRecord = new HashMap<String, Object>();
-			vehicleRecord.put("vehicleId", visibleID);
-			vehicleRecord.put("internalVehicleId", vehicle.getID());
-			vehicleRecord.put("isPrivate", bridgeVehicleType(vehicle));
-			vehicleRecord.put("vehicleClass", vehicle.getVehicleClass());
-			int ready = vehicle.getEarliestEntryTick();
-			vehicleRecord.put("departureTick", ready == Integer.MAX_VALUE ? null : ready);
-			queue.add(vehicleRecord);
-		}
-		record.put("segmentId", road.getOrigID());
-		record.put("controlMode", controlModeName(road.getControlType()));
-		record.put("segmentType", road instanceof ConnectorRoad ? "connector" : "road");
-		if (road instanceof ConnectorRoad) {
-			record.put("laneIndex", null);
-		}
-		record.put("queue", queue);
-		record.put("status", "ok");
-		return record;
-	}
-
-	private int bridgeVehicleID(Vehicle vehicle) {
-		if (bridgeVehicleType(vehicle)) {
-			int privateID = ContextCreator.getVehicleContext().getPrivateVID(vehicle.getID());
-			return privateID >= 0 ? privateID : vehicle.getID();
-		}
-		return vehicle.getID();
-	}
-
-	private boolean bridgeVehicleType(Vehicle vehicle) {
-		return vehicle.getVehicleClass() == Vehicle.EV || vehicle.getVehicleClass() == Vehicle.GV;
-	}
-
-	private ArrayList<String> parseRoadIDs(Object data) {
-		ArrayList<String> roadIDs = new ArrayList<String>();
-		if (data instanceof Map<?, ?>) {
-			String roadId = roadIDFromEntry(data);
-			if (roadId != null && !roadId.isEmpty()) roadIDs.add(roadId);
-		} else if (data instanceof Collection<?>) {
-			for (Object entry : (Collection<?>) data) {
-				String roadId = roadIDFromEntry(entry);
-				if (roadId != null && !roadId.isEmpty()) roadIDs.add(roadId);
-			}
-		} else if (data != null) {
-			String value = data.toString();
-			if (value.startsWith("[")) {
-				Gson gson = new Gson();
-				TypeToken<Collection<Object>> collectionType = new TypeToken<Collection<Object>>() {};
-				Collection<Object> parsed = gson.fromJson(value, collectionType.getType());
-				if (parsed != null) {
-					for (Object entry : parsed) {
-						String roadId = roadIDFromEntry(entry);
-						if (roadId != null && !roadId.isEmpty()) roadIDs.add(roadId);
-					}
-				}
-			} else if (value.startsWith("{")) {
-				Gson gson = new Gson();
-				Map<?, ?> parsed = gson.fromJson(value, Map.class);
-				String roadId = roadIDFromEntry(parsed);
-				if (roadId != null && !roadId.isEmpty()) roadIDs.add(roadId);
-			} else if (!value.isEmpty()) {
-				roadIDs.add(value);
-			}
-		}
-		return roadIDs;
-	}
-
-	private String roadIDFromEntry(Object entry) {
-		if (entry == null) return null;
-		if (entry instanceof Map<?, ?>) {
-			Map<?, ?> record = (Map<?, ?>) entry;
-			Object value = record.get("segmentId");
-			return value == null ? null : String.valueOf(value);
-		}
-		return String.valueOf(entry);
-	}
-
-	private ArrayList<IDTransformQuery> parseIDTransformQueries(Object data, String idKey) {
-		ArrayList<IDTransformQuery> requests = new ArrayList<IDTransformQuery>();
-		appendIDTransformQueries(requests, data, false, idKey);
-		return requests;
-	}
-
-	private void appendIDTransformQueries(ArrayList<IDTransformQuery> requests, Object entry,
-			boolean defaultTransformCoord, String idKey) {
-		if (entry instanceof Map<?, ?>) {
-			Map<?, ?> record = (Map<?, ?>) entry;
-			Boolean transform = parseBoolean(record.get("transformCoordinates"));
-			boolean transformCoordinates = transform == null ? defaultTransformCoord : transform.booleanValue();
-			Object idValue = record.get(idKey);
-			Object idsValue = record.get(idKey + "s");
-			if (idValue != null) {
-				requests.add(new IDTransformQuery(parseInteger(idValue), transformCoordinates));
-				return;
-			}
-			if (idsValue != null) {
-				appendIDTransformQueries(requests, idsValue, transformCoordinates, idKey);
-				return;
-			}
-			requests.add(new IDTransformQuery(null, transformCoordinates));
-			return;
-		}
-		if (entry instanceof Iterable<?>) {
-			for (Object value : (Iterable<?>) entry) {
-				appendIDTransformQueries(requests, value, defaultTransformCoord, idKey);
-			}
-			return;
-		}
-		requests.add(new IDTransformQuery(parseInteger(entry), defaultTransformCoord));
-	}
-
-	private static class IDTransformQuery {
-		Integer id;
-		boolean transformCoordinates;
-
-		IDTransformQuery(Integer id, boolean transformCoordinates) {
-			this.id = id;
-			this.transformCoordinates = transformCoordinates;
-		}
-	}
-
-	/**
-	* Fetch the polyline of a road or one of its lanes.
-	*
-	* <p>Input DATA: list of {@code {roadId, laneIndex, transformCoordinates}}.
-	* Use {@code laneIndex = -1} for the road's start/end coordinates;
-	* otherwise the coordinates of the specified lane are returned. If
-	* {@code transformCoordinates} is {@code true} the coordinates are
-	* back-transformed into the network file's source CRS.
-	*
-	* <p>Output DATA: list of {@code {ID, centerline}} records where
-	* {@code centerline} is an array of {@code [x, y, z]} points.
-	*/
-	public HashMap<String, Object> getCenterLine(JSONObject jsonMsg) {
-		HashMap<String, Object> jsonObj = new HashMap<String, Object>();
-		if(!jsonMsg.containsKey("data")) {
-			addSegmentIdLists(jsonObj, ContextCreator.getRoadContext().getQueryableOrigIDList());
-			return jsonObj;
-		}
-		try {
-			Gson gson = new Gson();
-			TypeToken<Collection<RoadIDLaneIndexTransform>> collectionType = new TypeToken<Collection<RoadIDLaneIndexTransform>>() {};
-		Collection<RoadIDLaneIndexTransform> roadIDLaneIndexTransforms = gson.fromJson(jsonMsg.get("data").toString(), collectionType.getType());
-		ArrayList<Object> jsonData = new ArrayList<Object>();
-
-		for(RoadIDLaneIndexTransform roadIDLaneIndexTransform: roadIDLaneIndexTransforms) {
-			Road road = findQueryableRoad(roadIDLaneIndexTransform.segmentId);
-				if (road != null) {
-					HashMap<String, Object> record2 = new HashMap<String, Object>();
-					record2.put("segmentId", road.getOrigID());
-					ArrayList<ArrayList<Double>> res = new ArrayList<ArrayList<Double>>();
-					int laneIndex = roadIDLaneIndexTransform.laneIndex;
-					boolean transformCoordinates = roadIDLaneIndexTransform.transformCoordinates;
-					if (road instanceof ConnectorRoad) {
-						ConnectorRoad connector = (ConnectorRoad) road;
-						record2.put("segmentType", "connector");
-						record2.put("laneIndex", null);
-						res = coordinatesForQuery(
-								connector.getRepresentativeCenterLine(), transformCoordinates);
-						ArrayList<Object> allCenterLines = new ArrayList<Object>();
-						for (List<Coordinate> centerLine : connector.getCenterLines()) {
-							allCenterLines.add(coordinatesForQuery(
-									centerLine, transformCoordinates));
-						}
-						record2.put("centerlines", allCenterLines);
-					}
-					else if(laneIndex < 0) {
-						record2.put("segmentType", "road");
-						Coordinate startCoord = road.getStartCoord();
-						Coordinate endCoord = road.getEndCoord();
-						if(transformCoordinates) {
-							try {
-								JTS.transform(startCoord, startCoord,
-										SumoXML.getData(GlobalVariables.NETWORK_FILE).transform.inverse());
-								JTS.transform(endCoord, endCoord,
-										SumoXML.getData(GlobalVariables.NETWORK_FILE).transform.inverse());
-							} catch (TransformException e) {
-								ContextCreator.logger
-										.error("Coordinates transformation failed, start x: " + startCoord.x + " y:" + startCoord.y);
-								e.printStackTrace();
-							}
-						}
-						ArrayList<Double> startXYZ = new ArrayList<Double>();
-						startXYZ.add(startCoord.x);
-						startXYZ.add(startCoord.y);
-						startXYZ.add(startCoord.z);
-						res.add(startXYZ);
-						ArrayList<Double> endXYZ = new ArrayList<Double>();
-						endXYZ.add(endCoord.x);
-						endXYZ.add(endCoord.y);
-						endXYZ.add(endCoord.z);
-						res.add(endXYZ);
-					}
-					else if(laneIndex < road.getLanes().size()) {
-						record2.put("segmentType", "road");
-						record2.put("laneIndex", laneIndex);
-						if(transformCoordinates) {
-							for(Coordinate coord: road.getLane(laneIndex).getCoords()) {
-								if(coord != null) {
-									Coordinate coord2 = new Coordinate();
-									coord2.x = coord.x;
-									coord2.y = coord.y;
-									coord2.z = coord.z;
-									ArrayList<Double> xyz = new ArrayList<Double>();
-									try {
-										JTS.transform(coord2, coord2,
-												SumoXML.getData(GlobalVariables.NETWORK_FILE).transform.inverse());
-										xyz.add(coord2.x);
-										xyz.add(coord2.y);
-										xyz.add(coord2.z);
-									} catch (TransformException e) {
-										ContextCreator.logger
-												.error("Coordinates transformation failed, input x: " + coord.x + " y:" + coord.y);
-										e.printStackTrace();
-									}
-									res.add(xyz);
-								}
-							}
-						}
-						else {
-							for(Coordinate coord: road.getLane(laneIndex).getCoords()) {
-								ArrayList<Double> xyz = new ArrayList<Double>();
-								xyz.add(coord.x);
-								xyz.add(coord.y);
-								xyz.add(coord.z);
-								res.add(xyz);
-							}
-						}
-					}
-					record2.put("centerline", res);
-					jsonData.add(record2);
-				}
-				else jsonData.add(errorRecord("segmentId", roadIDLaneIndexTransform.segmentId));
-		}
-			jsonObj.put("data", jsonData);
-			return jsonObj;
-		}
-		catch (Exception e) {
-		// Log error and return KO in case of exception
-		ContextCreator.logger.error("Error processing query: " + e.toString());
-		jsonObj.put("status", "error");
-		return jsonObj;
-		}
-	}
-
-	private ArrayList<ArrayList<Double>> coordinatesForQuery(
-			List<Coordinate> coordinates, boolean transformCoordinates) {
-		ArrayList<ArrayList<Double>> result = new ArrayList<ArrayList<Double>>();
-		if (coordinates == null) return result;
-		for (Coordinate coordinate : coordinates) {
-			if (coordinate == null) continue;
-			Coordinate output = coordinateForQuery(coordinate, transformCoordinates);
-			if (output == null) continue;
-			ArrayList<Double> xyz = new ArrayList<Double>();
-			xyz.add(output.x);
-			xyz.add(output.y);
-			xyz.add(output.z);
-			result.add(xyz);
-		}
-		return result;
-	}
-
-	// =============================================================
-	// ZONES
-	// =============================================================
-
-	/**
-	* Fetch live state for one or more zones.
-	*
-	* <p>Input DATA (optional): list of integer zone IDs, records carrying
-	* {@code ID}/{@code id}/{@code zoneId} plus optional
-	* {@code transformCoordinates}, or an object carrying {@code ids} plus optional
-	* {@code transformCoordinates}. If omitted, returns the {@code id_list} of all zones.
-	*
-	* <p>Output DATA: list of {@code {ID, z_type, taxi_demand, bus_demand,
-	* veh_stock, x, y, z, leftTaxiRequests, leftTaxiPassengers,
-	* leftBusRequests, leftBusPassengers}} records. The {@code left*} fields
-	* are cumulative since simulation start at that zone: requests that
-	* abandoned the taxi or bus queue after exceeding maximum wait time, and
-	* passenger totals (sum of {@link Request#getNumPeople()} per abandoned
-	* request). With {@code transformCoordinates = true}, {@code x/y/z} are returned in
-	* the same transformed coordinate frame used by vehicle queries.
-	*/
-	public HashMap<String, Object> getZone(JSONObject jsonMsg) {
-		HashMap<String, Object> jsonObj = new HashMap<String, Object>();
-		if(!jsonMsg.containsKey("data")) {
-			jsonObj.put("zoneIds", ContextCreator.getZoneContext().getIDList());
-			return jsonObj;
-		}
-		try {
-			ArrayList<IDTransformQuery> requests = parseIDTransformQueries(jsonMsg.get("data"), "zoneId");
-		ArrayList<Object> jsonData = new ArrayList<Object>();
-
-		for(IDTransformQuery request: requests) {
-				Zone zone = request.id == null ? null : ContextCreator.getZoneContext().get(request.id.intValue());
-				if (zone != null) {
-					HashMap<String, Object> record2 = new HashMap<String, Object>();
-					record2.put("zoneId", zone.getID());
-					record2.put("zoneType", zone.getZoneType());
-					record2.put("capacity", zone.getRemainingParkingCapacity());
-					record2.put("taxiDemand", zone.getTaxiRequestNum());
-					record2.put("busDemand", zone.getBusRequestNum());
-					record2.put("vehicleStock", zone.getVehicleStock());
-					Coordinate coord = coordinateForQuery(zone.getCoord(), request.transformCoordinates);
-					if (coord != null) {
-						record2.put("x", coord.x);
-						record2.put("y", coord.y);
-						record2.put("z", coord.z);
-					}
-					record2.put("generatedTaxi", zone.numberOfGeneratedTaxiRequest);
-					record2.put("generatedBus", zone.numberOfGeneratedBusRequest);
-					record2.put("generatedPrivateEV", zone.numberOfGeneratedPrivateEVTrip);
-					record2.put("generatedPrivateGV", zone.numberOfGeneratedPrivateGVTrip);
-					record2.put("arrivedPrivateEV", zone.arrivedPrivateEVTrip);
-					record2.put("arrivedPrivateGV", zone.arrivedPrivateGVTrip);
-					record2.put("matchedTaxiRequests", zone.taxiPickupRequest);
-					record2.put("matchedTaxiPassengers", zone.taxiPickupPassengers);
-					record2.put("matchedBusRequests", zone.busPickupRequest);
-					record2.put("matchedBusPassengers", zone.busPickupPassengers);
-					record2.put("pickupTaxiRequests", zone.taxiPickedUpRequest);
-					record2.put("pickupTaxiPassengers", zone.taxiPickedUpPassengers);
-					record2.put("pickupBusRequests", zone.busPickedUpRequest);
-					record2.put("pickupBusPassengers", zone.busPickedUpPassengers);
-					record2.put("dropoffTaxiRequests", zone.taxiServedRequest);
-					record2.put("dropoffTaxiPassengers", zone.taxiServedPassengers);
-					record2.put("dropoffBusRequests", zone.busServedRequest);
-					record2.put("dropoffBusPassengers", zone.busServedPassengers);
-					record2.put("leftTaxiRequests", zone.numberOfLeavedTaxiRequest);
-					record2.put("leftTaxiPassengers", zone.numberOfLeavedTaxiPassengers);
-					record2.put("leftBusRequests", zone.numberOfLeavedBusRequest);
-					record2.put("leftBusPassengers", zone.numberOfLeavedBusPassengers);
-					record2.put("relocatedVehicles", zone.numberOfRelocatedVehicles);
-					record2.put("futureSupply", zone.getFutureSupply());
-					record2.put("futureDemand", zone.getFutureDemand());
-					record2.put("vehicleSurplus", zone.getVehicleSurplus());
-					record2.put("vehicleDeficiency", zone.getVehicleDeficiency());
-					record2.put("taxiDropoffWait", zone.taxiServedPassWaitingTime);
-					record2.put("busDropoffWait", zone.busServedPassWaitingTime);
-					record2.put("taxiLeftWait", zone.taxiLeavedPassWaitingTime);
-					record2.put("busLeftWait", zone.busLeavedPassWaitingTime);
-					record2.put("taxiParkingTime", zone.taxiParkingTime);
-					record2.put("taxiCruisingTime", zone.taxiCruisingTime);
-					jsonData.add(record2);
-				}
-				else jsonData.add(errorRecord("zoneId", request.id));
-		}
-			jsonObj.put("data", jsonData);
-			return jsonObj;
-		}
-		catch (Exception e) {
-		// Log error and return KO in case of exception
-		ContextCreator.logger.error("Error processing query: " + e.toString());
-		jsonObj.put("status", "error");
-		return jsonObj;
-		}
-	}
-
-	// =============================================================
-	// TRAFFIC SIGNALS
-	// =============================================================
-
-	/**
-	* Fetch live state for one or more traffic signals.
-	*
-	* <p>Input DATA (optional): list of integer signal IDs. If omitted,
-	* returns the {@code id_list} of all signals.
-	*
-	* <p>Output DATA: list of {@code {ID, groupID, state, nex_state,
-	* next_update_time, phase_ticks}} records.
-	*/
-	public HashMap<String, Object> getSignal(JSONObject jsonMsg) {
-		HashMap<String, Object> jsonObj = new HashMap<String, Object>();
-		if(!jsonMsg.containsKey("data")) {
-			jsonObj.put("signalIds", ContextCreator.getSignalContext().getIDList());
-			return jsonObj;
-		}
-		try {
-			Gson gson = new Gson();
-			TypeToken<Collection<Integer>> collectionType = new TypeToken<Collection<Integer>>() {};
-		Collection<Integer> IDs = gson.fromJson(jsonMsg.get("data").toString(), collectionType.getType());
-		ArrayList<Object> jsonData = new ArrayList<Object>();
-
-		for(int id: IDs) {
-			Signal signal = ContextCreator.getSignalContext().get(id);
-				if (signal != null) {
-					HashMap<String, Object> record2 = new HashMap<String, Object>();
-					record2.put("signalId", signal.getID());
-					record2.put("signalGroupId", signal.getGroupID());
-					record2.put("state", signal.getState());
-					record2.put("nextState", signal.getNextState());
-					record2.put("nextUpdateTime", signal.getNextUpdateTick());
-					record2.put("phaseTicks", signal.getPhaseTick());
-					jsonData.add(record2);
-				}
-				else jsonData.add(errorRecord("signalId", id));
-		}
-			jsonObj.put("data", jsonData);
-			return jsonObj;
-		}
-		catch (Exception e) {
-		// Log error and return KO in case of exception
-		ContextCreator.logger.error("Error processing query: " + e.toString());
-		jsonObj.put("status", "error");
-		return jsonObj;
-		}
-	}
-
-	/**
-	* Resolve a signal group (the SUMO origID identifying a co-located
-	* group of signal heads) to the internal METS-R signal IDs belonging
-	* to it.
-	*
-	* <p>Input DATA (optional): list of signal group origIDs. If omitted,
-	* returns the {@code id_list} of all known group origIDs.
-	*
-	* <p>Output DATA: list of {@code {groupID, signalIDs}} records.
-	*/
-	public HashMap<String, Object> getSignalGroup(JSONObject jsonMsg){
-		HashMap<String, Object> jsonObj = new HashMap<String, Object>();
-		if(!jsonMsg.containsKey("data")) {
-			jsonObj.put("signalGroupIds", ContextCreator.getSignalContext().getAllGroupIDs());
-			return jsonObj;
-		}
-		try {
-			Gson gson = new Gson();
-			TypeToken<Collection<String>> collectionType = new TypeToken<Collection<String>>() {};
-		Collection<String> IDs = gson.fromJson(jsonMsg.get("data").toString(), collectionType.getType());
-		ArrayList<Object> jsonData = new ArrayList<Object>();
-
-		for(String id: IDs) {
-			List<Integer> signalGroup = ContextCreator.getSignalContext().getOneGroup(id);
-				if (signalGroup != null) {
-					HashMap<String, Object> record2 = new HashMap<String, Object>();
-					record2.put("signalGroupId", id);
-					record2.put("signalIds", signalGroup);
-					jsonData.add(record2);
-				}
-				else jsonData.add(errorRecord("signalGroupId", id));
-		}
-			jsonObj.put("data", jsonData);
-			return jsonObj;
-		}
-		catch (Exception e) {
-		// Log error and return KO in case of exception
-		ContextCreator.logger.error("Error processing query: " + e.toString());
-		jsonObj.put("status", "error");
-		return jsonObj;
-		}
-	}
-
-	/**
-	* Resolve the signal controlling a specific upstream-to-downstream
-	* road connection (i.e. a turning movement at a junction).
-	*
-	* <p>Input DATA: list of {@code {upStreamRoad, downStreamRoad}} where
-	* both are original road IDs.
-	*
-	* <p>Output DATA: list of {@code {upStreamRoad, downStreamRoad,
-	* signalId, state, next_state, next_update_tick, phase_ticks,
-	* junction_id, STATUS, REASON?}} records.
-	*/
-	public HashMap<String, Object> getSignalForConnection(JSONObject jsonMsg) {
-		HashMap<String, Object> jsonObj = new HashMap<String, Object>();
-		if(!jsonMsg.containsKey("data")) {
-			jsonObj.put("message", "No DATA field found. Expected: [{upStreamRoad, downStreamRoad}, ...]");
-			jsonObj.put("status", "error");
-			return jsonObj;
-		}
-		try {
-			Gson gson = new Gson();
-			TypeToken<Collection<UpStreamRoadDownStreamRoad>> collectionType = new TypeToken<Collection<UpStreamRoadDownStreamRoad>>() {};
-			Collection<UpStreamRoadDownStreamRoad> connections = gson.fromJson(jsonMsg.get("data").toString(), collectionType.getType());
-			ArrayList<Object> jsonData = new ArrayList<Object>();
-
-			for(UpStreamRoadDownStreamRoad connection: connections) {
-				// Find roads by their original IDs
-				Road upStreamRoad = ContextCreator.getCityContext().findRoadWithOrigID(connection.upstreamRoadId);
-				Road downStreamRoad = ContextCreator.getCityContext().findRoadWithOrigID(connection.downstreamRoadId);
-
-				if (upStreamRoad == null || downStreamRoad == null) {
-					HashMap<String, Object> record2 = new HashMap<String, Object>();
-					record2.put("upstreamRoadId", connection.upstreamRoadId);
-					record2.put("downstreamRoadId", connection.downstreamRoadId);
-					record2.put("status", "error");
-					record2.put("errorCode", upStreamRoad == null ? "Upstream road not found" : "Downstream road not found");
-					jsonData.add(record2);
-					continue;
-				}
-
-				// Get the junction at the downstream end of the upstream road
-				int junctionID = upStreamRoad.getDownStreamJunction();
-				Junction junction = ContextCreator.getJunctionContext().get(junctionID);
-
-				if (junction == null) {
-					HashMap<String, Object> record2 = new HashMap<String, Object>();
-					record2.put("upstreamRoadId", connection.upstreamRoadId);
-					record2.put("downstreamRoadId", connection.downstreamRoadId);
-					record2.put("status", "error");
-					record2.put("errorCode", "No junction found at the connection");
-					jsonData.add(record2);
-					continue;
-				}
-
-				// Get the signal for this connection
-				Signal signal = junction.getSignal(upStreamRoad.getID(), downStreamRoad.getID());
-
-				if (signal != null) {
-					HashMap<String, Object> record2 = new HashMap<String, Object>();
-					record2.put("upstreamRoadId", connection.upstreamRoadId);
-					record2.put("downstreamRoadId", connection.downstreamRoadId);
-					record2.put("signalId", signal.getID());
-					record2.put("state", signal.getState());
-					record2.put("nextState", signal.getNextState());
-					record2.put("nextUpdateTick", signal.getNextUpdateTick());
-					record2.put("phaseTicks", signal.getPhaseTick());
-					record2.put("junctionId", junctionID);
-					record2.put("status", "ok");
-					jsonData.add(record2);
-				}
-				else {
-					HashMap<String, Object> record2 = new HashMap<String, Object>();
-					record2.put("upstreamRoadId", connection.upstreamRoadId);
-					record2.put("downstreamRoadId", connection.downstreamRoadId);
-					record2.put("status", "error");
-					record2.put("errorCode", "No signal found for this connection (junction control type: " + junction.getControlType() + ")");
-					jsonData.add(record2);
-				}
-			}
-			jsonObj.put("data", jsonData);
-			return jsonObj;
-		}
-		catch (Exception e) {
-			// Log error and return KO in case of exception
-			ContextCreator.logger.error("Error processing query: " + e.toString());
-			jsonObj.put("status", "error");
-			return jsonObj;
-		}
-	}
-
-	// =============================================================
-	// CHARGING STATIONS
-	// =============================================================
-
-	/**
-	* Fetch live state for one or more charging stations.
-	*
-	* <p>Input DATA (optional): list of integer station IDs, records carrying
-	* {@code ID}/{@code id}/{@code stationID}/{@code chargingStationId} plus optional
-	* {@code transformCoordinates}, or an object carrying {@code ids} plus optional
-	* {@code transformCoordinates}. If omitted, returns the {@code id_list} of all stations.
-	*
-	* <p>Output DATA: list of {@code {ID, l2_charger, dcfc_charger,
-	* l2_price, dcfc_price, bus_charger, num_available_l2,
-	* num_available_dcfc, departureRoad, arrivalRoad, pending_ev,
-	* queue_l2, queue_dcfc, charging_l2, charging_dcfc, x, y, z}} records.
-	* With {@code transformCoordinates = true}, {@code x/y/z} are returned in the
-	* same transformed coordinate frame used by vehicle queries.
-	*/
-	public HashMap<String, Object> getChargingStation(JSONObject jsonMsg) {
-		HashMap<String, Object> jsonObj = new HashMap<String, Object>();
-		if(!jsonMsg.containsKey("data")) {
-			jsonObj.put("chargingStationIds", ContextCreator.getChargingStationContext().getIDList());
-			return jsonObj;
-		}
-		try {
-			ArrayList<IDTransformQuery> requests = parseIDTransformQueries(
-					jsonMsg.get("data"), "chargingStationId");
-		ArrayList<Object> jsonData = new ArrayList<Object>();
-
-		for(IDTransformQuery request: requests) {
-				ChargingStation cs = request.id == null ? null : ContextCreator.getChargingStationContext().get(request.id.intValue());
-				if (cs != null) {
-					HashMap<String, Object> record2 = new HashMap<String, Object>();
-					record2.put("chargingStationId", cs.getID());
-					record2.put("level2ChargerCount", cs.numCharger(ChargingStation.L2));
-					record2.put("level3ChargerCount", cs.numCharger(ChargingStation.L3));
-					record2.put("level2Price", cs.getPrice(ChargingStation.L2));
-					record2.put("level3Price", cs.getPrice(ChargingStation.L3));
-					record2.put("busChargerCount", cs.numCharger(ChargingStation.BUS));
-					record2.put("availableLevel2ChargerCount", cs.capacity(ChargingStation.L2));
-					record2.put("availableLevel3ChargerCount", cs.capacity(ChargingStation.L3));
-					record2.put("availableBusChargerCount", cs.capacityBus());
-					record2.put("departureRoadId", cs.getClosestRoad(false));
-					record2.put("arrivalRoadId", cs.getClosestRoad(true));
-					record2.put("pendingEvCount", cs.getPendingEVCount());
-					record2.put("pendingBusCount", cs.getPendingBusCount());
-					record2.put("level2QueueCount", cs.getQueuedL2Count());
-					record2.put("level3QueueCount", cs.getQueuedL3Count());
-					record2.put("busQueueCount", cs.getQueuedBusCount());
-					record2.put("chargingLevel2Count", cs.getChargingL2Count());
-					record2.put("chargingLevel3Count", cs.getChargingL3Count());
-					record2.put("chargingBusCount", cs.getChargingBusCount());
-					record2.put("chargedVehicleCount", cs.numChargedCar.get());
-					record2.put("chargedBusCount", cs.numChargedBus.get());
-					record2.put("level2WaitingTime", cs.waitingTimeL2());
-					record2.put("level3WaitingTime", cs.waitingTimeL3());
-					record2.put("active", cs.hasChargingVehicles());
-					Coordinate coord = coordinateForQuery(cs.getCoord(), request.transformCoordinates);
-					if (coord != null) {
-						record2.put("x", coord.x);
-						record2.put("y", coord.y);
-						record2.put("z", coord.z);
-					}
-					jsonData.add(record2);
-				}
-				else jsonData.add(errorRecord("chargingStationId", request.id));
-		}
-			jsonObj.put("data", jsonData);
-			return jsonObj;
-		}
-		catch (Exception e) {
-		// Log error and return KO in case of exception
-		ContextCreator.logger.error("Error processing query: " + e.toString());
-		jsonObj.put("status", "error");
-		return jsonObj;
-		}
-	}
-
-	// =============================================================
-	// ROUTES & ROUTING WEIGHTS
-	// =============================================================
 
 	/**
 	* Single shortest-path route between two world coordinates.
@@ -3048,6 +2607,8 @@ public class QueryMessageHandler extends MessageHandler {
 		}
 	}
 
+	// --- Route metrics ---
+
 	private void addRouteMetrics(HashMap<String, Object> record,
 			List<Road> roadList) {
 		addRouteMetrics(record, roadList, null);
@@ -3216,9 +2777,353 @@ public class QueryMessageHandler extends MessageHandler {
 		}
 	}
 
-	// =============================================================
-	// BUS ROUTES
-	// =============================================================
+	// --- Zones, charging stations and signals ---
+
+	/**
+	* Fetch live state for one or more zones.
+	*
+	* <p>Input DATA (optional): list of integer zone IDs, records carrying
+	* {@code ID}/{@code id}/{@code zoneId} plus optional
+	* {@code transformCoordinates}, or an object carrying {@code ids} plus optional
+	* {@code transformCoordinates}. If omitted, returns the {@code id_list} of all zones.
+	*
+	* <p>Output DATA: list of {@code {ID, z_type, taxi_demand, bus_demand,
+	* veh_stock, x, y, z, leftTaxiRequests, leftTaxiPassengers,
+	* leftBusRequests, leftBusPassengers}} records. The {@code left*} fields
+	* are cumulative since simulation start at that zone: requests that
+	* abandoned the taxi or bus queue after exceeding maximum wait time, and
+	* passenger totals (sum of {@link Request#getNumPeople()} per abandoned
+	* request). With {@code transformCoordinates = true}, {@code x/y/z} are returned in
+	* the same transformed coordinate frame used by vehicle queries.
+	*/
+	public HashMap<String, Object> getZone(JSONObject jsonMsg) {
+		HashMap<String, Object> jsonObj = new HashMap<String, Object>();
+		if(!jsonMsg.containsKey("data")) {
+			jsonObj.put("zoneIds", ContextCreator.getZoneContext().getIDList());
+			return jsonObj;
+		}
+		try {
+			ArrayList<IDTransformQuery> requests = parseIDTransformQueries(jsonMsg.get("data"), "zoneId");
+		ArrayList<Object> jsonData = new ArrayList<Object>();
+
+		for(IDTransformQuery request: requests) {
+				Zone zone = request.id == null ? null : ContextCreator.getZoneContext().get(request.id.intValue());
+				if (zone != null) {
+					HashMap<String, Object> record2 = new HashMap<String, Object>();
+					record2.put("zoneId", zone.getID());
+					record2.put("zoneType", zone.getZoneType());
+					record2.put("capacity", zone.getRemainingParkingCapacity());
+					record2.put("taxiDemand", zone.getTaxiRequestNum());
+					record2.put("busDemand", zone.getBusRequestNum());
+					record2.put("vehicleStock", zone.getVehicleStock());
+					Coordinate coord = coordinateForQuery(zone.getCoord(), request.transformCoordinates);
+					if (coord != null) {
+						record2.put("x", coord.x);
+						record2.put("y", coord.y);
+						record2.put("z", coord.z);
+					}
+					record2.put("generatedTaxi", zone.numberOfGeneratedTaxiRequest);
+					record2.put("generatedBus", zone.numberOfGeneratedBusRequest);
+					record2.put("generatedPrivateEV", zone.numberOfGeneratedPrivateEVTrip);
+					record2.put("generatedPrivateGV", zone.numberOfGeneratedPrivateGVTrip);
+					record2.put("arrivedPrivateEV", zone.arrivedPrivateEVTrip);
+					record2.put("arrivedPrivateGV", zone.arrivedPrivateGVTrip);
+					record2.put("matchedTaxiRequests", zone.taxiPickupRequest);
+					record2.put("matchedTaxiPassengers", zone.taxiPickupPassengers);
+					record2.put("matchedBusRequests", zone.busPickupRequest);
+					record2.put("matchedBusPassengers", zone.busPickupPassengers);
+					record2.put("pickupTaxiRequests", zone.taxiPickedUpRequest);
+					record2.put("pickupTaxiPassengers", zone.taxiPickedUpPassengers);
+					record2.put("pickupBusRequests", zone.busPickedUpRequest);
+					record2.put("pickupBusPassengers", zone.busPickedUpPassengers);
+					record2.put("dropoffTaxiRequests", zone.taxiServedRequest);
+					record2.put("dropoffTaxiPassengers", zone.taxiServedPassengers);
+					record2.put("dropoffBusRequests", zone.busServedRequest);
+					record2.put("dropoffBusPassengers", zone.busServedPassengers);
+					record2.put("leftTaxiRequests", zone.numberOfLeavedTaxiRequest);
+					record2.put("leftTaxiPassengers", zone.numberOfLeavedTaxiPassengers);
+					record2.put("leftBusRequests", zone.numberOfLeavedBusRequest);
+					record2.put("leftBusPassengers", zone.numberOfLeavedBusPassengers);
+					record2.put("relocatedVehicles", zone.numberOfRelocatedVehicles);
+					record2.put("futureSupply", zone.getFutureSupply());
+					record2.put("futureDemand", zone.getFutureDemand());
+					record2.put("vehicleSurplus", zone.getVehicleSurplus());
+					record2.put("vehicleDeficiency", zone.getVehicleDeficiency());
+					record2.put("taxiDropoffWait", zone.taxiServedPassWaitingTime);
+					record2.put("busDropoffWait", zone.busServedPassWaitingTime);
+					record2.put("taxiLeftWait", zone.taxiLeavedPassWaitingTime);
+					record2.put("busLeftWait", zone.busLeavedPassWaitingTime);
+					record2.put("taxiParkingTime", zone.taxiParkingTime);
+					record2.put("taxiCruisingTime", zone.taxiCruisingTime);
+					jsonData.add(record2);
+				}
+				else jsonData.add(errorRecord("zoneId", request.id));
+		}
+			jsonObj.put("data", jsonData);
+			return jsonObj;
+		}
+		catch (Exception e) {
+		// Log error and return KO in case of exception
+		ContextCreator.logger.error("Error processing query: " + e.toString());
+		jsonObj.put("status", "error");
+		return jsonObj;
+		}
+	}
+
+	/**
+	* Fetch live state for one or more charging stations.
+	*
+	* <p>Input DATA (optional): list of integer station IDs, records carrying
+	* {@code ID}/{@code id}/{@code stationID}/{@code chargingStationId} plus optional
+	* {@code transformCoordinates}, or an object carrying {@code ids} plus optional
+	* {@code transformCoordinates}. If omitted, returns the {@code id_list} of all stations.
+	*
+	* <p>Output DATA: list of {@code {ID, l2_charger, dcfc_charger,
+	* l2_price, dcfc_price, bus_charger, num_available_l2,
+	* num_available_dcfc, departureRoad, arrivalRoad, pending_ev,
+	* queue_l2, queue_dcfc, charging_l2, charging_dcfc, x, y, z}} records.
+	* With {@code transformCoordinates = true}, {@code x/y/z} are returned in the
+	* same transformed coordinate frame used by vehicle queries.
+	*/
+	public HashMap<String, Object> getChargingStation(JSONObject jsonMsg) {
+		HashMap<String, Object> jsonObj = new HashMap<String, Object>();
+		if(!jsonMsg.containsKey("data")) {
+			jsonObj.put("chargingStationIds", ContextCreator.getChargingStationContext().getIDList());
+			return jsonObj;
+		}
+		try {
+			ArrayList<IDTransformQuery> requests = parseIDTransformQueries(
+					jsonMsg.get("data"), "chargingStationId");
+		ArrayList<Object> jsonData = new ArrayList<Object>();
+
+		for(IDTransformQuery request: requests) {
+				ChargingStation cs = request.id == null ? null : ContextCreator.getChargingStationContext().get(request.id.intValue());
+				if (cs != null) {
+					HashMap<String, Object> record2 = new HashMap<String, Object>();
+					record2.put("chargingStationId", cs.getID());
+					record2.put("level2ChargerCount", cs.numCharger(ChargingStation.L2));
+					record2.put("level3ChargerCount", cs.numCharger(ChargingStation.L3));
+					record2.put("level2Price", cs.getPrice(ChargingStation.L2));
+					record2.put("level3Price", cs.getPrice(ChargingStation.L3));
+					record2.put("busChargerCount", cs.numCharger(ChargingStation.BUS));
+					record2.put("availableLevel2ChargerCount", cs.capacity(ChargingStation.L2));
+					record2.put("availableLevel3ChargerCount", cs.capacity(ChargingStation.L3));
+					record2.put("availableBusChargerCount", cs.capacityBus());
+					record2.put("departureRoadId", cs.getClosestRoad(false));
+					record2.put("arrivalRoadId", cs.getClosestRoad(true));
+					record2.put("pendingEvCount", cs.getPendingEVCount());
+					record2.put("pendingBusCount", cs.getPendingBusCount());
+					record2.put("level2QueueCount", cs.getQueuedL2Count());
+					record2.put("level3QueueCount", cs.getQueuedL3Count());
+					record2.put("busQueueCount", cs.getQueuedBusCount());
+					record2.put("chargingLevel2Count", cs.getChargingL2Count());
+					record2.put("chargingLevel3Count", cs.getChargingL3Count());
+					record2.put("chargingBusCount", cs.getChargingBusCount());
+					record2.put("chargedVehicleCount", cs.numChargedCar.get());
+					record2.put("chargedBusCount", cs.numChargedBus.get());
+					record2.put("level2WaitingTime", cs.waitingTimeL2());
+					record2.put("level3WaitingTime", cs.waitingTimeL3());
+					record2.put("active", cs.hasChargingVehicles());
+					Coordinate coord = coordinateForQuery(cs.getCoord(), request.transformCoordinates);
+					if (coord != null) {
+						record2.put("x", coord.x);
+						record2.put("y", coord.y);
+						record2.put("z", coord.z);
+					}
+					jsonData.add(record2);
+				}
+				else jsonData.add(errorRecord("chargingStationId", request.id));
+		}
+			jsonObj.put("data", jsonData);
+			return jsonObj;
+		}
+		catch (Exception e) {
+		// Log error and return KO in case of exception
+		ContextCreator.logger.error("Error processing query: " + e.toString());
+		jsonObj.put("status", "error");
+		return jsonObj;
+		}
+	}
+
+	/**
+	* Fetch live state for one or more traffic signals.
+	*
+	* <p>Input DATA (optional): list of integer signal IDs. If omitted,
+	* returns the {@code id_list} of all signals.
+	*
+	* <p>Output DATA: list of {@code {ID, groupID, state, nex_state,
+	* next_update_time, phase_ticks}} records.
+	*/
+	public HashMap<String, Object> getSignal(JSONObject jsonMsg) {
+		HashMap<String, Object> jsonObj = new HashMap<String, Object>();
+		if(!jsonMsg.containsKey("data")) {
+			jsonObj.put("signalIds", ContextCreator.getSignalContext().getIDList());
+			return jsonObj;
+		}
+		try {
+			Gson gson = new Gson();
+			TypeToken<Collection<Integer>> collectionType = new TypeToken<Collection<Integer>>() {};
+		Collection<Integer> IDs = gson.fromJson(jsonMsg.get("data").toString(), collectionType.getType());
+		ArrayList<Object> jsonData = new ArrayList<Object>();
+
+		for(int id: IDs) {
+			Signal signal = ContextCreator.getSignalContext().get(id);
+				if (signal != null) {
+					HashMap<String, Object> record2 = new HashMap<String, Object>();
+					record2.put("signalId", signal.getID());
+					record2.put("signalGroupId", signal.getGroupID());
+					record2.put("state", signal.getState());
+					record2.put("nextState", signal.getNextState());
+					record2.put("nextUpdateTime", signal.getNextUpdateTick());
+					record2.put("phaseTicks", signal.getPhaseTick());
+					jsonData.add(record2);
+				}
+				else jsonData.add(errorRecord("signalId", id));
+		}
+			jsonObj.put("data", jsonData);
+			return jsonObj;
+		}
+		catch (Exception e) {
+		// Log error and return KO in case of exception
+		ContextCreator.logger.error("Error processing query: " + e.toString());
+		jsonObj.put("status", "error");
+		return jsonObj;
+		}
+	}
+
+	/**
+	* Resolve a signal group (the SUMO origID identifying a co-located
+	* group of signal heads) to the internal METS-R signal IDs belonging
+	* to it.
+	*
+	* <p>Input DATA (optional): list of signal group origIDs. If omitted,
+	* returns the {@code id_list} of all known group origIDs.
+	*
+	* <p>Output DATA: list of {@code {groupID, signalIDs}} records.
+	*/
+	public HashMap<String, Object> getSignalGroup(JSONObject jsonMsg){
+		HashMap<String, Object> jsonObj = new HashMap<String, Object>();
+		if(!jsonMsg.containsKey("data")) {
+			jsonObj.put("signalGroupIds", ContextCreator.getSignalContext().getAllGroupIDs());
+			return jsonObj;
+		}
+		try {
+			Gson gson = new Gson();
+			TypeToken<Collection<String>> collectionType = new TypeToken<Collection<String>>() {};
+		Collection<String> IDs = gson.fromJson(jsonMsg.get("data").toString(), collectionType.getType());
+		ArrayList<Object> jsonData = new ArrayList<Object>();
+
+		for(String id: IDs) {
+			List<Integer> signalGroup = ContextCreator.getSignalContext().getOneGroup(id);
+				if (signalGroup != null) {
+					HashMap<String, Object> record2 = new HashMap<String, Object>();
+					record2.put("signalGroupId", id);
+					record2.put("signalIds", signalGroup);
+					jsonData.add(record2);
+				}
+				else jsonData.add(errorRecord("signalGroupId", id));
+		}
+			jsonObj.put("data", jsonData);
+			return jsonObj;
+		}
+		catch (Exception e) {
+		// Log error and return KO in case of exception
+		ContextCreator.logger.error("Error processing query: " + e.toString());
+		jsonObj.put("status", "error");
+		return jsonObj;
+		}
+	}
+
+	/**
+	* Resolve the signal controlling a specific upstream-to-downstream
+	* road connection (i.e. a turning movement at a junction).
+	*
+	* <p>Input DATA: list of {@code {upStreamRoad, downStreamRoad}} where
+	* both are original road IDs.
+	*
+	* <p>Output DATA: list of {@code {upStreamRoad, downStreamRoad,
+	* signalId, state, next_state, next_update_tick, phase_ticks,
+	* junction_id, STATUS, REASON?}} records.
+	*/
+	public HashMap<String, Object> getSignalForConnection(JSONObject jsonMsg) {
+		HashMap<String, Object> jsonObj = new HashMap<String, Object>();
+		if(!jsonMsg.containsKey("data")) {
+			jsonObj.put("message", "No DATA field found. Expected: [{upStreamRoad, downStreamRoad}, ...]");
+			jsonObj.put("status", "error");
+			return jsonObj;
+		}
+		try {
+			Gson gson = new Gson();
+			TypeToken<Collection<UpStreamRoadDownStreamRoad>> collectionType = new TypeToken<Collection<UpStreamRoadDownStreamRoad>>() {};
+			Collection<UpStreamRoadDownStreamRoad> connections = gson.fromJson(jsonMsg.get("data").toString(), collectionType.getType());
+			ArrayList<Object> jsonData = new ArrayList<Object>();
+
+			for(UpStreamRoadDownStreamRoad connection: connections) {
+				// Find roads by their original IDs
+				Road upStreamRoad = ContextCreator.getCityContext().findRoadWithOrigID(connection.upstreamRoadId);
+				Road downStreamRoad = ContextCreator.getCityContext().findRoadWithOrigID(connection.downstreamRoadId);
+
+				if (upStreamRoad == null || downStreamRoad == null) {
+					HashMap<String, Object> record2 = new HashMap<String, Object>();
+					record2.put("upstreamRoadId", connection.upstreamRoadId);
+					record2.put("downstreamRoadId", connection.downstreamRoadId);
+					record2.put("status", "error");
+					record2.put("errorCode", upStreamRoad == null ? "Upstream road not found" : "Downstream road not found");
+					jsonData.add(record2);
+					continue;
+				}
+
+				// Get the junction at the downstream end of the upstream road
+				int junctionID = upStreamRoad.getDownStreamJunction();
+				Junction junction = ContextCreator.getJunctionContext().get(junctionID);
+
+				if (junction == null) {
+					HashMap<String, Object> record2 = new HashMap<String, Object>();
+					record2.put("upstreamRoadId", connection.upstreamRoadId);
+					record2.put("downstreamRoadId", connection.downstreamRoadId);
+					record2.put("status", "error");
+					record2.put("errorCode", "No junction found at the connection");
+					jsonData.add(record2);
+					continue;
+				}
+
+				// Get the signal for this connection
+				Signal signal = junction.getSignal(upStreamRoad.getID(), downStreamRoad.getID());
+
+				if (signal != null) {
+					HashMap<String, Object> record2 = new HashMap<String, Object>();
+					record2.put("upstreamRoadId", connection.upstreamRoadId);
+					record2.put("downstreamRoadId", connection.downstreamRoadId);
+					record2.put("signalId", signal.getID());
+					record2.put("state", signal.getState());
+					record2.put("nextState", signal.getNextState());
+					record2.put("nextUpdateTick", signal.getNextUpdateTick());
+					record2.put("phaseTicks", signal.getPhaseTick());
+					record2.put("junctionId", junctionID);
+					record2.put("status", "ok");
+					jsonData.add(record2);
+				}
+				else {
+					HashMap<String, Object> record2 = new HashMap<String, Object>();
+					record2.put("upstreamRoadId", connection.upstreamRoadId);
+					record2.put("downstreamRoadId", connection.downstreamRoadId);
+					record2.put("status", "error");
+					record2.put("errorCode", "No signal found for this connection (junction control type: " + junction.getControlType() + ")");
+					jsonData.add(record2);
+				}
+			}
+			jsonObj.put("data", jsonData);
+			return jsonObj;
+		}
+		catch (Exception e) {
+			// Log error and return KO in case of exception
+			ContextCreator.logger.error("Error processing query: " + e.toString());
+			jsonObj.put("status", "error");
+			return jsonObj;
+		}
+	}
+
+	// --- Bus routes and assigned vehicles ---
 
 	/**
 	* Fetch the stop list of one or more bus routes.
@@ -3268,9 +3173,61 @@ public class QueryMessageHandler extends MessageHandler {
 		}
 	}
 
-	// =============================================================
-	// RIDE-HAILING REQUESTS & AVAILABLE TAXIS
-	// =============================================================
+	/**
+	* List the bus IDs currently assigned to each named bus route.
+	*
+	* <p>Input DATA (optional): list of route names. If omitted, returns
+	* {@code id_list} / {@code orig_id} of all known routes.
+	*
+	* <p>Output DATA: list of {@code {routeName, routeID, busIDs}}
+	* records.
+	*/
+	public HashMap<String, Object> getBusWithRoute(JSONObject jsonMsg){
+		HashMap<String, Object> jsonObj = new HashMap<String, Object>();
+		if(!jsonMsg.containsKey("data")) {
+			jsonObj.put("routeIds", ContextCreator.bus_schedule.getRouteIDs());
+			jsonObj.put("routeNames", ContextCreator.bus_schedule.getRouteNames());
+			return jsonObj;
+		}
+
+		try {
+			Gson gson = new Gson();
+			TypeToken<Collection<String>> collectionType = new TypeToken<Collection<String>>() {};
+		Collection<String> IDs = gson.fromJson(jsonMsg.get("data").toString(), collectionType.getType());
+		ArrayList<Object> jsonData = new ArrayList<Object>();
+
+		for(String routeName: IDs) {
+			int rID = ContextCreator.bus_schedule.getRouteID(routeName);
+
+				if (rID != -1) {
+					List<Integer> busIDs = new ArrayList<Integer>();
+
+					for(ElectricBus eb: ContextCreator.getVehicleContext().getBuses()) {
+						if(eb.getRouteID() == rID) {
+							busIDs.add(eb.getID());
+						}
+					}
+
+					HashMap<String, Object> record2 = new HashMap<String, Object>();
+					record2.put("routeName", routeName);
+					record2.put("routeId", rID);
+					record2.put("busIds", busIDs);
+					jsonData.add(record2);
+				}
+				else jsonData.add(errorRecord("routeName", routeName));
+		}
+			jsonObj.put("data", jsonData);
+			return jsonObj;
+		}
+		catch (Exception e) {
+		// Log error and return KO in case of exception
+		ContextCreator.logger.error("Error processing query: " + e.toString());
+		jsonObj.put("status", "error");
+		return jsonObj;
+		}
+	}
+
+	// --- Passenger requests and taxi assignments ---
 
 	/**
 	* Query pending taxi/bus requests waiting in zone queues.
@@ -3482,39 +3439,89 @@ public class QueryMessageHandler extends MessageHandler {
 		return ids;
 	}
 
-	private Integer parseInteger(Object value) {
-		if (value == null) return null;
-		if (value instanceof Number) return Integer.valueOf(((Number) value).intValue());
-		try {
-			return Integer.valueOf(String.valueOf(value).trim());
-		} catch (NumberFormatException e) {
-			return null;
+	private ArrayList<Integer> requestIDs(Queue<Request> requests) {
+		ArrayList<Integer> ids = new ArrayList<Integer>();
+		if (requests != null) {
+			for (Request request : requests) {
+				if (request != null) {
+					ids.add(request.getID());
+				}
+			}
 		}
+		return ids;
 	}
 
-	private Boolean parseBoolean(Object value) {
-		if (value == null) return null;
-		if (value instanceof Boolean) return (Boolean) value;
-		if (value instanceof Number) return Boolean.valueOf(((Number) value).intValue() != 0);
-		String text = String.valueOf(value).trim().toLowerCase();
-		if ("true".equals(text) || "1".equals(text) || "yes".equals(text) || "y".equals(text)) {
-			return Boolean.TRUE;
+	private HashMap<String, Object> findRequestInfo(int requestId) {
+		VehicleContext.PendingTaxiRequestEntry indexed =
+				ContextCreator.getVehicleContext().getPendingTaxiRequest(requestId);
+		if (indexed != null) {
+			String status = "pending_taxi";
+			if ("sharable".equals(indexed.queueKind)) status = "pending_taxi_sharable";
+			else if ("toAdd".equals(indexed.queueKind)) status = "pending_taxi_toAdd";
+			return requestSummary(indexed.request, status, indexed.zoneID);
 		}
-		if ("false".equals(text) || "0".equals(text) || "no".equals(text) || "n".equals(text)) {
-			return Boolean.FALSE;
+		// Pending in zones
+		for (Zone z : ContextCreator.getZoneContext().getAll()) {
+			for (Request r : z.getTaxiRequestQueue()) {
+				if (r.getID() == requestId) return requestSummary(r, "pending_taxi", z.getID());
+			}
+			for (Queue<Request> sq : z.getSharableRequestForTaxi().values()) {
+				for (Request r : sq) {
+					if (r.getID() == requestId) return requestSummary(r, "pending_taxi_sharable", z.getID());
+				}
+			}
+			for (Request r : z.getToAddTaxiRequestQueue()) {
+				if (r.getID() == requestId) return requestSummary(r, "pending_taxi_toAdd", z.getID());
+			}
+			for (Request r : z.getBusRequestQueue()) {
+				if (r.getID() == requestId) return requestSummary(r, "pendingBusCount", z.getID());
+			}
+			for (Request r : z.getToAddBusRequestQueue()) {
+				if (r.getID() == requestId) return requestSummary(r, "pending_bus_toAdd", z.getID());
+			}
+		}
+		// Active taxis (matched, en route to pickup, or carrying passengers)
+		for (ElectricTaxi t : ContextCreator.getVehicleContext().getTaxis()) {
+			for (Request r : t.getToBoardRequests()) {
+				if (r.getID() == requestId) {
+					HashMap<String, Object> rec = requestSummary(r, "matched_to_taxi", -1);
+					rec.put("vehicleId", t.getID());
+					return rec;
+				}
+			}
+			for (Request r : t.getOnBoardRequests()) {
+				if (r.getID() == requestId) {
+					HashMap<String, Object> rec = requestSummary(r, "on_board_taxi", -1);
+					rec.put("vehicleId", t.getID());
+					return rec;
+				}
+			}
+		}
+		// Active buses
+		for (ElectricBus b : ContextCreator.getVehicleContext().getBuses()) {
+			for (Queue<Request> sq : b.getToBoardRequests()) {
+				for (Request r : sq) {
+					if (r.getID() == requestId) {
+						HashMap<String, Object> rec = requestSummary(r, "matched_to_bus", -1);
+						rec.put("vehicleId", b.getID());
+						return rec;
+					}
+				}
+			}
+			for (Queue<Request> sq : b.getOnBoardRequests()) {
+				for (Request r : sq) {
+					if (r.getID() == requestId) {
+						HashMap<String, Object> rec = requestSummary(r, "on_board_bus", -1);
+						rec.put("vehicleId", b.getID());
+						return rec;
+					}
+				}
+			}
 		}
 		return null;
 	}
 
-	private Double parseDouble(Object value) {
-		if (value == null) return null;
-		if (value instanceof Number) return Double.valueOf(((Number) value).doubleValue());
-		try {
-			return Double.valueOf(String.valueOf(value).trim());
-		} catch (NumberFormatException e) {
-			return null;
-		}
-	}
+	// --- Taxi availability ---
 
 	/**
 	* Query taxis that are currently in the available pool (parked or
@@ -3735,127 +3742,138 @@ public class QueryMessageHandler extends MessageHandler {
 		return null;
 	}
 
-	private HashMap<String, Object> findRequestInfo(int requestId) {
-		VehicleContext.PendingTaxiRequestEntry indexed =
-				ContextCreator.getVehicleContext().getPendingTaxiRequest(requestId);
-		if (indexed != null) {
-			String status = "pending_taxi";
-			if ("sharable".equals(indexed.queueKind)) status = "pending_taxi_sharable";
-			else if ("toAdd".equals(indexed.queueKind)) status = "pending_taxi_toAdd";
-			return requestSummary(indexed.request, status, indexed.zoneID);
-		}
-		// Pending in zones
-		for (Zone z : ContextCreator.getZoneContext().getAll()) {
-			for (Request r : z.getTaxiRequestQueue()) {
-				if (r.getID() == requestId) return requestSummary(r, "pending_taxi", z.getID());
+	// --- Shared parameter parsing and response helpers ---
+
+	private HashMap<String, Object> errorRecord(String idField, Object id) {
+		HashMap<String, Object> record = new HashMap<String, Object>();
+		if (idField != null) record.put(idField, id);
+		record.put("status", "error");
+		return record;
+	}
+
+	private String controlModeName(int controlType) {
+		return controlType == Road.COSIM ? "cosim" : "native";
+	}
+
+	private ArrayList<String> parseRoadIDs(Object data) {
+		ArrayList<String> roadIDs = new ArrayList<String>();
+		if (data instanceof Map<?, ?>) {
+			String roadId = roadIDFromEntry(data);
+			if (roadId != null && !roadId.isEmpty()) roadIDs.add(roadId);
+		} else if (data instanceof Collection<?>) {
+			for (Object entry : (Collection<?>) data) {
+				String roadId = roadIDFromEntry(entry);
+				if (roadId != null && !roadId.isEmpty()) roadIDs.add(roadId);
 			}
-			for (Queue<Request> sq : z.getSharableRequestForTaxi().values()) {
-				for (Request r : sq) {
-					if (r.getID() == requestId) return requestSummary(r, "pending_taxi_sharable", z.getID());
-				}
-			}
-			for (Request r : z.getToAddTaxiRequestQueue()) {
-				if (r.getID() == requestId) return requestSummary(r, "pending_taxi_toAdd", z.getID());
-			}
-			for (Request r : z.getBusRequestQueue()) {
-				if (r.getID() == requestId) return requestSummary(r, "pendingBusCount", z.getID());
-			}
-			for (Request r : z.getToAddBusRequestQueue()) {
-				if (r.getID() == requestId) return requestSummary(r, "pending_bus_toAdd", z.getID());
-			}
-		}
-		// Active taxis (matched, en route to pickup, or carrying passengers)
-		for (ElectricTaxi t : ContextCreator.getVehicleContext().getTaxis()) {
-			for (Request r : t.getToBoardRequests()) {
-				if (r.getID() == requestId) {
-					HashMap<String, Object> rec = requestSummary(r, "matched_to_taxi", -1);
-					rec.put("vehicleId", t.getID());
-					return rec;
-				}
-			}
-			for (Request r : t.getOnBoardRequests()) {
-				if (r.getID() == requestId) {
-					HashMap<String, Object> rec = requestSummary(r, "on_board_taxi", -1);
-					rec.put("vehicleId", t.getID());
-					return rec;
-				}
-			}
-		}
-		// Active buses
-		for (ElectricBus b : ContextCreator.getVehicleContext().getBuses()) {
-			for (Queue<Request> sq : b.getToBoardRequests()) {
-				for (Request r : sq) {
-					if (r.getID() == requestId) {
-						HashMap<String, Object> rec = requestSummary(r, "matched_to_bus", -1);
-						rec.put("vehicleId", b.getID());
-						return rec;
+		} else if (data != null) {
+			String value = data.toString();
+			if (value.startsWith("[")) {
+				Gson gson = new Gson();
+				TypeToken<Collection<Object>> collectionType = new TypeToken<Collection<Object>>() {};
+				Collection<Object> parsed = gson.fromJson(value, collectionType.getType());
+				if (parsed != null) {
+					for (Object entry : parsed) {
+						String roadId = roadIDFromEntry(entry);
+						if (roadId != null && !roadId.isEmpty()) roadIDs.add(roadId);
 					}
 				}
+			} else if (value.startsWith("{")) {
+				Gson gson = new Gson();
+				Map<?, ?> parsed = gson.fromJson(value, Map.class);
+				String roadId = roadIDFromEntry(parsed);
+				if (roadId != null && !roadId.isEmpty()) roadIDs.add(roadId);
+			} else if (!value.isEmpty()) {
+				roadIDs.add(value);
 			}
-			for (Queue<Request> sq : b.getOnBoardRequests()) {
-				for (Request r : sq) {
-					if (r.getID() == requestId) {
-						HashMap<String, Object> rec = requestSummary(r, "on_board_bus", -1);
-						rec.put("vehicleId", b.getID());
-						return rec;
-					}
-				}
+		}
+		return roadIDs;
+	}
+
+	private String roadIDFromEntry(Object entry) {
+		if (entry == null) return null;
+		if (entry instanceof Map<?, ?>) {
+			Map<?, ?> record = (Map<?, ?>) entry;
+			Object value = record.get("segmentId");
+			return value == null ? null : String.valueOf(value);
+		}
+		return String.valueOf(entry);
+	}
+
+	private ArrayList<IDTransformQuery> parseIDTransformQueries(Object data, String idKey) {
+		ArrayList<IDTransformQuery> requests = new ArrayList<IDTransformQuery>();
+		appendIDTransformQueries(requests, data, false, idKey);
+		return requests;
+	}
+
+	private void appendIDTransformQueries(ArrayList<IDTransformQuery> requests, Object entry,
+			boolean defaultTransformCoord, String idKey) {
+		if (entry instanceof Map<?, ?>) {
+			Map<?, ?> record = (Map<?, ?>) entry;
+			Boolean transform = parseBoolean(record.get("transformCoordinates"));
+			boolean transformCoordinates = transform == null ? defaultTransformCoord : transform.booleanValue();
+			Object idValue = record.get(idKey);
+			Object idsValue = record.get(idKey + "s");
+			if (idValue != null) {
+				requests.add(new IDTransformQuery(parseInteger(idValue), transformCoordinates));
+				return;
 			}
+			if (idsValue != null) {
+				appendIDTransformQueries(requests, idsValue, transformCoordinates, idKey);
+				return;
+			}
+			requests.add(new IDTransformQuery(null, transformCoordinates));
+			return;
+		}
+		if (entry instanceof Iterable<?>) {
+			for (Object value : (Iterable<?>) entry) {
+				appendIDTransformQueries(requests, value, defaultTransformCoord, idKey);
+			}
+			return;
+		}
+		requests.add(new IDTransformQuery(parseInteger(entry), defaultTransformCoord));
+	}
+
+	private static class IDTransformQuery {
+		Integer id;
+		boolean transformCoordinates;
+
+		IDTransformQuery(Integer id, boolean transformCoordinates) {
+			this.id = id;
+			this.transformCoordinates = transformCoordinates;
+		}
+	}
+
+	private Integer parseInteger(Object value) {
+		if (value == null) return null;
+		if (value instanceof Number) return Integer.valueOf(((Number) value).intValue());
+		try {
+			return Integer.valueOf(String.valueOf(value).trim());
+		} catch (NumberFormatException e) {
+			return null;
+		}
+	}
+
+	private Boolean parseBoolean(Object value) {
+		if (value == null) return null;
+		if (value instanceof Boolean) return (Boolean) value;
+		if (value instanceof Number) return Boolean.valueOf(((Number) value).intValue() != 0);
+		String text = String.valueOf(value).trim().toLowerCase();
+		if ("true".equals(text) || "1".equals(text) || "yes".equals(text) || "y".equals(text)) {
+			return Boolean.TRUE;
+		}
+		if ("false".equals(text) || "0".equals(text) || "no".equals(text) || "n".equals(text)) {
+			return Boolean.FALSE;
 		}
 		return null;
 	}
 
-	/**
-	* List the bus IDs currently assigned to each named bus route.
-	*
-	* <p>Input DATA (optional): list of route names. If omitted, returns
-	* {@code id_list} / {@code orig_id} of all known routes.
-	*
-	* <p>Output DATA: list of {@code {routeName, routeID, busIDs}}
-	* records.
-	*/
-	public HashMap<String, Object> getBusWithRoute(JSONObject jsonMsg){
-		HashMap<String, Object> jsonObj = new HashMap<String, Object>();
-		if(!jsonMsg.containsKey("data")) {
-			jsonObj.put("routeIds", ContextCreator.bus_schedule.getRouteIDs());
-			jsonObj.put("routeNames", ContextCreator.bus_schedule.getRouteNames());
-			return jsonObj;
-		}
-
+	private Double parseDouble(Object value) {
+		if (value == null) return null;
+		if (value instanceof Number) return Double.valueOf(((Number) value).doubleValue());
 		try {
-			Gson gson = new Gson();
-			TypeToken<Collection<String>> collectionType = new TypeToken<Collection<String>>() {};
-		Collection<String> IDs = gson.fromJson(jsonMsg.get("data").toString(), collectionType.getType());
-		ArrayList<Object> jsonData = new ArrayList<Object>();
-
-		for(String routeName: IDs) {
-			int rID = ContextCreator.bus_schedule.getRouteID(routeName);
-
-				if (rID != -1) {
-					List<Integer> busIDs = new ArrayList<Integer>();
-
-					for(ElectricBus eb: ContextCreator.getVehicleContext().getBuses()) {
-						if(eb.getRouteID() == rID) {
-							busIDs.add(eb.getID());
-						}
-					}
-
-					HashMap<String, Object> record2 = new HashMap<String, Object>();
-					record2.put("routeName", routeName);
-					record2.put("routeId", rID);
-					record2.put("busIds", busIDs);
-					jsonData.add(record2);
-				}
-				else jsonData.add(errorRecord("routeName", routeName));
-		}
-			jsonObj.put("data", jsonData);
-			return jsonObj;
-		}
-		catch (Exception e) {
-		// Log error and return KO in case of exception
-		ContextCreator.logger.error("Error processing query: " + e.toString());
-		jsonObj.put("status", "error");
-		return jsonObj;
+			return Double.valueOf(String.valueOf(value).trim());
+		} catch (NumberFormatException e) {
+			return null;
 		}
 	}
 }

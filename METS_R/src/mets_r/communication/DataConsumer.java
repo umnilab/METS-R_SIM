@@ -15,8 +15,6 @@ package mets_r.communication;
  * registered consumers have signaled they are past a particular tick in the
  * buffer (which is stored sequentially), the data collector is free to discard
  * that data item to free memory within the simulation.
- * 
- * @author Christopher Thompson
  **/
 
 public interface DataConsumer {

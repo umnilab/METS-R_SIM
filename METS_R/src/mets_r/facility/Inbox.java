@@ -1,6 +1,7 @@
 package mets_r.facility;
 
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Queue;
 import java.util.function.ToIntFunction;
@@ -10,10 +11,17 @@ final class Inbox {
 	private Inbox() {
 	}
 
+	/** The returned batch is for iteration only. Poll directly since queue size can be linear. */
 	static <T> List<T> drain(Queue<T> queue, ToIntFunction<? super T> id) {
-		List<T> items = new ArrayList<T>();
-		for (T item = queue.poll(); item != null; item = queue.poll()) items.add(item);
-		items.sort((a, b) -> Integer.compare(id.applyAsInt(a), id.applyAsInt(b)));
+		T first = queue.poll();
+		if (first == null) return List.of();
+		T second = queue.poll();
+		if (second == null) return List.of(first);
+
+		List<T> items = new ArrayList<>();
+		items.add(first);
+		for (T item = second; item != null; item = queue.poll()) items.add(item);
+		items.sort(Comparator.comparingInt(id));
 		return items;
 	}
 }

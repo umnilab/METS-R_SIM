@@ -7,8 +7,6 @@ import mets_r.ContextCreator;
  * Inherit from A-RESCUE
  * 
  * Context which holds junction objects
- * 
- * @author Nick Malleson
  */
 
 public class JunctionContext extends FacilityContext<Junction> {

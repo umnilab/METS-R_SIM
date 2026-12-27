@@ -16,9 +16,6 @@ import mets_r.mobility.Vehicle;
 
 /**
  * CV2X data that mimics the format collected from OBU in Clemson 
- * 
- * @author Zengxiang Lei
- *
  */
 public class BSMDataStream {
 	/** Default 1-sigma GPS position error in meters (typical consumer-grade GNSS). */

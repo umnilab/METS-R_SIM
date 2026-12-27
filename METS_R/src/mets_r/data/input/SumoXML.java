@@ -39,31 +39,93 @@ import org.xml.sax.SAXException;
 import org.locationtech.jts.geom.Coordinate;
 
 /**
- * SUMO xml loader
- * 
- * @author Zengxiang Lei
- *
+ * Loads a SUMO network and resolves junction movements between physical lanes.
+ * Internal lanes supply the geometry and priority data for connector paths.
  */
-
-
 public class SumoXML {
+	// --- Constants ---
+
 	private static final double MIN_CONTROL_POINT_SEPARATION_METERS = 0.001;
 	private static final double MIN_CONTROL_POINT_SEPARATION_SQUARED =
 			MIN_CONTROL_POINT_SEPARATION_METERS * MIN_CONTROL_POINT_SEPARATION_METERS;
+
 	private static final double MIN_LOGICAL_LENGTH_OVERRIDE_METERS = 5.0;
 	private static final double MIN_LOGICAL_LENGTH_DIFFERENCE_METERS = 5.0;
 	private static final double MAX_GEOMETRIC_TO_LOGICAL_LENGTH_RATIO = 0.25;
 
+	// --- Public fields ---
+
+	public String xml_file = "";
+	public SumoXMLHandler handler;
+	public MathTransform transform;
+
+	public static SumoXML data = null;
+
+	// --- Network loading and lookups ---
+
+	public SumoXML(String xml_file) {
+
+		this.xml_file = xml_file;
+
+		SAXParserFactory factory = SAXParserFactory.newInstance();
+
+		try {
+			// https://rules.sonarsource.com/java/RSPEC-2755
+			// prevent XXE, completely disable DOCTYPE declaration:
+			factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+
+			SAXParser saxParser = factory.newSAXParser();
+
+			handler = new SumoXMLHandler();
+
+			saxParser.parse(new java.io.File(this.xml_file), handler);
+		} catch (ParserConfigurationException | SAXException | IOException e) {
+			throw new IllegalArgumentException("Cannot load SUMO network " + this.xml_file, e);
+		}
+
+	}
+
+	public static SumoXML getData(String xml_file) {
+		if(data == null) {
+			data = new SumoXML(xml_file);
+		}
+		return data;
+	}
+
+	public LinkedHashMap<Integer, Road> getRoad(){
+		return this.handler.getRoad();
+	}
+
+	public LinkedHashMap<Integer, Lane> getLane(){
+		return this.handler.getLane();
+	}
+
+	public LinkedHashMap<Integer, LinkedHashMap<Integer, Signal>> getSignal(){
+		return this.handler.getSignal();
+	}
+
+	public LinkedHashMap<Integer, Junction> getJunction(){
+		return this.handler.getJunction();
+	}
+
+	public LinkedHashMap<Integer, List<List<Integer>>>  getRoadConnection(){
+		return this.handler.getRoadConnection();
+	}
+
+	public List<List<Integer>>  getRoadConnection(int junction_id) {
+		return this.handler.getRoadConnection(junction_id);
+	}
+
+	public List<ConnectorPathData> getConnectorPaths(int sourceRoadID,
+			int targetRoadID) {
+		return this.handler.getConnectorPaths(sourceRoadID, targetRoadID);
+	}
+
+	// --- Internal lanes and connector paths ---
+
 	private static long connectorPathKey(int sourceRoadID, int targetRoadID) {
 		return ((long) sourceRoadID << 32) ^ (targetRoadID & 0xffffffffL);
 	}
-
-	public String xml_file = "";
-	
-	public SumoXMLHandler handler;
-	public MathTransform transform;
-	
-	public static SumoXML data = null;
 
 	private static ArrayList<Coordinate> copyCoordinates(List<Coordinate> source) {
 		ArrayList<Coordinate> result = new ArrayList<Coordinate>();
@@ -186,79 +248,22 @@ public class SumoXML {
 		public String getResponse() { return this.response; }
 		public String getFoes() { return this.foes; }
 	}
-	
-	public SumoXML(String xml_file) {
-		
-		this.xml_file = xml_file;
-		
-		SAXParserFactory factory = SAXParserFactory.newInstance();
 
-		try {
-			// https://rules.sonarsource.com/java/RSPEC-2755
-			// prevent XXE, completely disable DOCTYPE declaration:
-			factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+	// --- SUMO network parser ---
 
-			SAXParser saxParser = factory.newSAXParser();
-
-			handler = new SumoXMLHandler();
-
-			saxParser.parse(new java.io.File(this.xml_file), handler);
-		} catch (ParserConfigurationException | SAXException | IOException e) {
-			throw new IllegalArgumentException("Cannot load SUMO network " + this.xml_file, e);
-		}
-		
-	}
-	
-	public static SumoXML getData(String xml_file) {
-		if(data == null) {
-			data = new SumoXML(xml_file);
-		}
-		return data;
-	}
-	
-	public LinkedHashMap<Integer, Road> getRoad(){
-		return this.handler.getRoad();
-	}
-	
-	public LinkedHashMap<Integer, Lane> getLane(){
-		return this.handler.getLane();
-	}
-	
-	public LinkedHashMap<Integer, LinkedHashMap<Integer, Signal>> getSignal(){
-		return this.handler.getSignal();
-	}
-	
-	public LinkedHashMap<Integer, Junction> getJunction(){
-		return this.handler.getJunction();
-	}
-	
-	public LinkedHashMap<Integer, List<List<Integer>>>  getRoadConnection(){
-		return this.handler.getRoadConnection();
-	}
-	
-	public List<List<Integer>>  getRoadConnection(int junction_id) {
-		return this.handler.getRoadConnection(junction_id);
-	}
-
-	public List<ConnectorPathData> getConnectorPaths(int sourceRoadID,
-			int targetRoadID) {
-		return this.handler.getConnectorPaths(sourceRoadID, targetRoadID);
-	}
-	
 	private class SumoXMLHandler extends DefaultHandler{
 		double x_offs = 0;
 		double y_offs = 0;
 		ArrayList<Double> boundary = new ArrayList<Double>();
-		
+
 		LinkedHashMap<Integer, Road> roads;
 		LinkedHashMap<Integer,Junction> junctions;
 		LinkedHashMap<Integer,Lane> lanes;
 		LinkedHashMap<Integer, LinkedHashMap<Integer, Signal>> signals;
-		
-		
+
 		LinkedHashMap<Integer, List<List<Integer>>> roadConnections; // road connection within junctions
 		LinkedHashMap<Integer, List<List<Integer>>> laneConnections; // lane connection within junctions
-		
+
 		LinkedHashMap<Integer, List<Integer>> roadLane;
 		ArrayList<String> tmpPhaseState;
 		ArrayList<Integer> tmpPhaseTime;
@@ -266,17 +271,16 @@ public class SumoXML {
 		LinkedHashMap<String, Integer> roadIDMap; //SUMO use string as the road ID, need to translate it to integer
 		LinkedHashMap<String, Integer> laneIDMap;
 		LinkedHashMap<String, Integer> junctionIDMap;
-		
+
 		LinkedHashMap<String, String> incLaneJunctionMap; // which lane ends (incoming) to which junction
 		LinkedHashMap<String, String> intLaneJunctionMap; // which lane starts (initializing) from which junction
 		LinkedHashMap<String, Integer> junctionsRoadMap; // which road ends (incoming) to which junction
 		LinkedHashMap<String, String> laneRoadMap;
-		
-		// Handle internal lanes, since METS-R SIM does not consider inner intersection movement
-		// we need to translate the internal connection back into the lane connection
+
+		// Keep internal lanes separate until the full path between physical lanes is known.
 		LinkedHashMap<String, Boolean> isInternalRoadMap;
 		LinkedHashMap<String, Boolean> isInternalLaneMap;
-		
+
 		LinkedHashMap<String, String> internalFromLaneConnections;  
 		LinkedHashMap<String, String> internalToLaneConnections; 
 		LinkedHashMap<String, List<String>> internalFromToLaneConnections;
@@ -289,23 +293,23 @@ public class SumoXML {
 		Map<String, Map<Integer, String[]>> junctionRequests;
 		String currentRequestJunction;
 		List<List<String>> roundabouts;
-		
+
 		Road currentRoad;
 		Junction currentJunction;
 		Lane currentLane;
 		String currentSignal; // only use the id of the tlLogic
 		String currentRoadID; // for building the land-road map
-		
+
 		String currentFromJunctionID = null; 
 		String currentToJunctionID = null;
-		
+
 		double currentMaxSpeed = 0;
 		String currentRoadType = null;
-		
+
 		boolean inRoad = false;
 		boolean inInternalRoad = false;
 		boolean inSignal = false;
-		
+
 		ArrayList<Coordinate> coords;
 		double startX = 0;
 		double startY = 0;
@@ -314,55 +318,569 @@ public class SumoXML {
 		double endY = 0;
 		double endZ = 0;
 		int nLane = 0;
-		
+
 		int roadNum = 0;
 		int junctionNum = 0;
 		int signalNum = 0;
 		int removedCoincidentLaneControlPoints = 0;
 		int zeroLengthLaneShapes = 0;
 		int logicalLaneLengthOverrides = 0;
-		
-		public LinkedHashMap<Integer,Road> getRoad() {return roads;};
-		public LinkedHashMap<Integer,Junction> getJunction() {return junctions;};
-		public LinkedHashMap<Integer,Lane> getLane() {return lanes;};
-		public LinkedHashMap<Integer, LinkedHashMap<Integer, Signal>> getSignal() {return signals;}
-		public LinkedHashMap<Integer, List<List<Integer>>>  getRoadConnection() {return roadConnections;}
-		public List<List<Integer>>  getRoadConnection(int junction_id) {return roadConnections.get(junction_id);}
-		public List<ConnectorPathData> getConnectorPaths(int sourceRoadID,
-				int targetRoadID) {
-			List<ConnectorPathData> paths = connectorPathsByMovement.get(
-					connectorPathKey(sourceRoadID, targetRoadID));
-			return paths == null ? Collections.<ConnectorPathData>emptyList() : paths;
+
+		// --- SAX callbacks ---
+
+		@Override
+		public void startDocument() {
+			roads = new LinkedHashMap<Integer,Road>();
+			junctions = new LinkedHashMap<Integer,Junction>();
+			lanes = new LinkedHashMap<Integer,Lane>();
+			
+			roadConnections = new LinkedHashMap<Integer, List<List<Integer>>>();
+			laneConnections = new LinkedHashMap<Integer, List<List<Integer>>>();
+			
+			internalFromLaneConnections = new LinkedHashMap<String, String>();
+			internalToLaneConnections = new LinkedHashMap<String, String>();
+			internalFromToLaneConnections = new LinkedHashMap<String, List<String>>();
+			internalLanes = new LinkedHashMap<String, InternalLaneData>();
+			rawConnections = new ArrayList<RawConnection>();
+			connectorPaths = new ArrayList<ConnectorPathData>();
+			connectorPathsByMovement = Collections.emptyMap();
+			currentConnection = null;
+			junctionInternalLanes = new LinkedHashMap<String, List<String>>();
+			junctionRequests = new LinkedHashMap<String, Map<Integer, String[]>>();
+			currentRequestJunction = null;
+			roundabouts = new ArrayList<List<String>>();
+
+			roadLane = new LinkedHashMap<Integer, List<Integer>>();
+			signals = new LinkedHashMap<Integer, LinkedHashMap<Integer, Signal>>();
+
+			roadIDMap = new LinkedHashMap<String, Integer>();
+			laneIDMap = new LinkedHashMap<String, Integer>();
+			signalIDMap = new LinkedHashMap<String, List<Signal>>();
+			junctionIDMap = new LinkedHashMap<String, Integer>();
+
+			incLaneJunctionMap = new LinkedHashMap<String, String>();
+			intLaneJunctionMap = new LinkedHashMap<String, String>();
+			junctionsRoadMap = new LinkedHashMap<String, Integer>();
+
+			laneRoadMap = new LinkedHashMap<String, String>();
+			isInternalRoadMap = new LinkedHashMap<String, Boolean>();
+			isInternalLaneMap = new LinkedHashMap<String, Boolean>();
+			removedCoincidentLaneControlPoints = 0;
+			zeroLengthLaneShapes = 0;
+			logicalLaneLengthOverrides = 0;
 		}
 
-		private class RawConnection {
-			final String fromRoadID;
-			final String toRoadID;
-			final String fromLaneID;
-			final String toLaneID;
-			final String viaLaneID;
-			final String direction;
-			final String state;
-			final String trafficLightID;
-			final Integer linkIndex;
-			final LinkedHashMap<String, String> parameters =
-					new LinkedHashMap<String, String>();
+		@Override
+		public void startElement(
+	            String uri,
+	            String localName,
+	            String qName,
+	            Attributes attributes) {
+			// Load the map info
+			if(qName.equalsIgnoreCase("location")) {
+				String offstr = attributes.getValue("netOffset");
+				x_offs = Double.parseDouble(offstr.split(",")[0]);
+				y_offs = Double.parseDouble(offstr.split(",")[1]);
+				String boundstr = attributes.getValue("convBoundary");
+				for(String one_bound: boundstr.split(",")) {
+					boundary.add(Double.parseDouble(one_bound));
+				}
+				// This is for transforming the coordinate systems
+				String proj4 = attributes.getValue("projParameter");
+				if(proj4 != null) {
+					try {
+						transform = createTransformFromProjParameters(proj4);
+					}
+					catch(Exception e){
+				         throw new RuntimeException(e);
+				   }
+				}
 
-			RawConnection(Attributes attributes) {
-				this.fromRoadID = attributes.getValue("from");
-				this.toRoadID = attributes.getValue("to");
-				this.fromLaneID = this.fromRoadID + "_" + attributes.getValue("fromLane");
-				this.toLaneID = this.toRoadID + "_" + attributes.getValue("toLane");
-				this.viaLaneID = attributes.getValue("via");
-				this.direction = attributes.getValue("dir");
-				this.state = attributes.getValue("state");
-				this.trafficLightID = attributes.getValue("tl");
-				String rawLinkIndex = attributes.getValue("linkIndex");
-				this.linkIndex = rawLinkIndex == null || rawLinkIndex.trim().isEmpty()
-						? null : Integer.valueOf(rawLinkIndex);
+				// Handle the case when proj is not provided, in this case, we assume this is Euclidean coordiate system
+				if(transform == null) {
+					try {
+						ContextCreator.logger.warn("Did not find a valid projParameter in SUMO map file, used the default setting.");
+						transform = createTransverseMercatorTransform("WGS 84 / Default",
+								0.0, 0.0, 1.0, 0.0, 0.0);
+					}
+					catch (FactoryException e) {
+						e.printStackTrace();
+					}
+				}
+			}
+
+			// Handle the road info
+			if(qName.equalsIgnoreCase("edge")) {
+				if(attributes.getValue("function") == null || !attributes.getValue("function").equalsIgnoreCase("internal")) {
+					if(attributes.getValue("type") != null && (attributes.getValue("type").contains("highway") || attributes.getValue("type").contains("driving"))) {
+						currentRoadID = attributes.getValue("id");
+						isInternalRoadMap.put(currentRoadID, false);
+						int road_id = generateRoadID(attributes.getValue("id"));
+						currentRoad = new Road(road_id);
+						currentRoad.setOrigID(attributes.getValue("id"));
+						currentFromJunctionID = attributes.getValue("from");
+						currentToJunctionID = attributes.getValue("to");
+						junctionsRoadMap.put(currentFromJunctionID+"!"+currentToJunctionID, road_id);
+						ArrayList<Integer> oneRoadLane = new ArrayList<Integer>();
+						roadLane.put(road_id, oneRoadLane);
+						roads.put(road_id, currentRoad);
+						startX = 0;
+						startY = 0;
+						startZ = 0;
+						endX = 0;
+						endY = 0;
+						endZ = 0;
+						nLane = 0;
+						inRoad = true;
+					}
+				}
+				else { // Signal the start of the internal road
+					currentRoadID = attributes.getValue("id");
+					isInternalRoadMap.put(currentRoadID, true);
+					inInternalRoad = true;
+				}
+			}
+
+			// Handle the lane info
+			if(qName.equalsIgnoreCase("lane")) {
+				if(inRoad) {
+					if(attributes.getValue("type") == null || attributes.getValue("type").equalsIgnoreCase("driving")) {
+						laneRoadMap.put(attributes.getValue("id"), currentRoadID);
+						isInternalLaneMap.put(attributes.getValue("id"), false);
+					    int lane_id = generateLaneID(currentRoad.getID(), attributes.getValue("id"));
+					    currentLane = new Lane(lane_id);
+					    currentLane.setOrigID(attributes.getValue("id"));
+					    currentLane.setRoad(currentRoad.getID());
+					    roadLane.get(currentRoad.getID()).add(lane_id);
+					    double declaredLaneLength = attributeDouble(attributes, "length", Double.NaN);
+					    currentLane.setDeclaredLength(declaredLaneLength);
+					    currentLane.setSpeed(Double.parseDouble(attributes.getValue("speed")));
+					    currentMaxSpeed = Math.max(currentLane.getSpeed(), currentMaxSpeed);
+					    // get coords
+				    coords = new ArrayList<Coordinate>();
+				    String laneShape = attributes.getValue("shape");
+				    for(String one_coord: laneShape.trim().split(" +")) {
+						Coordinate coord = new Coordinate();
+						String[] parts = one_coord.split(",");
+						coord.x = Double.parseDouble(parts[0]) - x_offs;
+						coord.y = Double.parseDouble(parts[1]) - y_offs;
+						coord.z = (parts.length > 2) ? Double.parseDouble(parts[2]) : 0.0;
+						coords.add(coord);
+				    }
+				    coords = cleanLaneControlPoints(coords, attributes.getValue("id"));
+				    if (isSignificantLogicalLengthOverride(declaredLaneLength, coords)) {
+					logicalLaneLengthOverrides++;
+				    }
+				    for (Coordinate coord : coords) {
+						try {
+							JTS.transform(coord, coord, transform);
+						} catch (TransformException e) {
+							throw new IllegalArgumentException(
+									"Failed to transform SUMO lane " + attributes.getValue("id"), e);
+						}
+						if (!Double.isFinite(coord.x) || !Double.isFinite(coord.y)
+								|| !Double.isFinite(coord.z)) {
+							throw new IllegalArgumentException("SUMO lane " + attributes.getValue("id")
+									+ " transformed to a non-finite coordinate");
+						}
+				    }
+					    currentLane.setCoords(coords);
+
+					    intLaneJunctionMap.put(attributes.getValue("id"), currentFromJunctionID);
+					    incLaneJunctionMap.put(attributes.getValue("id"), currentToJunctionID);
+
+					    startX += coords.get(0).x;
+					    startY += coords.get(0).y;
+					    startZ += coords.get(0).z;
+					    endX += coords.get(coords.size()-1).x;
+					    endY += coords.get(coords.size()-1).y;
+					    endZ += coords.get(coords.size()-1).z;
+					    nLane++;
+					    lanes.put(currentLane.getID(), currentLane);
+					    currentRoad.addLane(currentLane, 0); // Add lane to the road, lane from the rightmost to the centeriod.
+				}
+
+				}
+				if(inInternalRoad) {
+					String internalLaneID = attributes.getValue("id");
+					laneRoadMap.put(internalLaneID, currentRoadID);
+					isInternalLaneMap.put(internalLaneID, true);
+					internalLanes.put(internalLaneID, new InternalLaneData(
+							currentRoadID, internalLaneID,
+							attributeDouble(attributes, "length", Double.NaN),
+							attributeDouble(attributes, "speed", Double.NaN),
+							parseInternalLaneShape(attributes)));
+				}
+			}
+
+			//Handle the junction
+			if (qName.equalsIgnoreCase("junction")) {
+				currentRequestJunction = attributes.getValue("id");
+				String internalLaneOrder = attributes.getValue("intLanes");
+				junctionInternalLanes.put(currentRequestJunction,
+						internalLaneOrder == null || internalLaneOrder.trim().isEmpty()
+								? Collections.<String>emptyList()
+								: Arrays.asList(internalLaneOrder.trim().split("\\s+")));
+				if((attributes.getValue("type") == null) || !attributes.getValue("type").equalsIgnoreCase("internal")) {
+					int junction_id = generateJunctionID(attributes.getValue("id"));
+					// Generate specific type of junction
+					currentJunction = new Junction(junction_id);
+					int junction_type = deduceJunctionType(attributes.getValue("type"));
+					currentJunction.setControlType(junction_type);
+
+			Coordinate coord = new Coordinate();
+				coord.x = Double.parseDouble(attributes.getValue("x")) - x_offs;
+				coord.y = Double.parseDouble(attributes.getValue("y")) - y_offs;
+				coord.z = (attributes.getValue("z") != null) ? Double.parseDouble(attributes.getValue("z")) : 0.0;
+					try {
+						JTS.transform(coord, coord, transform);
+					} catch (TransformException e) {
+						e.printStackTrace();
+					}
+					currentJunction.setCoord(coord);
+					junctions.put(junction_id, currentJunction);
+					// add lane to junction
+					for(String inclane: attributes.getValue("incLanes").split(" ")) {
+						incLaneJunctionMap.put(inclane, attributes.getValue("id"));
+					}
+					for(String intlane: attributes.getValue("intLanes").split(" ")) {
+						intLaneJunctionMap.put(intlane, attributes.getValue("id"));
+					}
+				}
+			}
+
+			// Handle the request
+			if (qName.equalsIgnoreCase("request")) {
+				if (currentRequestJunction != null) {
+					junctionRequests.computeIfAbsent(currentRequestJunction,
+							key -> new LinkedHashMap<Integer, String[]>()).put(
+							Integer.parseInt(attributes.getValue("index")),
+							new String[] {attributes.getValue("response"), attributes.getValue("foes")});
+				}
+			}
+			if (qName.equalsIgnoreCase("roundabout")) {
+				String edges = attributes.getValue("edges");
+				if (edges != null && !edges.trim().isEmpty()) roundabouts.add(Arrays.asList(edges.trim().split("\\s+")));
+			}
+
+			// Handle the signal
+			if (qName.equalsIgnoreCase("tlLogic")) {
+				currentSignal = attributes.getValue("id");
+				ArrayList<Signal> tmpSignal = new ArrayList<Signal>();
+				tmpPhaseState = new ArrayList<String>();
+				tmpPhaseTime = new ArrayList<Integer>();
+				signalIDMap.put(currentSignal, tmpSignal);
+				inSignal = true;
+			}
+
+			// Handle the phase
+			if (qName.equalsIgnoreCase("phase")) {
+				if (inSignal) {
+					tmpPhaseState.add(attributes.getValue("state"));
+					tmpPhaseTime.add(Integer.parseInt(attributes.getValue("duration")));
+				}
+			}
+
+			// handle the connection, note SUMO can include repetitive road connection to encode lane connection
+			if (qName.equalsIgnoreCase("connection")) {
+				currentConnection = new RawConnection(attributes);
+				String from_road = attributes.getValue("from");
+				String to_road = attributes.getValue("to");
+
+				String from_lane = from_road + "_" + attributes.getValue("fromLane"); // Important: here I assume the lane id would always be formed as roadid_index.
+				String to_lane = to_road + "_" + attributes.getValue("toLane");
+
+				if(isInternalRoadMap.containsKey(from_road) && isInternalRoadMap.containsKey(to_road)) {
+
+					if((!isInternalRoadMap.get(from_road)) && (!isInternalRoadMap.get(to_road))) { // Case 1, both from road and end road are not internal
+						// find out the junction id, update the road connection and lane connection
+						if(laneIDMap.containsKey(from_lane) && laneIDMap.containsKey(to_lane)) {
+							String via_junction = incLaneJunctionMap.get(from_lane);
+							if(junctionIDMap.containsKey(via_junction)) {
+								int junction_id = junctionIDMap.get(via_junction);
+								int from_road_id = roadIDMap.get(from_road);
+								int to_road_id = roadIDMap.get(to_road);
+								int from_lane_id = laneIDMap.get(from_lane);
+								int to_lane_id = laneIDMap.get(to_lane);
+								if (!roadConnections.containsKey(junction_id)) {
+									roadConnections.put(junction_id, new ArrayList<List<Integer>>());
+									laneConnections.put(junction_id, new ArrayList<List<Integer>>());
+								}
+								if (!roadConnections.get(junction_id).contains(Arrays.asList(from_road_id,to_road_id))) {
+									roadConnections.get(junction_id).add(Arrays.asList(from_road_id,to_road_id));
+									if ((attributes.getValue("tl") != null) && signalIDMap.containsKey(attributes.getValue("tl"))) {
+										// has signal control
+										if(!signals.containsKey(from_road_id)) {
+											signals.put(from_road_id, new LinkedHashMap<Integer, Signal>());
+										}
+										signals.get(from_road_id).put(to_road_id, signalIDMap.get(attributes.getValue("tl")).get(Integer.parseInt(attributes.getValue("linkIndex"))));
+									}
+								}
+								laneConnections.get(junction_id).add(Arrays.asList(from_lane_id, to_lane_id));
+							}
+							else {
+								ContextCreator.logger.error("Cannot find junction from lane: " + from_lane + " to: "+ to_lane);
+							}
+						}
+					}
+					else if(isInternalRoadMap.get(from_road) && (!isInternalRoadMap.get(to_road))) { // Case 2, from road is internal, to road is not internal
+						// update the internal to-lane-connection
+						internalToLaneConnections.put(from_lane, to_lane);
+					}
+					else if((!isInternalRoadMap.get(from_road)) && isInternalRoadMap.get(to_road)) { // Case 3, from road is not internal, to road is internal
+						// update the internal from-lane-connection
+						internalFromLaneConnections.put(to_lane, from_lane);
+					}
+					else { // Case 4, from and to roads are internal
+						// check whether from_lane is already used
+						if(internalFromToLaneConnections.containsKey(from_lane)) {
+							internalFromToLaneConnections.get(from_lane).add(to_lane);
+						}
+						else {
+							// update the internal from-to-lane-connection
+							ArrayList<String> to_lane_list = new ArrayList<String>();
+							to_lane_list.add(to_lane);
+							internalFromToLaneConnections.put(from_lane, to_lane_list);
+						}
+					}
+				}
+				else { // Case 5, one of the road does not occur in the edge, do nothing
+
+				}
+
+			}
+
+			if (qName.equalsIgnoreCase("param") && currentConnection != null) {
+				String key = attributes.getValue("key");
+				String value = attributes.getValue("value");
+				if (key != null && value != null) currentConnection.parameters.put(key, value);
+			}
+
+		}
+
+		public void endElement(
+				String uri,
+                String localName,
+                String qName)  {
+			if (qName.equalsIgnoreCase("edge") && inRoad) {
+				coords = new ArrayList<Coordinate>();
+				Coordinate coord1 = new Coordinate();
+				coord1.x = startX/nLane;
+				coord1.y = startY/nLane;
+				coord1.z = startZ/nLane;
+				coords.add(coord1);
+				Coordinate coord2 = new Coordinate();
+				coord2.x = endX/nLane;
+				coord2.y = endY/nLane;
+				coord2.z = endZ/nLane;
+				coords.add(coord2);
+				currentRoad.setRoadType(deduceRoadType(currentRoadType, currentMaxSpeed));
+				currentRoad.setCoords(coords);
+				currentRoad.setSpeedLimit(currentMaxSpeed);
+				currentMaxSpeed = 0;
+			    currentRoad = null;
+			    currentRoadType = null;
+			    currentFromJunctionID = null;
+			    currentToJunctionID = null;
+			    inRoad = false;
+			}
+
+			if (qName.equalsIgnoreCase("edge") && inInternalRoad) {
+				inInternalRoad = false;
+			}
+
+			if (qName.equalsIgnoreCase("connection") && currentConnection != null) {
+				rawConnections.add(currentConnection);
+				currentConnection = null;
+			}
+			if (qName.equalsIgnoreCase("junction")) currentRequestJunction = null;
+
+			if (qName.equalsIgnoreCase("tlLogic") && inSignal) {
+			    // create signals
+				for (int i = 0; i < tmpPhaseState.get(0).length(); i++) {
+					int green = 0;
+					int yellow = 0;
+					int red = 0;
+					int start = 0;
+					int total = 0;
+					boolean flag = true;
+					for (int j = 0; j < tmpPhaseTime.size(); j++) {
+						if(tmpPhaseState.get(j).charAt(i)=='g' || tmpPhaseState.get(j).charAt(i)=='G') {
+							green += tmpPhaseTime.get(j);
+							flag = false;
+						}
+						else if(tmpPhaseState.get(j).charAt(i)=='r' || tmpPhaseState.get(j).charAt(i)=='R') {
+							red += tmpPhaseTime.get(j);
+							if(flag) {
+								start += tmpPhaseTime.get(j);
+							}
+						}
+						else {
+							yellow += tmpPhaseTime.get(j);
+							if(flag) {
+								start += tmpPhaseTime.get(j);
+							}
+						}
+						total += tmpPhaseTime.get(j);
+					}
+					start = (total - start) % total;
+					signalNum += 1;
+					Signal one_signal = new Signal(signalNum, currentSignal + "_" + i, Arrays.asList(green,yellow,red), start);
+					signalIDMap.get(currentSignal).add(one_signal);
+				}
+				inSignal = false;
+			}
+
+			if (qName.equalsIgnoreCase("net")) { // end of the network file
+				// post processing, add the connection established by internal roads
+				for(String internal_lane: internalFromLaneConnections.keySet()) {
+					if(internalToLaneConnections.containsKey(internal_lane)) {
+						String from_lane = internalFromLaneConnections.get(internal_lane);
+						String to_lane = internalToLaneConnections.get(internal_lane);
+
+						String from_road = from_lane.substring(0, from_lane.lastIndexOf("_")); // Important: here I assume the lane id would always be formed as roadid_index.
+						String to_road = to_lane.substring(0, to_lane.lastIndexOf("_"));
+
+						// find out the junction id, update the road connection and lane connection
+						String via_junction = incLaneJunctionMap.get(from_lane);
+						if(junctionIDMap.containsKey(via_junction)) {
+							int junction_id = junctionIDMap.get(via_junction);
+							int from_road_id = roadIDMap.get(from_road);
+							int to_road_id = roadIDMap.get(to_road);
+							int from_lane_id = laneIDMap.get(from_lane);
+							int to_lane_id = laneIDMap.get(to_lane);
+							if (!roadConnections.containsKey(junction_id)) {
+								roadConnections.put(junction_id, new ArrayList<List<Integer>>());
+								laneConnections.put(junction_id, new ArrayList<List<Integer>>());
+							}
+							if (!roadConnections.get(junction_id).contains(Arrays.asList(from_road_id,to_road_id))) {
+								roadConnections.get(junction_id).add(Arrays.asList(from_road_id,to_road_id));
+							}
+							if (!laneConnections.get(junction_id).contains(Arrays.asList(from_lane_id, to_lane_id))) {
+								laneConnections.get(junction_id).add(Arrays.asList(from_lane_id, to_lane_id));
+							}
+						}
+						else {
+							ContextCreator.logger.error("Postprocessing cannot find junction from lane: " + from_lane + " to: "+ to_lane);
+						}
+					}
+					else if(internalFromToLaneConnections.containsKey(internal_lane)) {
+						String from_lane = internalFromLaneConnections.get(internal_lane);
+						List<String> to_lanes = this.findEndLane(internalFromToLaneConnections.get(internal_lane));
+
+						for(String to_lane: to_lanes) {
+							String from_road = from_lane.substring(0, from_lane.lastIndexOf("_"));
+							String to_road = to_lane.substring(0, to_lane.lastIndexOf("_"));
+
+							// find out the junction id, update the road connection and lane connection
+							String via_junction = incLaneJunctionMap.get(from_lane);
+							if(junctionIDMap.containsKey(via_junction)) {
+								int junction_id = junctionIDMap.get(via_junction);
+								int from_road_id = roadIDMap.get(from_road);
+								int to_road_id = roadIDMap.get(to_road);
+								int from_lane_id = laneIDMap.get(from_lane);
+								int to_lane_id = laneIDMap.get(to_lane);
+								if (!roadConnections.containsKey(junction_id)) {
+									roadConnections.put(junction_id, new ArrayList<List<Integer>>());
+									laneConnections.put(junction_id, new ArrayList<List<Integer>>());
+								}
+								if (!roadConnections.get(junction_id).contains(Arrays.asList(from_road_id,to_road_id))) {
+									roadConnections.get(junction_id).add(Arrays.asList(from_road_id,to_road_id));
+								}
+								if (!laneConnections.get(junction_id).contains(Arrays.asList(from_lane_id, to_lane_id))) {
+									laneConnections.get(junction_id).add(Arrays.asList(from_lane_id, to_lane_id));
+								}
+							}
+							else {
+								ContextCreator.logger.error("Postprocessing cannot find junction from lane: " + from_lane + " to: "+ to_lane);
+							}
+						}
+					}
+				}
+
+				// road connection
+				for(List<List<Integer>> rcs: roadConnections.values()) {
+					for(List<Integer> rc: rcs) {
+						roads.get(rc.get(0)).addDownStreamRoad(rc.get(1));
+					}
+				}
+
+				// Add U-turn if road has not downstream road
+				for(String junctions: junctionsRoadMap.keySet()) {
+					String junctions2 = junctions.split("!")[1] + "!" +junctions.split("!")[0];
+					if(junctionsRoadMap.containsKey(junctions2)) {
+						int r = junctionsRoadMap.get(junctions);
+						int r2 = junctionsRoadMap.get(junctions2);
+						if(roads.get(r2).getDownStreamRoads().size() == 0) {
+							int junction_id = junctionIDMap.get(junctions2.split("!")[1]);
+							// get the left most lane
+							int to_road_id = r;
+							int from_road_id = r2;
+							int to_lane_id = roads.get(r).getLane(0).getID();
+							int from_lane_id = roads.get(r2).getLane(0).getID();
+							if (!roadConnections.containsKey(junction_id)) {
+								roadConnections.put(junction_id, new ArrayList<List<Integer>>());
+								laneConnections.put(junction_id, new ArrayList<List<Integer>>());
+							}
+							if (!roadConnections.get(junction_id).contains(Arrays.asList(from_road_id,to_road_id))) {
+								roadConnections.get(junction_id).add(Arrays.asList(from_road_id,to_road_id));
+							}
+							if (!laneConnections.get(junction_id).contains(Arrays.asList(from_lane_id, to_lane_id))) {
+								laneConnections.get(junction_id).add(Arrays.asList(from_lane_id, to_lane_id));
+							}
+							roads.get(r2).addDownStreamRoad(r);
+						}
+						if(roads.get(r).getDownStreamRoads().size() == 0) {
+							int junction_id = junctionIDMap.get(junctions.split("!")[1]);
+							int from_road_id = r;
+							int to_road_id = r2;
+							int from_lane_id = roads.get(r).getLane(0).getID();
+							int to_lane_id = roads.get(r2).getLane(0).getID();
+							if (!roadConnections.containsKey(junction_id)) {
+								roadConnections.put(junction_id, new ArrayList<List<Integer>>());
+								laneConnections.put(junction_id, new ArrayList<List<Integer>>());
+							}
+							if (!roadConnections.get(junction_id).contains(Arrays.asList(from_road_id,to_road_id))) {
+								roadConnections.get(junction_id).add(Arrays.asList(from_road_id,to_road_id));
+							}
+							if (!laneConnections.get(junction_id).contains(Arrays.asList(from_lane_id, to_lane_id))) {
+								laneConnections.get(junction_id).add(Arrays.asList(from_lane_id, to_lane_id));
+							}
+							roads.get(r).addDownStreamRoad(r2);
+						}
+					}
+				}
+
+				// lane connection
+				for(List<List<Integer>> lcs: laneConnections.values()) {
+					for(List<Integer> lc: lcs) {
+						lanes.get(lc.get(0)).addDownStreamLane(lc.get(1));
+						lanes.get(lc.get(1)).addUpStreamLane(lc.get(0));
+					}
+				}
+
+				buildExplicitConnectorPaths();
+				applyRoundaboutSpeedCaps();
+				junctionInternalLanes.clear();
+				junctionRequests.clear();
+				roundabouts.clear();
+				// Keep physical lane geometry immutable after parsing. Transition-specific
+				// cleanup belongs to connector/turning paths; changing a shared target
+				// lane here can collapse its length for every incoming movement.
+				if (removedCoincidentLaneControlPoints > 0 || zeroLengthLaneShapes > 0
+						|| logicalLaneLengthOverrides > 0) {
+					ContextCreator.logger.info("SUMO lane control-point cleanup removed "
+							+ removedCoincidentLaneControlPoints + " coincident points and retained "
+							+ zeroLengthLaneShapes
+							+ " irreducible zero-length lane shapes as degenerate two-point lines; retained "
+							+ logicalLaneLengthOverrides
+							+ " significant SUMO logical-length overrides.");
+				}
 			}
 		}
-		
+
+		// --- Network IDs and classification ---
+
 		public int generateLaneID(int roadID, String strLaneID) {
 			//translate string lane ID to integer one
 			int laneID = Integer.parseInt(strLaneID.split("_")[strLaneID.split("_").length-1]);
@@ -370,7 +888,7 @@ public class SumoXML {
 			laneIDMap.put(strLaneID, laneID);
 			return laneID;
 		}
-		
+
 		public int generateRoadID(String strRoadID) {
 			//translate string road ID to integer one
 			roadNum += 1;
@@ -378,7 +896,7 @@ public class SumoXML {
 			roadIDMap.put(strRoadID, roadID);
 			return roadID;
 		}
-		
+
 		public int generateJunctionID(String strJunctionID) {
 			//translate string road ID to integer one
 			junctionNum += 1;
@@ -386,7 +904,7 @@ public class SumoXML {
 			junctionIDMap.put(strJunctionID, junctionID);
 			return junctionID;
 		}
-		
+
 		public int deduceJunctionType(String junctionType) {
 			if (junctionType == null) return Junction.NoControl;
 			switch(junctionType) {
@@ -400,13 +918,106 @@ public class SumoXML {
 					return Junction.NoControl;
 			}
 		}
-		
+
 		public int deduceRoadType(String roadType, double speedLimit) {
 			int res = Road.Street;
-			
-			
+
+
 			return res;
 		}
+
+		// --- Projection parameters and coordinate transforms ---
+
+		private Map<String, String> parseProjParameters(String proj4) {
+			Map<String, String> result = new HashMap<String, String>();
+			if(proj4 == null) {
+				return result;
+			}
+			for(String token: proj4.trim().split("\\s+")) {
+				if(token.length() == 0) {
+					continue;
+				}
+				if(token.charAt(0) == '+') {
+					token = token.substring(1);
+				}
+				int equalsIndex = token.indexOf('=');
+				if(equalsIndex < 0) {
+					result.put(token, "");
+				}
+				else {
+					result.put(token.substring(0, equalsIndex), token.substring(equalsIndex + 1));
+				}
+			}
+			return result;
+		}
+
+		private double getProjDouble(Map<String, String> projParams, String key, double defaultValue) {
+			if(!projParams.containsKey(key) || projParams.get(key).length() == 0) {
+				return defaultValue;
+			}
+			return Double.parseDouble(projParams.get(key));
+		}
+
+		private int getProjInt(Map<String, String> projParams, String key, int defaultValue) {
+			if(!projParams.containsKey(key) || projParams.get(key).length() == 0) {
+				return defaultValue;
+			}
+			return Integer.parseInt(projParams.get(key));
+		}
+
+		private MathTransform createTransverseMercatorTransform(String name, double centralMeridian,
+				double latitudeOfOrigin, double scaleFactor, double falseEasting, double falseNorthing)
+				throws FactoryException {
+			MathTransformFactory mtFactory = ReferencingFactoryFinder.getMathTransformFactory(null);
+			GeographicCRS geoCRS = org.geotools.referencing.crs.DefaultGeographicCRS.WGS84;
+			CartesianCS cartCS = org.geotools.referencing.cs.DefaultCartesianCS.GENERIC_2D;
+			ParameterValueGroup parameters = mtFactory.getDefaultParameters("Transverse_Mercator");
+			parameters.parameter("central_meridian").setValue(centralMeridian);
+			parameters.parameter("latitude_of_origin").setValue(latitudeOfOrigin);
+			parameters.parameter("scale_factor").setValue(scaleFactor);
+			parameters.parameter("false_easting").setValue(falseEasting);
+			parameters.parameter("false_northing").setValue(falseNorthing);
+			// SUMO coordinates are projected metres. Invert the WGS84 projection to get lon/lat.
+			try {
+				return mtFactory.createBaseToDerived(geoCRS, parameters, cartCS).inverse();
+			} catch (org.geotools.api.referencing.operation.NoninvertibleTransformException failure) {
+				throw new FactoryException("Cannot invert SUMO projection " + name, failure);
+			}
+		}
+
+		private MathTransform createTransformFromProjParameters(String proj4) throws FactoryException {
+			Map<String, String> projParams = parseProjParameters(proj4);
+			String projection = projParams.get("proj");
+			if("utm".equalsIgnoreCase(projection)) {
+				int zoneNumber = getProjInt(projParams, "zone", 0);
+				if(zoneNumber == 0) {
+					throw new IllegalArgumentException("SUMO UTM projParameter is missing +zone: " + proj4);
+				}
+				double falseNorthing = projParams.containsKey("south") ? 10000000.0 : 0.0;
+				return createTransverseMercatorTransform("WGS 84 / UTM Zone " + zoneNumber,
+						zoneNumber * 6 - 183, 0.0, 0.9996, 500000.0, falseNorthing);
+			}
+			if("tmerc".equalsIgnoreCase(projection)) {
+				double centralMeridian = getProjDouble(projParams, "lon_0", 0.0);
+				double latitudeOfOrigin = getProjDouble(projParams, "lat_0", 0.0);
+				double scaleFactor = projParams.containsKey("k") ? getProjDouble(projParams, "k", 1.0)
+						: getProjDouble(projParams, "k_0", 1.0);
+				double falseEasting = getProjDouble(projParams, "x_0", 0.0);
+				double falseNorthing = getProjDouble(projParams, "y_0", 0.0);
+				return createTransverseMercatorTransform("WGS 84 / Transverse Mercator",
+						centralMeridian, latitudeOfOrigin, scaleFactor, falseEasting, falseNorthing);
+			}
+			return null;
+		}
+
+		private double attributeDouble(Attributes attributes, String name,
+				double defaultValue) {
+			String value = attributes.getValue(name);
+			return value == null || value.trim().isEmpty()
+					? defaultValue : Double.parseDouble(value);
+		}
+
+		// --- Lane geometry and length validation ---
 
 		private Coordinate copyCoordinate(Coordinate coord) {
 			return new Coordinate(coord.x, coord.y, coord.z);
@@ -547,93 +1158,35 @@ public class SumoXML {
 			}
 		}
 
-		private Map<String, String> parseProjParameters(String proj4) {
-			Map<String, String> result = new HashMap<String, String>();
-			if(proj4 == null) {
-				return result;
-			}
-			for(String token: proj4.trim().split("\\s+")) {
-				if(token.length() == 0) {
-					continue;
-				}
-				if(token.charAt(0) == '+') {
-					token = token.substring(1);
-				}
-				int equalsIndex = token.indexOf('=');
-				if(equalsIndex < 0) {
-					result.put(token, "");
-				}
-				else {
-					result.put(token.substring(0, equalsIndex), token.substring(equalsIndex + 1));
-				}
-			}
-			return result;
-		}
+		// --- Connector paths through internal lanes ---
+		// Follow each connection's via lanes to recover the path between its physical endpoints.
 
-		private double getProjDouble(Map<String, String> projParams, String key, double defaultValue) {
-			if(!projParams.containsKey(key) || projParams.get(key).length() == 0) {
-				return defaultValue;
-			}
-			return Double.parseDouble(projParams.get(key));
-		}
+		private class RawConnection {
+			final String fromRoadID;
+			final String toRoadID;
+			final String fromLaneID;
+			final String toLaneID;
+			final String viaLaneID;
+			final String direction;
+			final String state;
+			final String trafficLightID;
+			final Integer linkIndex;
+			final LinkedHashMap<String, String> parameters =
+					new LinkedHashMap<String, String>();
 
-		private int getProjInt(Map<String, String> projParams, String key, int defaultValue) {
-			if(!projParams.containsKey(key) || projParams.get(key).length() == 0) {
-				return defaultValue;
+			RawConnection(Attributes attributes) {
+				this.fromRoadID = attributes.getValue("from");
+				this.toRoadID = attributes.getValue("to");
+				this.fromLaneID = this.fromRoadID + "_" + attributes.getValue("fromLane");
+				this.toLaneID = this.toRoadID + "_" + attributes.getValue("toLane");
+				this.viaLaneID = attributes.getValue("via");
+				this.direction = attributes.getValue("dir");
+				this.state = attributes.getValue("state");
+				this.trafficLightID = attributes.getValue("tl");
+				String rawLinkIndex = attributes.getValue("linkIndex");
+				this.linkIndex = rawLinkIndex == null || rawLinkIndex.trim().isEmpty()
+						? null : Integer.valueOf(rawLinkIndex);
 			}
-			return Integer.parseInt(projParams.get(key));
-		}
-
-		private MathTransform createTransverseMercatorTransform(String name, double centralMeridian,
-				double latitudeOfOrigin, double scaleFactor, double falseEasting, double falseNorthing)
-				throws FactoryException {
-			MathTransformFactory mtFactory = ReferencingFactoryFinder.getMathTransformFactory(null);
-			GeographicCRS geoCRS = org.geotools.referencing.crs.DefaultGeographicCRS.WGS84;
-			CartesianCS cartCS = org.geotools.referencing.cs.DefaultCartesianCS.GENERIC_2D;
-			ParameterValueGroup parameters = mtFactory.getDefaultParameters("Transverse_Mercator");
-			parameters.parameter("central_meridian").setValue(centralMeridian);
-			parameters.parameter("latitude_of_origin").setValue(latitudeOfOrigin);
-			parameters.parameter("scale_factor").setValue(scaleFactor);
-			parameters.parameter("false_easting").setValue(falseEasting);
-			parameters.parameter("false_northing").setValue(falseNorthing);
-			// SUMO coordinates are projected metres. Invert the WGS84 projection to get lon/lat.
-			try {
-				return mtFactory.createBaseToDerived(geoCRS, parameters, cartCS).inverse();
-			} catch (org.geotools.api.referencing.operation.NoninvertibleTransformException failure) {
-				throw new FactoryException("Cannot invert SUMO projection " + name, failure);
-			}
-		}
-
-		private MathTransform createTransformFromProjParameters(String proj4) throws FactoryException {
-			Map<String, String> projParams = parseProjParameters(proj4);
-			String projection = projParams.get("proj");
-			if("utm".equalsIgnoreCase(projection)) {
-				int zoneNumber = getProjInt(projParams, "zone", 0);
-				if(zoneNumber == 0) {
-					throw new IllegalArgumentException("SUMO UTM projParameter is missing +zone: " + proj4);
-				}
-				double falseNorthing = projParams.containsKey("south") ? 10000000.0 : 0.0;
-				return createTransverseMercatorTransform("WGS 84 / UTM Zone " + zoneNumber,
-						zoneNumber * 6 - 183, 0.0, 0.9996, 500000.0, falseNorthing);
-			}
-			if("tmerc".equalsIgnoreCase(projection)) {
-				double centralMeridian = getProjDouble(projParams, "lon_0", 0.0);
-				double latitudeOfOrigin = getProjDouble(projParams, "lat_0", 0.0);
-				double scaleFactor = projParams.containsKey("k") ? getProjDouble(projParams, "k", 1.0)
-						: getProjDouble(projParams, "k_0", 1.0);
-				double falseEasting = getProjDouble(projParams, "x_0", 0.0);
-				double falseNorthing = getProjDouble(projParams, "y_0", 0.0);
-				return createTransverseMercatorTransform("WGS 84 / Transverse Mercator",
-						centralMeridian, latitudeOfOrigin, scaleFactor, falseEasting, falseNorthing);
-			}
-			return null;
-		}
-
-		private double attributeDouble(Attributes attributes, String name,
-				double defaultValue) {
-			String value = attributes.getValue(name);
-			return value == null || value.trim().isEmpty()
-					? defaultValue : Double.parseDouble(value);
 		}
 
 		private ArrayList<Coordinate> parseInternalLaneShape(Attributes attributes) {
@@ -847,6 +1400,26 @@ public class SumoXML {
 					+ " use explicit internal-lane geometry.");
 		}
 
+		private List<String> findEndLane(List<String> from_lanes){
+			ArrayList<String> result = new ArrayList<String>();
+			
+			for(String intermediate_from_lane: from_lanes) {
+				if(internalToLaneConnections.containsKey(intermediate_from_lane)) {
+					result.add(internalToLaneConnections.get(intermediate_from_lane));
+				}
+				if(internalFromToLaneConnections.containsKey(intermediate_from_lane)) {
+					List<String> to_lanes = findEndLane(internalFromToLaneConnections.get(intermediate_from_lane));
+					for(String to_lane: to_lanes) {
+						result.add(to_lane);
+					}
+				}
+			}
+			
+			return result;
+		}
+
+		// --- Roundabout speed limits ---
+
 		/** Approximate a validated SUMO circle by its perimeter, once at loading. */
 		private void applyRoundaboutSpeedCaps() {
 			if (!Double.isFinite(GlobalVariables.ROUNDABOUT_LATERAL_ACCELERATION)
@@ -906,574 +1479,21 @@ public class SumoXML {
 			if (capped > 0) ContextCreator.logger.info("Applied lateral-acceleration speed limits to "
 					+ capped + " validated SUMO roundabouts.");
 		}
-		
-		@Override
-		public void startDocument() {
-			roads = new LinkedHashMap<Integer,Road>();
-			junctions = new LinkedHashMap<Integer,Junction>();
-			lanes = new LinkedHashMap<Integer,Lane>();
-			
-			roadConnections = new LinkedHashMap<Integer, List<List<Integer>>>();
-			laneConnections = new LinkedHashMap<Integer, List<List<Integer>>>();
-			
-			internalFromLaneConnections = new LinkedHashMap<String, String>();
-			internalToLaneConnections = new LinkedHashMap<String, String>();
-			internalFromToLaneConnections = new LinkedHashMap<String, List<String>>();
-			internalLanes = new LinkedHashMap<String, InternalLaneData>();
-			rawConnections = new ArrayList<RawConnection>();
-			connectorPaths = new ArrayList<ConnectorPathData>();
-			connectorPathsByMovement = Collections.emptyMap();
-			currentConnection = null;
-			junctionInternalLanes = new LinkedHashMap<String, List<String>>();
-			junctionRequests = new LinkedHashMap<String, Map<Integer, String[]>>();
-			currentRequestJunction = null;
-			roundabouts = new ArrayList<List<String>>();
-			
-			roadLane = new LinkedHashMap<Integer, List<Integer>>();
-			signals = new LinkedHashMap<Integer, LinkedHashMap<Integer, Signal>>();
-			
-			roadIDMap = new LinkedHashMap<String, Integer>();
-			laneIDMap = new LinkedHashMap<String, Integer>();
-			signalIDMap = new LinkedHashMap<String, List<Signal>>();
-			junctionIDMap = new LinkedHashMap<String, Integer>();
-			
-			incLaneJunctionMap = new LinkedHashMap<String, String>();
-			intLaneJunctionMap = new LinkedHashMap<String, String>();
-			junctionsRoadMap = new LinkedHashMap<String, Integer>();
-			
-			laneRoadMap = new LinkedHashMap<String, String>();
-			isInternalRoadMap = new LinkedHashMap<String, Boolean>();
-			isInternalLaneMap = new LinkedHashMap<String, Boolean>();
-			removedCoincidentLaneControlPoints = 0;
-			zeroLengthLaneShapes = 0;
-			logicalLaneLengthOverrides = 0;
-		}
-		
-		@Override
-		public void startElement(
-	            String uri,
-	            String localName,
-	            String qName,
-	            Attributes attributes) {
-			// Load the map info
-			if(qName.equalsIgnoreCase("location")) {
-				String offstr = attributes.getValue("netOffset");
-				x_offs = Double.parseDouble(offstr.split(",")[0]);
-				y_offs = Double.parseDouble(offstr.split(",")[1]);
-				String boundstr = attributes.getValue("convBoundary");
-				for(String one_bound: boundstr.split(",")) {
-					boundary.add(Double.parseDouble(one_bound));
-				}
-				// This is for transforming the coordinate systems
-				String proj4 = attributes.getValue("projParameter");
-				if(proj4 != null) {
-					try {
-						transform = createTransformFromProjParameters(proj4);
-					}
-					catch(Exception e){
-				         throw new RuntimeException(e);
-				   }    
-				}
-				
-				// Handle the case when proj is not provided, in this case, we assume this is Euclidean coordiate system
-				if(transform == null) {
-					try {
-						ContextCreator.logger.warn("Did not find a valid projParameter in SUMO map file, used the default setting.");
-						transform = createTransverseMercatorTransform("WGS 84 / Default",
-								0.0, 0.0, 1.0, 0.0, 0.0);
-					} 
-					catch (FactoryException e) {
-						e.printStackTrace();
-					}
-				}
-			}
-			
-			// Handle the road info
-			if(qName.equalsIgnoreCase("edge")) {
-				if(attributes.getValue("function") == null || !attributes.getValue("function").equalsIgnoreCase("internal")) {
-					if(attributes.getValue("type") != null && (attributes.getValue("type").contains("highway") || attributes.getValue("type").contains("driving"))) {
-						currentRoadID = attributes.getValue("id");
-						isInternalRoadMap.put(currentRoadID, false);
-						int road_id = generateRoadID(attributes.getValue("id"));
-						currentRoad = new Road(road_id);
-						currentRoad.setOrigID(attributes.getValue("id"));
-						currentFromJunctionID = attributes.getValue("from");
-						currentToJunctionID = attributes.getValue("to");
-						junctionsRoadMap.put(currentFromJunctionID+"!"+currentToJunctionID, road_id);
-						ArrayList<Integer> oneRoadLane = new ArrayList<Integer>();
-						roadLane.put(road_id, oneRoadLane);
-						roads.put(road_id, currentRoad);
-						startX = 0;
-						startY = 0;
-						startZ = 0;
-						endX = 0;
-						endY = 0;
-						endZ = 0;
-						nLane = 0;
-						inRoad = true;
-					}
-				}
-				else { // Signal the start of the internal road
-					currentRoadID = attributes.getValue("id");
-					isInternalRoadMap.put(currentRoadID, true);
-					inInternalRoad = true;
-				}
-			}
-			
-			// Handle the lane info
-			if(qName.equalsIgnoreCase("lane")) {
-				if(inRoad) {
-					if(attributes.getValue("type") == null || attributes.getValue("type").equalsIgnoreCase("driving")) {
-						laneRoadMap.put(attributes.getValue("id"), currentRoadID);
-						isInternalLaneMap.put(attributes.getValue("id"), false);
-					    int lane_id = generateLaneID(currentRoad.getID(), attributes.getValue("id"));
-					    currentLane = new Lane(lane_id);
-					    currentLane.setOrigID(attributes.getValue("id"));
-					    currentLane.setRoad(currentRoad.getID());    
-					    roadLane.get(currentRoad.getID()).add(lane_id);
-					    double declaredLaneLength = attributeDouble(attributes, "length", Double.NaN);
-					    currentLane.setDeclaredLength(declaredLaneLength);
-					    currentLane.setSpeed(Double.parseDouble(attributes.getValue("speed")));
-					    currentMaxSpeed = Math.max(currentLane.getSpeed(), currentMaxSpeed);
-					    // get coords
-				    coords = new ArrayList<Coordinate>();
-				    String laneShape = attributes.getValue("shape");
-				    for(String one_coord: laneShape.trim().split(" +")) {
-				    	Coordinate coord = new Coordinate();
-				    	String[] parts = one_coord.split(",");
-				    	coord.x = Double.parseDouble(parts[0]) - x_offs;
-				    	coord.y = Double.parseDouble(parts[1]) - y_offs;
-				    	coord.z = (parts.length > 2) ? Double.parseDouble(parts[2]) : 0.0;
-						coords.add(coord);
-				    }
-				    coords = cleanLaneControlPoints(coords, attributes.getValue("id"));
-				    if (isSignificantLogicalLengthOverride(declaredLaneLength, coords)) {
-					logicalLaneLengthOverrides++;
-				    }
-				    for (Coordinate coord : coords) {
-				    	try {
-							JTS.transform(coord, coord, transform);
-						} catch (TransformException e) {
-							throw new IllegalArgumentException(
-									"Failed to transform SUMO lane " + attributes.getValue("id"), e);
-						}
-						if (!Double.isFinite(coord.x) || !Double.isFinite(coord.y)
-								|| !Double.isFinite(coord.z)) {
-							throw new IllegalArgumentException("SUMO lane " + attributes.getValue("id")
-									+ " transformed to a non-finite coordinate");
-						}
-				    }
-					    currentLane.setCoords(coords);
 
-					    intLaneJunctionMap.put(attributes.getValue("id"), currentFromJunctionID);
-					    incLaneJunctionMap.put(attributes.getValue("id"), currentToJunctionID);
-					    
-					    startX += coords.get(0).x;
-					    startY += coords.get(0).y;
-					    startZ += coords.get(0).z;
-					    endX += coords.get(coords.size()-1).x;
-					    endY += coords.get(coords.size()-1).y;
-					    endZ += coords.get(coords.size()-1).z;
-					    nLane++;
-					    lanes.put(currentLane.getID(), currentLane);
-					    currentRoad.addLane(currentLane, 0); // Add lane to the road, lane from the rightmost to the centeriod.
-				}
+		// --- Parsed network access ---
 
-				}
-				if(inInternalRoad) {
-					String internalLaneID = attributes.getValue("id");
-					laneRoadMap.put(internalLaneID, currentRoadID);
-					isInternalLaneMap.put(internalLaneID, true);
-					internalLanes.put(internalLaneID, new InternalLaneData(
-							currentRoadID, internalLaneID,
-							attributeDouble(attributes, "length", Double.NaN),
-							attributeDouble(attributes, "speed", Double.NaN),
-							parseInternalLaneShape(attributes)));
-				}
-			}
-			
-			//Handle the junction
-			if (qName.equalsIgnoreCase("junction")) {
-				currentRequestJunction = attributes.getValue("id");
-				String internalLaneOrder = attributes.getValue("intLanes");
-				junctionInternalLanes.put(currentRequestJunction,
-						internalLaneOrder == null || internalLaneOrder.trim().isEmpty()
-								? Collections.<String>emptyList()
-								: Arrays.asList(internalLaneOrder.trim().split("\\s+")));
-				if((attributes.getValue("type") == null) || !attributes.getValue("type").equalsIgnoreCase("internal")) {
-					int junction_id = generateJunctionID(attributes.getValue("id"));
-					// Generate specific type of junction
-					currentJunction = new Junction(junction_id);
-					int junction_type = deduceJunctionType(attributes.getValue("type"));
-					currentJunction.setControlType(junction_type);
-					
-			Coordinate coord = new Coordinate();
-		    	coord.x = Double.parseDouble(attributes.getValue("x")) - x_offs;
-		    	coord.y = Double.parseDouble(attributes.getValue("y")) - y_offs;
-		    	coord.z = (attributes.getValue("z") != null) ? Double.parseDouble(attributes.getValue("z")) : 0.0;
-			    	try {
-						JTS.transform(coord, coord, transform);
-					} catch (TransformException e) {
-						e.printStackTrace();
-					} 
-					currentJunction.setCoord(coord);
-					junctions.put(junction_id, currentJunction);
-					// add lane to junction
-					for(String inclane: attributes.getValue("incLanes").split(" ")) {
-						incLaneJunctionMap.put(inclane, attributes.getValue("id"));
-					}
-					for(String intlane: attributes.getValue("intLanes").split(" ")) {
-						intLaneJunctionMap.put(intlane, attributes.getValue("id"));
-					}
-				}
-			}
-			
-			// Handle the request
-			if (qName.equalsIgnoreCase("request")) {
-				if (currentRequestJunction != null) {
-					junctionRequests.computeIfAbsent(currentRequestJunction,
-							key -> new LinkedHashMap<Integer, String[]>()).put(
-							Integer.parseInt(attributes.getValue("index")),
-							new String[] {attributes.getValue("response"), attributes.getValue("foes")});
-				}
-			}
-			if (qName.equalsIgnoreCase("roundabout")) {
-				String edges = attributes.getValue("edges");
-				if (edges != null && !edges.trim().isEmpty()) roundabouts.add(Arrays.asList(edges.trim().split("\\s+")));
-			}
-			
-			// Handle the signal
-			if (qName.equalsIgnoreCase("tlLogic")) {
-				currentSignal = attributes.getValue("id");
-				ArrayList<Signal> tmpSignal = new ArrayList<Signal>();
-				tmpPhaseState = new ArrayList<String>();
-				tmpPhaseTime = new ArrayList<Integer>();
-				signalIDMap.put(currentSignal, tmpSignal);
-				inSignal = true;
-			}
-			
-			// Handle the phase
-			if (qName.equalsIgnoreCase("phase")) {
-				if (inSignal) {
-					tmpPhaseState.add(attributes.getValue("state"));
-					tmpPhaseTime.add(Integer.parseInt(attributes.getValue("duration")));
-				}
-			}
-			
-			// handle the connection, note SUMO can include repetitive road connection to encode lane connection
-			if (qName.equalsIgnoreCase("connection")) {
-				currentConnection = new RawConnection(attributes);
-				String from_road = attributes.getValue("from");
-				String to_road = attributes.getValue("to");
+		public LinkedHashMap<Integer,Road> getRoad() {return roads;};
+		public LinkedHashMap<Integer,Junction> getJunction() {return junctions;};
+		public LinkedHashMap<Integer,Lane> getLane() {return lanes;};
+		public LinkedHashMap<Integer, LinkedHashMap<Integer, Signal>> getSignal() {return signals;}
+		public LinkedHashMap<Integer, List<List<Integer>>>  getRoadConnection() {return roadConnections;}
+		public List<List<Integer>>  getRoadConnection(int junction_id) {return roadConnections.get(junction_id);}
 
-				String from_lane = from_road + "_" + attributes.getValue("fromLane"); // Important: here I assume the lane id would always be formed as roadid_index. 
-				String to_lane = to_road + "_" + attributes.getValue("toLane");
-				
-				if(isInternalRoadMap.containsKey(from_road) && isInternalRoadMap.containsKey(to_road)) {
-				
-					if((!isInternalRoadMap.get(from_road)) && (!isInternalRoadMap.get(to_road))) { // Case 1, both from road and end road are not internal
-						// find out the junction id, update the road connection and lane connection
-						if(laneIDMap.containsKey(from_lane) && laneIDMap.containsKey(to_lane)) {
-							String via_junction = incLaneJunctionMap.get(from_lane);
-							if(junctionIDMap.containsKey(via_junction)) {
-								int junction_id = junctionIDMap.get(via_junction);
-								int from_road_id = roadIDMap.get(from_road);
-								int to_road_id = roadIDMap.get(to_road);
-								int from_lane_id = laneIDMap.get(from_lane);
-								int to_lane_id = laneIDMap.get(to_lane);
-								if (!roadConnections.containsKey(junction_id)) {
-									roadConnections.put(junction_id, new ArrayList<List<Integer>>());
-									laneConnections.put(junction_id, new ArrayList<List<Integer>>());
-								}
-								if (!roadConnections.get(junction_id).contains(Arrays.asList(from_road_id,to_road_id))) {
-									roadConnections.get(junction_id).add(Arrays.asList(from_road_id,to_road_id));
-									if ((attributes.getValue("tl") != null) && signalIDMap.containsKey(attributes.getValue("tl"))) {
-										// has signal control
-										if(!signals.containsKey(from_road_id)) {
-											signals.put(from_road_id, new LinkedHashMap<Integer, Signal>());
-										}
-										signals.get(from_road_id).put(to_road_id, signalIDMap.get(attributes.getValue("tl")).get(Integer.parseInt(attributes.getValue("linkIndex"))));
-									}
-								}
-								laneConnections.get(junction_id).add(Arrays.asList(from_lane_id, to_lane_id));
-							}
-							else {
-								ContextCreator.logger.error("Cannot find junction from lane: " + from_lane + " to: "+ to_lane);
-							}
-						}
-					}
-					else if(isInternalRoadMap.get(from_road) && (!isInternalRoadMap.get(to_road))) { // Case 2, from road is internal, to road is not internal
-						// update the internal to-lane-connection
-						internalToLaneConnections.put(from_lane, to_lane);
-					}
-					else if((!isInternalRoadMap.get(from_road)) && isInternalRoadMap.get(to_road)) { // Case 3, from road is not internal, to road is internal
-						// update the internal from-lane-connection
-						internalFromLaneConnections.put(to_lane, from_lane);
-					}
-					else { // Case 4, from and to roads are internal
-						// check whether from_lane is already used
-						if(internalFromToLaneConnections.containsKey(from_lane)) {
-							internalFromToLaneConnections.get(from_lane).add(to_lane);
-						}
-						else {
-							// update the internal from-to-lane-connection
-							ArrayList<String> to_lane_list = new ArrayList<String>();
-							to_lane_list.add(to_lane);
-							internalFromToLaneConnections.put(from_lane, to_lane_list);
-						}
-					}		
-				}
-				else { // Case 5, one of the road does not occur in the edge, do nothing
-					
-				}
-						
-			}
-
-			if (qName.equalsIgnoreCase("param") && currentConnection != null) {
-				String key = attributes.getValue("key");
-				String value = attributes.getValue("value");
-				if (key != null && value != null) currentConnection.parameters.put(key, value);
-			}
-			
-		}
-		public void endElement(
-				String uri,
-                String localName,
-                String qName)  {
-			if (qName.equalsIgnoreCase("edge") && inRoad) {
-				coords = new ArrayList<Coordinate>();
-		    	Coordinate coord1 = new Coordinate();
-		    	coord1.x = startX/nLane;
-		    	coord1.y = startY/nLane;
-		    	coord1.z = startZ/nLane;
-		    	coords.add(coord1);
-		    	Coordinate coord2 = new Coordinate();
-		    	coord2.x = endX/nLane;
-		    	coord2.y = endY/nLane;
-		    	coord2.z = endZ/nLane;
-		    	coords.add(coord2);
-		    	currentRoad.setRoadType(deduceRoadType(currentRoadType, currentMaxSpeed));
-				currentRoad.setCoords(coords);
-				currentRoad.setSpeedLimit(currentMaxSpeed);
-				currentMaxSpeed = 0;
-			    currentRoad = null;
-			    currentRoadType = null;
-			    currentFromJunctionID = null;
-			    currentToJunctionID = null;
-			    inRoad = false;
-			}
-			
-			if (qName.equalsIgnoreCase("edge") && inInternalRoad) {
-				inInternalRoad = false;
-			}
-
-			if (qName.equalsIgnoreCase("connection") && currentConnection != null) {
-				rawConnections.add(currentConnection);
-				currentConnection = null;
-			}
-			if (qName.equalsIgnoreCase("junction")) currentRequestJunction = null;
-			
-			if (qName.equalsIgnoreCase("tlLogic") && inSignal) {
-			    // create signals
-				for (int i = 0; i < tmpPhaseState.get(0).length(); i++) {
-					int green = 0;
-					int yellow = 0;
-					int red = 0;
-					int start = 0;
-					int total = 0;
-					boolean flag = true;
-					for (int j = 0; j < tmpPhaseTime.size(); j++) {
-						if(tmpPhaseState.get(j).charAt(i)=='g' || tmpPhaseState.get(j).charAt(i)=='G') {
-							green += tmpPhaseTime.get(j);
-							flag = false;
-						}
-						else if(tmpPhaseState.get(j).charAt(i)=='r' || tmpPhaseState.get(j).charAt(i)=='R') {
-							red += tmpPhaseTime.get(j);
-							if(flag) {
-								start += tmpPhaseTime.get(j);
-							}
-						}
-						else {
-							yellow += tmpPhaseTime.get(j);
-							if(flag) {
-								start += tmpPhaseTime.get(j);
-							}
-						}
-						total += tmpPhaseTime.get(j);
-					}
-					start = (total - start) % total;
-					signalNum += 1;
-					Signal one_signal = new Signal(signalNum, currentSignal + "_" + i, Arrays.asList(green,yellow,red), start);
-					signalIDMap.get(currentSignal).add(one_signal);
-				}
-				inSignal = false;
-			}
-			
-			if (qName.equalsIgnoreCase("net")) { // end of the network file
-				// post processing, add the connection established by internal roads
-				for(String internal_lane: internalFromLaneConnections.keySet()) {
-					if(internalToLaneConnections.containsKey(internal_lane)) {
-						String from_lane = internalFromLaneConnections.get(internal_lane);
-						String to_lane = internalToLaneConnections.get(internal_lane);
-						
-						String from_road = from_lane.substring(0, from_lane.lastIndexOf("_")); // Important: here I assume the lane id would always be formed as roadid_index. 
-						String to_road = to_lane.substring(0, to_lane.lastIndexOf("_"));
-						
-						// find out the junction id, update the road connection and lane connection
-						String via_junction = incLaneJunctionMap.get(from_lane);
-						if(junctionIDMap.containsKey(via_junction)) {
-							int junction_id = junctionIDMap.get(via_junction);
-							int from_road_id = roadIDMap.get(from_road);
-							int to_road_id = roadIDMap.get(to_road);
-							int from_lane_id = laneIDMap.get(from_lane);
-							int to_lane_id = laneIDMap.get(to_lane);
-							if (!roadConnections.containsKey(junction_id)) {
-								roadConnections.put(junction_id, new ArrayList<List<Integer>>());
-								laneConnections.put(junction_id, new ArrayList<List<Integer>>());
-							}
-							if (!roadConnections.get(junction_id).contains(Arrays.asList(from_road_id,to_road_id))) {
-								roadConnections.get(junction_id).add(Arrays.asList(from_road_id,to_road_id));
-							}
-							if (!laneConnections.get(junction_id).contains(Arrays.asList(from_lane_id, to_lane_id))) {
-								laneConnections.get(junction_id).add(Arrays.asList(from_lane_id, to_lane_id));
-							}
-						}
-						else {
-							ContextCreator.logger.error("Postprocessing cannot find junction from lane: " + from_lane + " to: "+ to_lane);
-						}
-					}
-					else if(internalFromToLaneConnections.containsKey(internal_lane)) {
-						String from_lane = internalFromLaneConnections.get(internal_lane);
-						List<String> to_lanes = this.findEndLane(internalFromToLaneConnections.get(internal_lane));
-						
-						for(String to_lane: to_lanes) {
-							String from_road = from_lane.substring(0, from_lane.lastIndexOf("_")); 
-							String to_road = to_lane.substring(0, to_lane.lastIndexOf("_"));
-							
-							// find out the junction id, update the road connection and lane connection
-							String via_junction = incLaneJunctionMap.get(from_lane);
-							if(junctionIDMap.containsKey(via_junction)) {
-								int junction_id = junctionIDMap.get(via_junction);
-								int from_road_id = roadIDMap.get(from_road);
-								int to_road_id = roadIDMap.get(to_road);
-								int from_lane_id = laneIDMap.get(from_lane);
-								int to_lane_id = laneIDMap.get(to_lane);
-								if (!roadConnections.containsKey(junction_id)) {
-									roadConnections.put(junction_id, new ArrayList<List<Integer>>());
-									laneConnections.put(junction_id, new ArrayList<List<Integer>>());
-								}
-								if (!roadConnections.get(junction_id).contains(Arrays.asList(from_road_id,to_road_id))) {
-									roadConnections.get(junction_id).add(Arrays.asList(from_road_id,to_road_id));
-								}
-								if (!laneConnections.get(junction_id).contains(Arrays.asList(from_lane_id, to_lane_id))) {
-									laneConnections.get(junction_id).add(Arrays.asList(from_lane_id, to_lane_id));
-								}
-							}
-							else {
-								ContextCreator.logger.error("Postprocessing cannot find junction from lane: " + from_lane + " to: "+ to_lane);
-							}
-						}
-					}
-				}
-				
-				// road connection
-				for(List<List<Integer>> rcs: roadConnections.values()) {
-					for(List<Integer> rc: rcs) {
-						roads.get(rc.get(0)).addDownStreamRoad(rc.get(1));
-					}
-				}
-				
-				// Add U-turn if road has not downstream road
-				for(String junctions: junctionsRoadMap.keySet()) {
-					String junctions2 = junctions.split("!")[1] + "!" +junctions.split("!")[0];
-					if(junctionsRoadMap.containsKey(junctions2)) {
-						int r = junctionsRoadMap.get(junctions);
-						int r2 = junctionsRoadMap.get(junctions2);
-						if(roads.get(r2).getDownStreamRoads().size() == 0) {
-							int junction_id = junctionIDMap.get(junctions2.split("!")[1]);
-							// get the left most lane
-							int to_road_id = r;
-							int from_road_id = r2;
-							int to_lane_id = roads.get(r).getLane(0).getID();
-							int from_lane_id = roads.get(r2).getLane(0).getID();
-							if (!roadConnections.containsKey(junction_id)) {
-								roadConnections.put(junction_id, new ArrayList<List<Integer>>());
-								laneConnections.put(junction_id, new ArrayList<List<Integer>>());
-							}
-							if (!roadConnections.get(junction_id).contains(Arrays.asList(from_road_id,to_road_id))) {
-								roadConnections.get(junction_id).add(Arrays.asList(from_road_id,to_road_id));
-							}
-							if (!laneConnections.get(junction_id).contains(Arrays.asList(from_lane_id, to_lane_id))) {
-								laneConnections.get(junction_id).add(Arrays.asList(from_lane_id, to_lane_id));
-							}
-							roads.get(r2).addDownStreamRoad(r);
-						}
-						if(roads.get(r).getDownStreamRoads().size() == 0) {
-							int junction_id = junctionIDMap.get(junctions.split("!")[1]);
-							int from_road_id = r;
-							int to_road_id = r2;
-							int from_lane_id = roads.get(r).getLane(0).getID();
-							int to_lane_id = roads.get(r2).getLane(0).getID();
-							if (!roadConnections.containsKey(junction_id)) {
-								roadConnections.put(junction_id, new ArrayList<List<Integer>>());
-								laneConnections.put(junction_id, new ArrayList<List<Integer>>());
-							}
-							if (!roadConnections.get(junction_id).contains(Arrays.asList(from_road_id,to_road_id))) {
-								roadConnections.get(junction_id).add(Arrays.asList(from_road_id,to_road_id));
-							}
-							if (!laneConnections.get(junction_id).contains(Arrays.asList(from_lane_id, to_lane_id))) {
-								laneConnections.get(junction_id).add(Arrays.asList(from_lane_id, to_lane_id));
-							}
-							roads.get(r).addDownStreamRoad(r2);
-						}
-					}
-				}
-				
-				// lane connection
-				for(List<List<Integer>> lcs: laneConnections.values()) {
-					for(List<Integer> lc: lcs) {
-						lanes.get(lc.get(0)).addDownStreamLane(lc.get(1));
-						lanes.get(lc.get(1)).addUpStreamLane(lc.get(0));
-					}
-				}
-
-				buildExplicitConnectorPaths();
-				applyRoundaboutSpeedCaps();
-				junctionInternalLanes.clear();
-				junctionRequests.clear();
-				roundabouts.clear();
-				// Keep physical lane geometry immutable after parsing. Transition-specific
-				// cleanup belongs to connector/turning paths; changing a shared target
-				// lane here can collapse its length for every incoming movement.
-				if (removedCoincidentLaneControlPoints > 0 || zeroLengthLaneShapes > 0
-						|| logicalLaneLengthOverrides > 0) {
-					ContextCreator.logger.info("SUMO lane control-point cleanup removed "
-							+ removedCoincidentLaneControlPoints + " coincident points and retained "
-							+ zeroLengthLaneShapes
-							+ " irreducible zero-length lane shapes as degenerate two-point lines; retained "
-							+ logicalLaneLengthOverrides
-							+ " significant SUMO logical-length overrides.");
-				}
-			}
-		}
-		
-		private List<String> findEndLane(List<String> from_lanes){
-			ArrayList<String> result = new ArrayList<String>();
-			
-			for(String intermediate_from_lane: from_lanes) {
-				if(internalToLaneConnections.containsKey(intermediate_from_lane)) {
-					result.add(internalToLaneConnections.get(intermediate_from_lane));
-				}
-				if(internalFromToLaneConnections.containsKey(intermediate_from_lane)) {
-					List<String> to_lanes = findEndLane(internalFromToLaneConnections.get(intermediate_from_lane));
-					for(String to_lane: to_lanes) {
-						result.add(to_lane);
-					}
-				}
-			}
-			
-			return result;
+		public List<ConnectorPathData> getConnectorPaths(int sourceRoadID,
+				int targetRoadID) {
+			List<ConnectorPathData> paths = connectorPathsByMovement.get(
+					connectorPathKey(sourceRoadID, targetRoadID));
+			return paths == null ? Collections.<ConnectorPathData>emptyList() : paths;
 		}
 	}
-	
 }

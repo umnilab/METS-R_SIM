@@ -23,9 +23,6 @@ import mets_r.mobility.Vehicle;
  * Each piece of code within the program which wishes to act upon the simulation
  * output data will read one tick snapshot from the buffer, process it, and then
  * read the next tick snapshot from the buffer.
- * 
- * 
- * @author Christopher Thompson
  **/
 
 public class TickSnapshot {

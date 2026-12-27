@@ -12,8 +12,6 @@ import mets_r.mobility.Vehicle;
  * This object is immutable and composed of simple data variables. It should be
  * trivial to serialize and reconstruct this object. All values are available
  * directly as public members and through "get" methods.
- * 
- * @author Christopher Thompson
  */
 public class VehicleSnapshot {
 	final public int id;
@@ -49,7 +47,7 @@ public class VehicleSnapshot {
 		this.y = y;
 		this.bearing = bearing;
 		this.speed = speed;
-		this.originX = originX; /** @author Jiawei Xue */
+		this.originX = originX;
 		this.originY = originY;
 		this.destX = destX;
 		this.destY = destY;

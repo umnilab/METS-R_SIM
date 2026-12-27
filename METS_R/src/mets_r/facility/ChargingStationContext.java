@@ -8,7 +8,6 @@ import mets_r.spatial.ShapefileRows;
 
 /**
  * Initializing charging facilities
- * @author Zengxiang Lei
  */
 public class ChargingStationContext extends FacilityContext<ChargingStation> {
 

@@ -20,7 +20,6 @@ import mets_r.mobility.Vehicle;
 
 /**
  * This class defines charging facilities for EV cars and buses
- * @author: Jiawei Xue, Zengxiang Lei 
  */
 public class ChargingStation {
 	/* Constants */

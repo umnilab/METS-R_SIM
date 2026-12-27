@@ -20,9 +20,6 @@ import mets_r.mobility.Vehicle;
 /**
  * 
  * Inherit from A-RESCUE with modification
- * 
- * @author Samiul Hasan, Binh Luong, and Zengxiang Lei
- * 
  **/
 
 public class Lane {

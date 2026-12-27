@@ -16,7 +16,6 @@ import org.json.simple.parser.JSONParser;
 
 /**
  * Read hourly demand into treemap with origin, destination zone indexes as the keys
- * @author: Zengxiang Lei 
  **/
 
 public class TravelDemand {

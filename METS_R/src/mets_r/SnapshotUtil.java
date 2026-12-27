@@ -18,74 +18,25 @@ import mets_r.facility.*;
 import mets_r.mobility.*;
 
 /**
- * Utility class for serializing and deserializing the simulation state
- * into/from a zip archive. The road network, zones, and charging stations
- * are rebuilt from data.properties; only dynamic runtime state (vehicles,
- * queues, metrics, random seeds, etc.) is persisted.
+ * Captures simulation state for in-memory resets and ZIP saves.
+ * A load can reuse compatible facilities or rebuild the network before restoring
+ * vehicles, queues and other state that refers to facilities by ID.
  */
 public class SnapshotUtil {
+	// --- Constants and shared references ---
 
-	private static final Gson gson = new GsonBuilder().serializeSpecialFloatingPointValues().create();
 	private static final int SNAPSHOT_FORMAT_VERSION = 2;
 	private static final String SNAPSHOT_FORMAT_VERSION_KEY = "snapshotFormatVersion";
 	private static final String CONNECTOR_SCHEMA_VERSION_KEY = "connectorTopologySchemaVersion";
 	private static final String NETWORK_FILE_KEY = "networkFile";
 	private static final String NETWORK_SHA256_KEY = "networkSha256";
 	private static final String SWEPT_COLLISION_CHECK_KEY = "intersectionSweptCollisionCheck";
+
+	private static final Gson gson = new GsonBuilder().serializeSpecialFloatingPointValues().create();
+
+	// --- Private fields ---
+
 	private static boolean lastLoadFastRestore = false;
-
-	public static boolean wasLastLoadFastRestore() {
-		return lastLoadFastRestore;
-	}
-
-	private static Path resolveNetworkPath(String configuredPath) throws IOException {
-		if (configuredPath == null || configuredPath.trim().isEmpty()) {
-			throw new IOException("NETWORK_FILE is empty");
-		}
-		Path path = Paths.get(configuredPath.trim());
-		if (!path.isAbsolute()) {
-			path = Paths.get(System.getProperty("user.dir")).resolve(path);
-		}
-		path = path.normalize();
-		if (!Files.isRegularFile(path)) {
-			throw new IOException("Network file does not exist: " + path);
-		}
-		return path;
-	}
-
-	static String sha256NetworkFile(String configuredPath) throws IOException {
-		MessageDigest digest;
-		try {
-			digest = MessageDigest.getInstance("SHA-256");
-		} catch (NoSuchAlgorithmException e) {
-			throw new IllegalStateException("SHA-256 is unavailable", e);
-		}
-		Path path = resolveNetworkPath(configuredPath);
-		try (InputStream input = Files.newInputStream(path)) {
-			byte[] buffer = new byte[64 * 1024];
-			int count;
-			while ((count = input.read(buffer)) >= 0) {
-				if (count > 0) digest.update(buffer, 0, count);
-			}
-		}
-		StringBuilder result = new StringBuilder(64);
-		for (byte value : digest.digest()) {
-			result.append(String.format(Locale.ROOT, "%02x", value & 0xff));
-		}
-		return result.toString();
-	}
-
-	private static void putNetworkTopologyState(HashMap<String, Object> globalState)
-			throws IOException {
-		globalState.put(SNAPSHOT_FORMAT_VERSION_KEY, SNAPSHOT_FORMAT_VERSION);
-		globalState.put(CONNECTOR_SCHEMA_VERSION_KEY,
-				RoadContext.CONNECTOR_TOPOLOGY_SCHEMA_VERSION);
-		globalState.put(NETWORK_FILE_KEY, GlobalVariables.NETWORK_FILE);
-		globalState.put(NETWORK_SHA256_KEY,
-				sha256NetworkFile(GlobalVariables.NETWORK_FILE));
-		globalState.put(SWEPT_COLLISION_CHECK_KEY,
-				GlobalVariables.ENABLE_INTERSECTION_SWEPT_COLLISION_CHECK);
-	}
 
 	public static class SimulationSnapshot {
 		HashMap<String, Object> globalState;
@@ -97,611 +48,9 @@ public class SnapshotUtil {
 		ArrayList<HashMap<String, Object>> laneSnapshots;
 	}
 
-	// ------------------------------------------------------------------ //
-	//                          SAVE helpers                               //
-	// ------------------------------------------------------------------ //
+	// --- In-memory capture and restore ---
 
-	/** Serialize a java.util.Random to a Base64 string. */
-	public static String serializeRandom(Random rand) {
-		try (ByteArrayOutputStream baos = new ByteArrayOutputStream();
-			 ObjectOutputStream oos = new ObjectOutputStream(baos)) {
-			oos.writeObject(rand);
-			oos.flush();
-			return Base64.getEncoder().encodeToString(baos.toByteArray());
-		} catch (IOException e) {
-			ContextCreator.logger.error("Failed to serialize Random: " + e.getMessage());
-			return "";
-		}
-	}
-
-	/** Deserialize a java.util.Random from a Base64 string. */
-	public static Random deserializeRandom(String base64) {
-		if (base64 == null || base64.isEmpty()) return new Random();
-		try (ByteArrayInputStream bais = new ByteArrayInputStream(Base64.getDecoder().decode(base64));
-			 ObjectInputStream ois = new ObjectInputStream(bais)) {
-			ois.setObjectInputFilter(info -> {
-				if (info.serialClass() == null) return ObjectInputFilter.Status.UNDECIDED;
-				return info.serialClass() == Random.class
-						? ObjectInputFilter.Status.ALLOWED : ObjectInputFilter.Status.REJECTED;
-			});
-			return (Random) ois.readObject();
-		} catch (IOException | ClassNotFoundException e) {
-			ContextCreator.logger.error("Failed to deserialize Random: " + e.getMessage());
-			return new Random();
-		}
-	}
-
-	// --------------- Request snapshot ---------------
-	public static HashMap<String, Object> snapshotRequest(Request r) {
-		HashMap<String, Object> m = new HashMap<>();
-		m.put("id", r.getID());
-		m.put("origin", r.getOriginZone());
-		m.put("dest", r.getDestZone());
-		m.put("originRoad", r.getOriginRoad());
-		m.put("destRoad", r.getDestRoad());
-		m.put("numPeople", r.getNumPeople());
-		m.put("maxWaitingTime", r.getMaxWaitingTime());
-		m.put("maxWaitingTimeExplicit", r.hasExplicitMaxWaitingTime());
-		m.put("currentWaitingTime", r.getCurrentWaitingTime());
-		m.put("willingToShare", r.isShareable());
-		m.put("busRouteID", r.getBusRoute());
-		m.put("generationTime", r.generationTime);
-		m.put("matchedTime", r.matchedTime);
-		m.put("pickupTime", r.pickupTime);
-		m.put("arriveTime", r.arriveTIme);
-		// Activity plan
-		ArrayList<HashMap<String, Object>> plans = new ArrayList<>();
-		if (r.getActivityPlan() != null) {
-			for (Plan p : r.getActivityPlan()) {
-				HashMap<String, Object> pm = new HashMap<>();
-				pm.put("zoneID", p.getDestZoneID());
-				pm.put("roadID", p.getDestRoadID());
-				pm.put("departureTime", p.getDepartureTime());
-				plans.add(pm);
-			}
-		}
-		m.put("activityPlan", plans);
-		return m;
-	}
-
-	public static ArrayList<HashMap<String, Object>> snapshotRequestQueue(Queue<Request> q) {
-		ArrayList<HashMap<String, Object>> list = new ArrayList<>();
-		if (q != null) {
-			for (Request r : q) {
-				list.add(snapshotRequest(r));
-			}
-		}
-		return list;
-	}
-
-	// --------------- Vehicle snapshot ---------------
-	static int restoredStuckTime(Map<String, Object> snapshot) {
-		return snapshot.containsKey("stuckTime")
-				? Math.max(0, toInt(snapshot.get("stuckTime"))) : 0;
-	}
-
-	static boolean restoredStuckFlag(Map<String, Object> snapshot,
-			int restoredStuckTime, int threshold) {
-		boolean savedFlag = snapshot.containsKey("stuckFlag")
-				&& toBool(snapshot.get("stuckFlag"));
-		return savedFlag || restoredStuckTime >= threshold;
-	}
-
-	private static void restoreVehicleStuckState(Vehicle vehicle,
-			Map<String, Object> snapshot) {
-		int stuckTime = restoredStuckTime(snapshot);
-		vehicle.restoreStuckState(stuckTime,
-				restoredStuckFlag(snapshot, stuckTime,
-						GlobalVariables.MAX_ROAD_TRAVERSAL_PATIENCE),
-				snapshot.containsKey("stopLineWaitTicks")
-						? toInt(snapshot.get("stopLineWaitTicks")) : 0);
-	}
-
-	public static HashMap<String, Object> snapshotVehicle(Vehicle v) {
-		synchronized (v) {
-		HashMap<String, Object> m = new HashMap<>();
-		m.put("id", v.getID());
-		m.put("vehicleClass", v.getVehicleClass());
-		m.put("vehicleSensorType", v.getVehicleSensorType());
-		m.put("vehicleState", v.getState());
-		m.put("length", v.length());
-		v.saveDrivingState(m);
-		m.put("coordX", v.getCurrentCoord().x);
-		m.put("coordY", v.getCurrentCoord().y);
-		m.put("coordZ", v.getCurrentCoord().z);
-		m.put("roadID", v.getRoad() != null ? v.getRoad().getID() : -1);
-		m.put("laneIndex", (v.getLane() != null && v.getRoad() != null) ? v.getRoad().getLaneIndex(v.getLane()) : -1);
-		m.put("distance", v.getDistanceToNextJunction());
-		m.put("speed", v.currentSpeed());
-		m.put("desiredSpeed", v.getDesiredSpeed());
-		m.put("accRate", v.currentAcc());
-		m.put("bearing", v.getBearing());
-		m.put("originID", v.getOriginID());
-		m.put("destID", v.getDestID());
-		m.put("depTime", v.getDepTime());
-		m.put("accumulatedDistance", v.getAccummulatedDistance());
-		m.put("numTrips", v.getNumTrips());
-		m.put("onRoad", v.isOnRoad());
-		m.put("onLane", v.isOnLane());
-		m.put("movingFlag", v.getMovingFlag());
-		m.put("stuckTime", v.getStuckTime());
-		m.put("stuckFlag", v.getStuckFlag());
-		m.put("stopLineWaitTicks", v.getStopLineWaitTicks());
-		m.put("laneChangeActive", v.isLaneChanging());
-		m.put("laneChangeTargetLaneIndex",
-				v.isLaneChanging() && v.getRoad() != null
-						? v.getRoad().getLaneIndex(v.getLaneChangeTargetLane()) : -1);
-		m.put("laneChangeElapsedSeconds", v.getLaneChangeElapsedSeconds());
-		m.put("laneChangeDurationSeconds", v.getLaneChangeDurationSeconds());
-		m.put("laneChangeLateralDistanceMeters", v.getLaneChangeLateralDistanceMeters());
-		m.put("currentParkingRoad", v.getCurrentParkingRoad());
-		addTaxiPoolSnapshotFields(m, v);
-		addConnectorSnapshotFields(m, v.getConnectorPersistenceSnapshot());
-
-		// Origin road
-		try {
-			m.put("originRoadID", v.getOriginRoad());
-		} catch (Exception e) {
-			m.put("originRoadID", -1);
-		}
-		m.put("lastDeparturableRoadID", v.getLastDeparturableRoad());
-		m.put("recoveryRoadID", v.hasPendingRecovery() ? v.getRecoveryRoad().getID() : -1);
-		m.put("recoveryReadyTick", v.getRecoveryReadyTick());
-		if (v.isWaitingForLaneAccess()) m.put("waitingForLaneAccess", true);
-		m.put("lastDeparturableRoadExitTick", v.getLastDeparturableRoadExitTick());
-		m.put("departurableExcursionTicks", v.getAccumulatedDeparturableExcursionTicks());
-		m.put("departurableExcursionStartTick", v.getDeparturableExcursionStartTick());
-
-		// Dest road
-		try {
-			m.put("destRoadID", v.getDestRoad());
-		} catch (Exception e) {
-			m.put("destRoadID", -1);
-		}
-
-		// Routing state
-		ArrayList<Integer> roadPathIDs = new ArrayList<>();
-		if (v.getRoadPath() != null) {
-			for (Road r : v.getRoadPath()) {
-				roadPathIDs.add(r.getID());
-			}
-		}
-		m.put("roadPath", roadPathIDs);
-		m.put("distToTravel", v.getDistToTravel());
-		m.put("atOrigin", v.isAtOrigin());
-		m.put("isReachDest", v.isReachDest());
-		m.put("linkTravelTime", v.getLinkTravelTime());
-		m.put("nextRoadID", v.getNextRoad() != null ? v.getNextRoad().getID() : -1);
-
-		// Activity plan
-		ArrayList<HashMap<String, Object>> plans = new ArrayList<>();
-		if (v.getPlan() != null) {
-			for (Plan p : v.getPlan()) {
-				HashMap<String, Object> pm = new HashMap<>();
-				pm.put("zoneID", p.getDestZoneID());
-				pm.put("roadID", p.getDestRoadID());
-				pm.put("departureTime", p.getDepartureTime());
-				plans.add(pm);
-			}
-		}
-		m.put("plans", plans);
-
-		// Random seeds
-		m.put("rand", serializeRandom(v.getRandom()));
-		m.put("randRoute", serializeRandom(v.getRandomRoute()));
-		m.put("randRelocate", serializeRandom(v.getRandomRelocate()));
-		m.put("randCarFollow", serializeRandom(v.getRandomCarFollow()));
-
-		// EV-specific fields
-		if (v instanceof ElectricVehicle) {
-			ElectricVehicle ev = (ElectricVehicle) v;
-			m.put("batteryLevel", ev.getBatteryLevel());
-			m.put("batteryCapacity", ev.getBatteryCapacity());
-			m.put("onChargingRoute", ev.isOnChargingRoute());
-			m.put("chargerType", ev.getChargerType());
-			m.put("stateBeforeCharging", ev.getStateBeforeCharging());
-			m.put("totalConsume", ev.getTotalConsume());
-			m.put("tripConsume", ev.getTripConsume());
-			m.put("linkConsume", ev.getLinkConsume());
-			m.put("mass", ev.getMass_());
-			m.put("lowerRechargeLevel", ev.getLowerRechargeLevel());
-			m.put("higherRechargeLevel", ev.getHigherRechargeLevel());
-			m.put("metersPerKwh", ev.getMetersPerKwh());
-			ElectricVehicle.EnergyParameters energy = ev.getEnergyParameters();
-			if (energy != null) {
-				HashMap<String, Object> parameters = new HashMap<>();
-				if (energy.frontalArea != null) parameters.put("frontalArea", energy.frontalArea);
-				if (energy.dragCoefficient != null) parameters.put("dragCoefficient", energy.dragCoefficient);
-				if (energy.rollingCoefficient != null) parameters.put("rollingCoefficient", energy.rollingCoefficient);
-				if (energy.rollingC1 != null) parameters.put("rollingC1", energy.rollingC1);
-				if (energy.rollingC2 != null) parameters.put("rollingC2", energy.rollingC2);
-				if (energy.motorEfficiency != null) parameters.put("motorEfficiency", energy.motorEfficiency);
-				if (energy.gearEfficiency != null) parameters.put("gearEfficiency", energy.gearEfficiency);
-				if (energy.auxiliaryPower != null) parameters.put("auxiliaryPower", energy.auxiliaryPower);
-				if (energy.regenCoefficient != null) parameters.put("regenCoefficient", energy.regenCoefficient);
-				m.put("energyParameters", parameters);
-			}
-			m.put("chargingTime", ev.getChargingTime());
-			m.put("chargingWaitingTime", ev.getChargingWaitingTime());
-			m.put("initialChargingState", ev.getInitialChargingState());
-		}
-
-		// Taxi-specific
-		if (v instanceof ElectricTaxi) {
-			ElectricTaxi taxi = (ElectricTaxi) v;
-			m.put("passNum", taxi.getPassNum());
-			m.put("currentZone", taxi.getCurrentZone());
-			m.put("cruisingTime", taxi.getCruisingTime());
-			m.put("matchedRequests", taxi.getMatchedRequests());
-			m.put("matchedPassengers", taxi.getMatchedPassengers());
-			m.put("pickupRequests", taxi.getPickupRequests());
-			m.put("pickupPassengers", taxi.getPickupPassengers());
-			m.put("dropoffRequests", taxi.getDropoffRequests());
-			m.put("dropoffPassengers", taxi.getDropoffPassengers());
-			m.put("toBoardRequests", snapshotRequestQueue(taxi.getToBoardRequests()));
-			m.put("onBoardRequests", snapshotRequestQueue(taxi.getOnBoardRequests()));
-		}
-
-		// Bus-specific
-		if (v instanceof ElectricBus) {
-			ElectricBus bus = (ElectricBus) v;
-			m.put("serviceType", bus.getServiceType().name());
-			m.put("routeID", bus.getRouteID());
-			m.put("passNum", bus.getPassNum());
-			m.put("nextStop", bus.getNextStop());
-			m.put("matchedRequests", bus.getMatchedRequests());
-			m.put("matchedPassengers", bus.getMatchedPassengers());
-			m.put("pickupRequests", bus.getPickupRequests());
-			m.put("pickupPassengers", bus.getPickupPassengers());
-			m.put("dropoffRequests", bus.getDropoffRequests());
-			m.put("dropoffPassengers", bus.getDropoffPassengers());
-			m.put("stopZones", bus.getStopZones());
-			m.put("departureTimes", bus.getDepartureTimes());
-			// Bus request queues (per-stop)
-			ArrayList<Object> tbr = new ArrayList<>();
-			for (Queue<Request> q : bus.getToBoardRequests()) {
-				tbr.add(snapshotRequestQueue(q));
-			}
-			m.put("busToBoardRequests", tbr);
-			ArrayList<Object> obr = new ArrayList<>();
-			for (Queue<Request> q : bus.getOnBoardRequests()) {
-				obr.add(snapshotRequestQueue(q));
-			}
-			m.put("busOnBoardRequests", obr);
-		}
-
-		return m;
-	}
-	}
-
-	private static void addTaxiPoolSnapshotFields(HashMap<String, Object> target,
-			Vehicle vehicle) {
-		if (!(vehicle instanceof ElectricTaxi)) return;
-		VehicleContext vehicleContext = ContextCreator.getVehicleContext();
-		if (vehicleContext == null) return;
-
-		// The version distinguishes exact empty membership from a legacy snapshot.
-		target.put("taxiPoolStateVersion", 1);
-		Integer availableZone = vehicleContext.getAvailableTaxiZone(vehicle.getID());
-		if (availableZone != null) {
-			target.put("availableTaxiZoneID", availableZone);
-		}
-	}
-
-	private static void restoreTaxiPoolMembership(HashMap<String, Object> snapshot,
-			ElectricTaxi taxi, VehicleContext vehicleContext, int vehicleState) {
-		if (snapshot.containsKey("taxiPoolStateVersion")) {
-			int version = toInt(snapshot.get("taxiPoolStateVersion"));
-			if (version != 1) {
-				throw new IllegalStateException("Unsupported taxi pool snapshot version "
-						+ version + " for taxi " + taxi.getID());
-			}
-			if (snapshot.containsKey("availableTaxiZoneID")) {
-				vehicleContext.addAvailableTaxi(taxi,
-						toInt(snapshot.get("availableTaxiZoneID")));
-			}
-			return;
-		}
-
-		// Legacy snapshots inferred membership from operational state.
-		if (vehicleState == Vehicle.PARKING || vehicleState == Vehicle.CRUISING_TRIP) {
-			vehicleContext.addAvailableTaxi(taxi, taxi.getCurrentZone());
-		} else if (vehicleState == Vehicle.NONE_OF_THE_ABOVE
-				&& toBool(snapshot.get("onRoad"))
-				&& (GlobalVariables.DISPATCHING_CONTROLLED_BY_CONTROL_APIS
-						|| GlobalVariables.REPOSITIONING_CONTROLLED_BY_CONTROL_APIS)) {
-			// Pre-fix snapshots did not persist the pool entry created by
-			// becomeAvailableForExternalControl(). Its distinctive on-road NONE state
-			// is safe to recover only while external fleet control is enabled.
-			vehicleContext.addAvailableTaxi(taxi, taxi.getCurrentZone());
-		}
-	}
-
-	private static void restoreDesiredSpeed(HashMap<String, Object> snapshot,
-			Vehicle vehicle) {
-		if (snapshot.containsKey("desiredSpeed")) {
-			vehicle.setDesiredSpeed(toDouble(snapshot.get("desiredSpeed")));
-		} else {
-			vehicle.initializeDesiredSpeedAfterLegacyRestore();
-		}
-	}
-
-	// --------------- Zone snapshot (dynamic state only) ---------------
-	public static HashMap<String, Object> snapshotZone(Zone z) {
-		HashMap<String, Object> m = new HashMap<>();
-		m.put("id", z.getID());
-		m.put("publicTripTimeIndex", z.getPublicTripTimeIndex());
-		m.put("privateTripTimeIndex", z.getPrivateTripTimeIndex());
-		m.put("lastDemandUpdateHour", z.getLastDemandUpdateHour());
-		m.put("parkingVehicleStock", z.getParkingVehicleStock());
-		m.put("futureDemand", z.getFutureDemand());
-		m.put("futureSupply", z.getFutureSupply());
-		m.put("vehicleSurplus", z.getVehicleSurplus());
-		m.put("vehicleDeficiency", z.getVehicleDeficiency());
-
-		// Metrics
-		m.put("numberOfGeneratedTaxiRequest", z.numberOfGeneratedTaxiRequest);
-		m.put("numberOfGeneratedBusRequest", z.numberOfGeneratedBusRequest);
-		m.put("numberOfGeneratedPrivateEVTrip", z.numberOfGeneratedPrivateEVTrip);
-		m.put("numberOfGeneratedPrivateGVTrip", z.numberOfGeneratedPrivateGVTrip);
-		m.put("arrivedPrivateEVTrip", z.arrivedPrivateEVTrip);
-		m.put("arrivedPrivateGVTrip", z.arrivedPrivateGVTrip);
-		m.put("taxiPickupRequest", z.taxiPickupRequest);
-		m.put("busPickupRequest", z.busPickupRequest);
-		m.put("taxiPickupPassengers", z.taxiPickupPassengers);
-		m.put("busPickupPassengers", z.busPickupPassengers);
-		m.put("taxiPickedUpRequest", z.taxiPickedUpRequest);
-		m.put("busPickedUpRequest", z.busPickedUpRequest);
-		m.put("taxiPickedUpPassengers", z.taxiPickedUpPassengers);
-		m.put("busPickedUpPassengers", z.busPickedUpPassengers);
-		m.put("taxiServedRequest", z.taxiServedRequest);
-		m.put("busServedRequest", z.busServedRequest);
-		m.put("taxiServedPassengers", z.taxiServedPassengers);
-		m.put("busServedPassengers", z.busServedPassengers);
-		m.put("numberOfLeavedTaxiRequest", z.numberOfLeavedTaxiRequest);
-		m.put("numberOfLeavedBusRequest", z.numberOfLeavedBusRequest);
-		m.put("numberOfLeavedTaxiPassengers", z.numberOfLeavedTaxiPassengers);
-		m.put("numberOfLeavedBusPassengers", z.numberOfLeavedBusPassengers);
-		m.put("numberOfRelocatedVehicles", z.numberOfRelocatedVehicles);
-		m.put("taxiServedPassWaitingTime", z.taxiServedPassWaitingTime);
-		m.put("busServedPassWaitingTime", z.busServedPassWaitingTime);
-		m.put("taxiLeavedPassWaitingTime", z.taxiLeavedPassWaitingTime);
-		m.put("busLeavedPassWaitingTime", z.busLeavedPassWaitingTime);
-		m.put("taxiParkingTime", z.taxiParkingTime);
-		m.put("taxiCruisingTime", z.taxiCruisingTime);
-		m.put("nRequestForTaxi", z.getTaxiRequestNum());
-		m.put("nRequestForBus", z.getBusRequestNum());
-
-		// Passenger queues
-		m.put("taxiRequests", snapshotRequestQueue(z.getTaxiRequestQueue()));
-		m.put("busRequests", snapshotRequestQueue(z.getBusRequestQueue()));
-		m.put("pendingTaxiRequests", snapshotRequestQueue(z.getToAddTaxiRequestQueue()));
-		m.put("pendingBusRequests", snapshotRequestQueue(z.getToAddBusRequestQueue()));
-
-		// Sharable requests
-		HashMap<String, Object> sharableMap = new HashMap<>();
-		if (z.getSharableRequestForTaxi() != null) {
-			for (Map.Entry<Integer, Queue<Request>> entry : z.getSharableRequestForTaxi().entrySet()) {
-				sharableMap.put(String.valueOf(entry.getKey()), snapshotRequestQueue(entry.getValue()));
-			}
-		}
-		m.put("sharableRequests", sharableMap);
-
-		// Random seeds
-		m.put("rand", serializeRandom(z.getRandom()));
-		m.put("randDemand", serializeRandom(z.getRandomDemand()));
-		m.put("randDiffusion", serializeRandom(z.getRandomDiffusion()));
-		m.put("randMode", serializeRandom(z.getRandomMode()));
-		m.put("randShare", serializeRandom(z.getRandomShare()));
-		m.put("randRelocate", serializeRandom(z.getRandomRelocate()));
-
-		return m;
-	}
-
-	// --------------- ChargingStation snapshot ---------------
-	public static HashMap<String, Object> snapshotChargingStation(ChargingStation cs) {
-		HashMap<String, Object> m = new HashMap<>();
-		m.put("id", cs.getID());
-		m.put("priceL2", cs.getPriceL2());
-		m.put("priceL3", cs.getPriceL3());
-		m.put("numChargedCar", cs.numChargedCar);
-		m.put("numChargedBus", cs.numChargedBus);
-		m.put("rand", serializeRandom(cs.getRandom()));
-
-		// Queues: store vehicle IDs
-		m.put("queueL2", vehicleIDList(cs.getQueueL2()));
-		m.put("queueL3", vehicleIDList(cs.getQueueL3()));
-		m.put("queueBus", vehicleIDList(cs.getQueueBus()));
-		m.put("chargingL2", vehicleIDList(cs.getChargingL2()));
-		m.put("chargingL3", vehicleIDList(cs.getChargingL3()));
-		m.put("chargingBus", vehicleIDList(cs.getChargingBus()));
-
-		return m;
-	}
-
-	private static ArrayList<Integer> vehicleIDList(Collection<? extends Vehicle> vehicles) {
-		ArrayList<Integer> ids = new ArrayList<>();
-		if (vehicles != null) {
-			for (Vehicle v : vehicles) {
-				ids.add(v.getID());
-			}
-		}
-		return ids;
-	}
-
-	// --------------- Signal snapshot ---------------
-	public static HashMap<String, Object> snapshotSignal(Signal s) {
-		HashMap<String, Object> m = new HashMap<>();
-		m.put("id", s.getID());
-		m.put("state", s.getState());
-		m.put("nextUpdateTick", s.getNextUpdateTick());
-		m.put("phaseTick", s.getPhaseTick());
-		return m;
-	}
-
-	// --------------- Road snapshot (dynamic state only) ---------------
-	public static HashMap<String, Object> snapshotRoad(Road r) {
-		HashMap<String, Object> m = new HashMap<>();
-		m.put("id", r.getID());
-		m.put("travelTime", r.getTravelTime());
-		m.put("travelTimeP90", r.getTravelTimeP90());
-		m.put("travelTimeEstimatorVersion", 2);
-		m.put("completedTravelTimeMean", r.getCompletedTravelTimeMean());
-		m.put("completedTravelTimeVariance", r.getCompletedTravelTimeVariance());
-		m.put("effectiveTravelTimeSampleCount", r.getTravelTimeEffectiveSampleCount());
-		m.put("lastTravelTimeSampleTick", r.getLastTravelTimeSampleTick());
-		m.put("lastTravelTimeUpdateTick", r.getLastTravelTimeUpdateTick());
-		m.put("travelTimeConfidence", r.getTravelTimeConfidence());
-		m.put("liveTravelTimeVehicleCount", r.getTravelTimeLiveVehicleCount());
-		m.put("liveTravelTimeStoppedCount", r.getTravelTimeLiveStoppedCount());
-		m.put("liveTravelTimeLowerBound", r.getTravelTimeLiveLowerBound());
-		m.put("liveTravelTimeMeanSpeed", r.getTravelTimeLiveMeanSpeed());
-		m.put("pendingTravelTimeSum", r.getPendingTravelTimeSum());
-		m.put("pendingTravelTimeSquareSum", r.getPendingTravelTimeSquareSum());
-		m.put("pendingTravelTimeCount", r.getPendingTravelTimeCount());
-		m.put("completedTravelTimeHistogram",
-				r.getCompletedTravelTimeHistogramSnapshot());
-		m.put("pendingTravelTimeHistogram",
-				r.getPendingTravelTimeHistogramSnapshot());
-		m.put("speedLimit", r.getSpeedLimit());
-		m.put("lastBackgroundSpeedHour", r.getLastBackgroundSpeedHour());
-		m.put("controlType", r.getControlType());
-		m.put("currentEnergy", r.currentEnergy);
-		m.put("totalEnergy", r.totalEnergy);
-		m.put("currentFlow", r.currentFlow);
-		m.put("totalFlow", r.totalFlow);
-		m.put("prevFlow", r.prevFlow);
-		m.put("parkingCapacity", r.getParkingCapacity());
-		m.put("parkedNum", r.getParkedNum());
-		ArrayList<Integer> enteringVehicleIDs = new ArrayList<>();
-		for (Vehicle v : r.getEnteringVehicleQueueSnapshot()) {
-			enteringVehicleIDs.add(v.getID());
-		}
-		m.put("enteringVehicleQueue", enteringVehicleIDs);
-		return m;
-	}
-
-	private static void restoreRoadTravelTimeEstimator(Road road, HashMap<String, Object> state) {
-		if (road == null || state == null || !state.containsKey("travelTimeEstimatorVersion")) return;
-		road.restoreTravelTimeEstimatorState(
-				toDouble(state.get("completedTravelTimeMean")),
-				toDouble(state.get("completedTravelTimeVariance")),
-				toDouble(state.get("effectiveTravelTimeSampleCount")),
-				toInt(state.get("lastTravelTimeSampleTick")),
-				toInt(state.get("lastTravelTimeUpdateTick")),
-				toDouble(state.get("travelTimeConfidence")),
-				toInt(state.get("liveTravelTimeVehicleCount")),
-				toInt(state.get("liveTravelTimeStoppedCount")),
-				toDouble(state.get("liveTravelTimeLowerBound")),
-				toDouble(state.get("liveTravelTimeMeanSpeed")),
-				toDouble(state.get("pendingTravelTimeSum")),
-				toDouble(state.get("pendingTravelTimeSquareSum")),
-				toInt(state.get("pendingTravelTimeCount")),
-				state.containsKey("travelTimeP90")
-						? toDouble(state.get("travelTimeP90")) : Double.NaN,
-				toFloatArray(state.get("completedTravelTimeHistogram")),
-				toFloatArray(state.get("pendingTravelTimeHistogram")));
-	}
-
-	private static void addConnectorSnapshotFields(HashMap<String, Object> target,
-			Vehicle.ConnectorPersistenceSnapshot connectorState) {
-		if (connectorState == null) return;
-		ConnectorRoad connector = connectorState.getConnector();
-		ConnectorRoad.ConnectorPath connectorPath = connectorState.getConnectorPath();
-		target.put("connectorStateVersion", 4);
-		target.put("connectorActive", true);
-		target.put("connectorOrigID", connector.getOrigID());
-		target.put("connectorPathId", connectorPath.getConnectorPathID());
-		target.put("connectorPathSourceLaneID", connectorPath.getSourceLane().getID());
-		target.put("connectorPathTargetLaneID", connectorPath.getTargetLane().getID());
-		target.put("connectorPathViaLaneIDs",
-				new ArrayList<String>(connectorPath.getViaLaneIDs()));
-		target.put("connectorPathInternalEdgeIDs",
-				new ArrayList<String>(connectorPath.getInternalEdgeIDs()));
-		target.put("connectorSourceRoadID", connector.getSourceRoad().getID());
-		target.put("connectorTargetRoadID", connector.getTargetRoad().getID());
-		target.put("connectorIntersectionID", connector.getIntersectionID());
-		target.put("connectorDistance", connectorState.getDistance());
-		target.put("connectorNextDistance", connectorState.getNextDistance());
-		target.put("connectorSegmentIndex", connectorState.getSegmentIndex());
-		target.put("connectorLaneSlope", connectorState.getLaneSlope());
-		ArrayList<ArrayList<Double>> coordinates = new ArrayList<ArrayList<Double>>();
-		for (Coordinate coordinate : connectorState.getRemainingCoordinates()) {
-			ArrayList<Double> point = new ArrayList<Double>(3);
-			point.add(coordinate.x);
-			point.add(coordinate.y);
-			point.add(Double.isNaN(coordinate.z) ? 0.0 : coordinate.z);
-			coordinates.add(point);
-		}
-		target.put("connectorCoordMap", coordinates);
-	}
-
-	public static HashMap<String, Object> snapshotLane(Lane l) {
-		HashMap<String, Object> m = new HashMap<>();
-		m.put("id", l.getID());
-		m.put("speed", l.getSpeed());
-		m.put("rand", serializeRandom(l.getRandom()));
-		if (l instanceof AccessControlledLane) {
-			m.put("accessPolicy", LaneAccessControl.snapshotPolicy((AccessControlledLane) l));
-		}
-		return m;
-	}
-
-	// A reset can restore different settings from the last ZIP's on-disk Data.properties.
-	private static void putRuntimeSettings(HashMap<String, Object> globalState) {
-		globalState.put("chargingTaperStartSoc", GlobalVariables.CHARGING_TAPER_START_SOC);
-		globalState.put("chargingTargetSoc", GlobalVariables.CHARGING_TARGET_SOC);
-		putBackgroundTrafficState(globalState);
-	}
-
-	private static void restoreRuntimeSettings(HashMap<String, Object> globalState) {
-		// Older ZIPs use the values read from their Data.properties.
-		GlobalVariables.restoreChargingConfig(
-				toDouble(globalState.getOrDefault("chargingTaperStartSoc", GlobalVariables.CHARGING_TAPER_START_SOC)),
-				toDouble(globalState.getOrDefault("chargingTargetSoc", GlobalVariables.CHARGING_TARGET_SOC)));
-		restoreBackgroundTrafficState(globalState);
-	}
-
-	private static void putBackgroundTrafficState(HashMap<String, Object> globalState) {
-		BackgroundTraffic profile = ContextCreator.background_traffic;
-		if (globalState == null || profile == null) return;
-		int currentTick = ContextCreator.getCurrentTick();
-		BackgroundTraffic.ProfileStateSnapshot profileState =
-				profile.snapshotProfileState(currentTick);
-		globalState.put("backgroundSpeedEventFile", profileState.getEventFilePath());
-		globalState.put("backgroundSpeedStdFile", profileState.getStdFilePath());
-		globalState.put("backgroundSpeedHourOffset", profileState.getProfileHourOffset());
-		globalState.put("backgroundSpeedCurrentHour",
-				profileState.getCurrentProfileHour());
-	}
-
-	private static void restoreBackgroundTrafficState(HashMap<String, Object> globalState) {
-		if (globalState == null) return;
-		String eventFile = globalState.containsKey("backgroundSpeedEventFile")
-				? (String) globalState.get("backgroundSpeedEventFile") : GlobalVariables.BT_EVENT_FILE;
-		String stdFile = globalState.containsKey("backgroundSpeedStdFile")
-				? (String) globalState.get("backgroundSpeedStdFile") : GlobalVariables.BT_STD_FILE;
-		int savedTick = globalState.containsKey("currentTick")
-				? toInt(globalState.get("currentTick")) : 0;
-		boolean hasSavedHourOffset = globalState.containsKey("backgroundSpeedHourOffset");
-		int hourOffset = hasSavedHourOffset
-				? toInt(globalState.get("backgroundSpeedHourOffset")) : GlobalVariables.BT_START_HOUR;
-		// The saved offset is the authoritative clock anchor. Current-hour-only
-		// snapshots can reconstruct it, but must not override an exact offset by
-		// using this process's potentially different refresh interval.
-		if (!hasSavedHourOffset && globalState.containsKey("backgroundSpeedCurrentHour")) {
-			int elapsedHours = Math.floorDiv(Math.max(0, savedTick),
-					Math.max(1, GlobalVariables.SIMULATION_SPEED_REFRESH_INTERVAL));
-			hourOffset = toInt(globalState.get("backgroundSpeedCurrentHour")) - elapsedHours;
-		}
-		GlobalVariables.restoreBackgroundTrafficConfig(eventFile, stdFile, hourOffset);
-		if (ContextCreator.background_traffic == null) {
-			ContextCreator.background_traffic = new BackgroundTraffic(eventFile, stdFile, hourOffset);
-		} else {
-			ContextCreator.background_traffic.restoreProfileState(eventFile, stdFile, hourOffset);
-		}
-	}
-
+	/** Capture the current run as a reset point without writing an archive. */
 	public static SimulationSnapshot captureToMemory() {
 		SimulationSnapshot snapshot = new SimulationSnapshot();
 
@@ -766,200 +115,7 @@ public class SnapshotUtil {
 		return snapshot;
 	}
 
-	public static boolean matchesCurrentFacilityMembership(SimulationSnapshot snapshot) {
-		ArrayList<Integer> roadIDs = new ArrayList<Integer>();
-		for (Road road : ContextCreator.getRoadContext().getAllSteppableRoads()) {
-			roadIDs.add(road.getID());
-		}
-		return sameIDs(snapshot.roadSnapshots, roadIDs)
-				&& sameIDs(snapshot.laneSnapshots, ContextCreator.getLaneContext().getIDList())
-				&& sameIDs(snapshot.zoneSnapshots, ContextCreator.getZoneContext().getIDList())
-				&& sameIDs(snapshot.chargingStationSnapshots, ContextCreator.getChargingStationContext().getIDList())
-				&& sameIDs(snapshot.signalSnapshots, ContextCreator.getSignalContext().getIDList());
-	}
-
-	private static String currentTopologyMismatchReason(
-			HashMap<String, Object> globalState) throws IOException {
-		if (globalState == null
-				|| !globalState.containsKey(CONNECTOR_SCHEMA_VERSION_KEY)
-				|| !globalState.containsKey(NETWORK_SHA256_KEY)
-				|| !globalState.containsKey(SWEPT_COLLISION_CHECK_KEY)) {
-			return "snapshot predates topology fingerprints";
-		}
-		int savedSchema = toInt(globalState.get(CONNECTOR_SCHEMA_VERSION_KEY));
-		if (savedSchema != RoadContext.CONNECTOR_TOPOLOGY_SCHEMA_VERSION) {
-			return "connector schema " + savedSchema + " differs from runtime schema "
-					+ RoadContext.CONNECTOR_TOPOLOGY_SCHEMA_VERSION;
-		}
-		String savedPath = normalizedConfiguredPath(globalState.get(NETWORK_FILE_KEY));
-		String currentPath = normalizedConfiguredPath(GlobalVariables.NETWORK_FILE);
-		if (savedPath.isEmpty() || !savedPath.equals(currentPath)) {
-			return "configured network path differs";
-		}
-		String savedHash = String.valueOf(globalState.get(NETWORK_SHA256_KEY));
-		String currentHash = sha256NetworkFile(GlobalVariables.NETWORK_FILE);
-		if (!savedHash.equalsIgnoreCase(currentHash)) {
-			return "network SHA-256 differs";
-		}
-		boolean savedSweptCollision =
-				toBool(globalState.get(SWEPT_COLLISION_CHECK_KEY));
-		if (savedSweptCollision
-				!= GlobalVariables.ENABLE_INTERSECTION_SWEPT_COLLISION_CHECK) {
-			return "intersection conflict configuration differs";
-		}
-		return null;
-	}
-
-	private static String normalizedConfiguredPath(Object path) {
-		return path == null ? "" : path.toString().trim().replace('\\', '/');
-	}
-
-	private static void prepareNetworkForFullReload(
-			HashMap<String, Object> globalState) throws IOException {
-		GlobalVariables.reloadNetworkConfig();
-		if (globalState == null) {
-			throw new IOException("Snapshot global state is unavailable");
-		}
-		if (globalState.containsKey(SNAPSHOT_FORMAT_VERSION_KEY)
-				&& toInt(globalState.get(SNAPSHOT_FORMAT_VERSION_KEY))
-						> SNAPSHOT_FORMAT_VERSION) {
-			throw new IOException("Snapshot format "
-					+ toInt(globalState.get(SNAPSHOT_FORMAT_VERSION_KEY))
-					+ " is newer than supported format " + SNAPSHOT_FORMAT_VERSION);
-		}
-		if (!globalState.containsKey(CONNECTOR_SCHEMA_VERSION_KEY)
-				|| !globalState.containsKey(NETWORK_SHA256_KEY)) {
-			ContextCreator.logger.warn("Legacy snapshot has no network fingerprint; "
-					+ "performing a full network rebuild without content validation.");
-			return;
-		}
-		int savedSchema = toInt(globalState.get(CONNECTOR_SCHEMA_VERSION_KEY));
-		if (savedSchema != RoadContext.CONNECTOR_TOPOLOGY_SCHEMA_VERSION) {
-			throw new IOException("Snapshot connector schema " + savedSchema
-					+ " is incompatible with runtime schema "
-					+ RoadContext.CONNECTOR_TOPOLOGY_SCHEMA_VERSION);
-		}
-		String savedPath = normalizedConfiguredPath(globalState.get(NETWORK_FILE_KEY));
-		String configuredPath = normalizedConfiguredPath(GlobalVariables.NETWORK_FILE);
-		if (!savedPath.isEmpty() && !savedPath.equals(configuredPath)) {
-			throw new IOException("Snapshot network path " + savedPath
-					+ " does not match restored Data.properties path " + configuredPath);
-		}
-		String savedHash = String.valueOf(globalState.get(NETWORK_SHA256_KEY));
-		String configuredHash = sha256NetworkFile(GlobalVariables.NETWORK_FILE);
-		if (!savedHash.equalsIgnoreCase(configuredHash)) {
-			throw new IOException("Network file SHA-256 does not match the snapshot: "
-					+ GlobalVariables.NETWORK_FILE);
-		}
-		if (globalState.containsKey(SWEPT_COLLISION_CHECK_KEY)
-				&& toBool(globalState.get(SWEPT_COLLISION_CHECK_KEY))
-						!= GlobalVariables.ENABLE_INTERSECTION_SWEPT_COLLISION_CHECK) {
-			throw new IOException("Restored intersection conflict configuration "
-					+ "does not match the snapshot");
-		}
-	}
-
-	private static boolean canRestoreToCurrentFacilities(SimulationSnapshot snapshot) {
-		try {
-			String topologyMismatch =
-					currentTopologyMismatchReason(snapshot.globalState);
-			if (topologyMismatch != null) {
-				ContextCreator.logger.info("Fast load disabled: " + topologyMismatch);
-				return false;
-			}
-			return ContextCreator.getRoadContext() != null
-					&& ContextCreator.getLaneContext() != null
-					&& ContextCreator.getZoneContext() != null
-					&& ContextCreator.getChargingStationContext() != null
-					&& ContextCreator.getSignalContext() != null
-					&& matchesCurrentFacilityMembership(snapshot);
-		} catch (Exception e) {
-			ContextCreator.logger.warn("Fast load facility check failed; will reload network: " + e.getMessage());
-			return false;
-		}
-	}
-
-	private static boolean sameIDs(ArrayList<HashMap<String, Object>> snapshots, List<Integer> currentIDs) {
-		if (snapshots == null || currentIDs == null || snapshots.size() != currentIDs.size()) {
-			return false;
-		}
-		HashSet<Integer> expected = new HashSet<>();
-		for (HashMap<String, Object> snap : snapshots) {
-			expected.add(toInt(snap.get("id")));
-		}
-		return expected.equals(new HashSet<Integer>(currentIDs));
-	}
-
-	private static void restoreZoneSnapshot(Zone z, HashMap<String, Object> zs) {
-		z.setPublicTripTimeIndex(zs.containsKey("publicTripTimeIndex") ? toInt(zs.get("publicTripTimeIndex")) : -1);
-		z.setPrivateTripTimeIndex(zs.containsKey("privateTripTimeIndex") ? toInt(zs.get("privateTripTimeIndex")) : 0);
-		z.setLastDemandUpdateHour(zs.containsKey("lastDemandUpdateHour") ? toInt(zs.get("lastDemandUpdateHour")) : -1);
-		z.invalidateModeSplitCache();
-
-		z.setParkingVehicleStock(toInt(zs.get("parkingVehicleStock")));
-		z.setFutureDemand(toDouble(zs.get("futureDemand")));
-		z.setFutureSupply(toInt(zs.get("futureSupply")));
-		z.setVehicleSurplus(toDouble(zs.get("vehicleSurplus")));
-		z.setVehicleDeficiency(toDouble(zs.get("vehicleDeficiency")));
-
-		z.numberOfGeneratedTaxiRequest = toInt(zs.get("numberOfGeneratedTaxiRequest"));
-		z.numberOfGeneratedBusRequest = toInt(zs.get("numberOfGeneratedBusRequest"));
-		z.numberOfGeneratedPrivateEVTrip = toInt(zs.get("numberOfGeneratedPrivateEVTrip"));
-		z.numberOfGeneratedPrivateGVTrip = toInt(zs.get("numberOfGeneratedPrivateGVTrip"));
-		z.arrivedPrivateEVTrip = toInt(zs.get("arrivedPrivateEVTrip"));
-		z.arrivedPrivateGVTrip = toInt(zs.get("arrivedPrivateGVTrip"));
-		z.taxiPickupRequest = toInt(zs.get("taxiPickupRequest"));
-		z.busPickupRequest = toInt(zs.get("busPickupRequest"));
-		z.taxiPickupPassengers = toInt(zs.get("taxiPickupPassengers"));
-		z.busPickupPassengers = toInt(zs.get("busPickupPassengers"));
-		z.taxiPickedUpRequest = toInt(zs.get("taxiPickedUpRequest"));
-		z.busPickedUpRequest = toInt(zs.get("busPickedUpRequest"));
-		z.taxiPickedUpPassengers = toInt(zs.get("taxiPickedUpPassengers"));
-		z.busPickedUpPassengers = toInt(zs.get("busPickedUpPassengers"));
-		z.taxiServedRequest = toInt(zs.get("taxiServedRequest"));
-		z.busServedRequest = toInt(zs.get("busServedRequest"));
-		z.taxiServedPassengers = toInt(zs.get("taxiServedPassengers"));
-		z.busServedPassengers = toInt(zs.get("busServedPassengers"));
-		z.numberOfLeavedTaxiRequest = toInt(zs.get("numberOfLeavedTaxiRequest"));
-		z.numberOfLeavedBusRequest = toInt(zs.get("numberOfLeavedBusRequest"));
-		z.numberOfLeavedTaxiPassengers = toInt(zs.get("numberOfLeavedTaxiPassengers"));
-		z.numberOfLeavedBusPassengers = toInt(zs.get("numberOfLeavedBusPassengers"));
-		z.numberOfRelocatedVehicles = toInt(zs.get("numberOfRelocatedVehicles"));
-		z.taxiServedPassWaitingTime = toInt(zs.get("taxiServedPassWaitingTime"));
-		z.busServedPassWaitingTime = toInt(zs.get("busServedPassWaitingTime"));
-		z.taxiLeavedPassWaitingTime = toInt(zs.get("taxiLeavedPassWaitingTime"));
-		z.busLeavedPassWaitingTime = toInt(zs.get("busLeavedPassWaitingTime"));
-		z.taxiParkingTime = toInt(zs.get("taxiParkingTime"));
-		z.taxiCruisingTime = toInt(zs.get("taxiCruisingTime"));
-		z.setNRequestForTaxi(toInt(zs.get("nRequestForTaxi")));
-		z.setNRequestForBus(toInt(zs.get("nRequestForBus")));
-
-		restoreRequestQueue(z.getTaxiRequestQueue(), (List<?>) zs.get("taxiRequests"));
-		restoreRequestQueue(z.getBusRequestQueue(), (List<?>) zs.get("busRequests"));
-		restoreRequestQueue(z.getToAddTaxiRequestQueue(), (List<?>) zs.get("pendingTaxiRequests"));
-		restoreRequestQueue(z.getToAddBusRequestQueue(), (List<?>) zs.get("pendingBusRequests"));
-
-		Map<?, ?> sharableMap = (Map<?, ?>) zs.get("sharableRequests");
-		if (sharableMap != null) {
-			for (Map.Entry<?, ?> entry : sharableMap.entrySet()) {
-				int destZone = toInt(entry.getKey());
-				Queue<Request> queue = z.getSharableRequestForTaxi().get(destZone);
-				if (queue == null) {
-					queue = new LinkedList<Request>();
-					z.getSharableRequestForTaxi().put(destZone, queue);
-				}
-				restoreRequestQueue(queue, (List<?>) entry.getValue());
-			}
-		}
-
-		z.setRandom(deserializeRandom((String) zs.get("rand")));
-		z.setRandomDemand(deserializeRandom((String) zs.get("randDemand")));
-		z.setRandomDiffusion(deserializeRandom((String) zs.get("randDiffusion")));
-		z.setRandomMode(deserializeRandom((String) zs.get("randMode")));
-		z.setRandomShare(deserializeRandom((String) zs.get("randShare")));
-		z.setRandomRelocate(deserializeRandom((String) zs.get("randRelocate")));
-	}
-
+	/** Restore state onto existing facilities. The caller must first verify their IDs against the snapshot. */
 	public static void restoreToCurrentContexts(SimulationSnapshot snapshot) {
 		if (snapshot == null) {
 			throw new IllegalArgumentException("Cannot restore a null simulation snapshot");
@@ -1072,19 +228,8 @@ public class SnapshotUtil {
 		setAgentIDCounter(savedAgentID);
 	}
 
-	private static HashMap<Integer, HashMap<String, Object>> mapByID(ArrayList<HashMap<String, Object>> snapshots) {
-		HashMap<Integer, HashMap<String, Object>> stateMap = new HashMap<>();
-		if (snapshots != null) {
-			for (HashMap<String, Object> snap : snapshots) {
-				stateMap.put(toInt(snap.get("id")), snap);
-			}
-		}
-		return stateMap;
-	}
+	// --- ZIP persistence ---
 
-	// ------------------------------------------------------------------ //
-	//                     Top-level SAVE                                  //
-	// ------------------------------------------------------------------ //
 	public static void saveToZip(String zipPath) throws IOException {
 		ContextCreator.logger.info("Saving simulation state to: " + zipPath);
 
@@ -1192,35 +337,11 @@ public class SnapshotUtil {
 		zos.closeEntry();
 	}
 
-	private static int getAgentIDCounter() {
-		// Access the static agentID field via reflection since it's private
-		try {
-			java.lang.reflect.Field f = ContextCreator.class.getDeclaredField("agentID");
-			f.setAccessible(true);
-			return f.getInt(null);
-		} catch (Exception e) {
-			ContextCreator.logger.error("Failed to read agentID: " + e.getMessage());
-			return 0;
-		}
-	}
-
-	private static void setAgentIDCounter(int value) {
-		try {
-			java.lang.reflect.Field f = ContextCreator.class.getDeclaredField("agentID");
-			f.setAccessible(true);
-			f.setInt(null, value);
-		} catch (Exception e) {
-			ContextCreator.logger.error("Failed to set agentID: " + e.getMessage());
-		}
-	}
-
-	// ------------------------------------------------------------------ //
-	//                     Top-level LOAD                                  //
-	// ------------------------------------------------------------------ //
 	public static void loadFromZip(String zipPath) throws IOException {
 		loadFromZip(zipPath, false);
 	}
 
+	/** Read the archive and select the restore path using the saved network metadata and reload request. */
 	public static void loadFromZip(String zipPath, boolean reloadNetwork) throws IOException {
 		ContextCreator.logger.info("Loading simulation state from: " + zipPath);
 
@@ -1253,33 +374,33 @@ public class SnapshotUtil {
 			GlobalVariables.reloadChargingConfig();
 			ContextCreator.logger.info("Data.properties restored");
 		}
-		
+
 		ContextCreator.logger.info("Loaded properties");
 
 		// 2. Parse JSON data
 		HashMap<String, Object> globalState = gson.fromJson(
 				new String(entries.get("simulation_state.json"), "UTF-8"),
 				new TypeToken<HashMap<String, Object>>() {}.getType());
-		
-		
+
+
 
 		ArrayList<HashMap<String, Object>> vehicleSnapshots = gson.fromJson(
 				new String(entries.get("vehicles.json"), "UTF-8"),
 				new TypeToken<ArrayList<HashMap<String, Object>>>() {}.getType());
-		
-		
+
+
 
 		ArrayList<HashMap<String, Object>> zoneSnapshots = gson.fromJson(
 				new String(entries.get("zones.json"), "UTF-8"),
 				new TypeToken<ArrayList<HashMap<String, Object>>>() {}.getType());
-		
-		
+
+
 
 		ArrayList<HashMap<String, Object>> csSnapshots = gson.fromJson(
 				new String(entries.get("charging_stations.json"), "UTF-8"),
 				new TypeToken<ArrayList<HashMap<String, Object>>>() {}.getType());
-		
-		
+
+
 		ArrayList<HashMap<String, Object>> signalSnapshots = gson.fromJson(
 				new String(entries.get("signals.json"), "UTF-8"),
 				new TypeToken<ArrayList<HashMap<String, Object>>>() {}.getType());
@@ -1312,7 +433,7 @@ public class SnapshotUtil {
 		// Restore the global random generator
 		GlobalVariables.RandomGenerator = deserializeRandom(globalRandomStr);
 		BSMDataStream.setRandom(deserializeRandom((String) globalState.get("bsmRandom")));
-		
+
 //		ContextCreator.logger.info("Loaded global states");
 
 		if (!reloadNetwork && canRestoreToCurrentFacilities(snapshot)) {
@@ -1392,7 +513,7 @@ public class SnapshotUtil {
 			}
 		}
 		ContextCreator.getCityContext().refreshRoadNetworkWeights();
-		
+
 //		ContextCreator.logger.info("Loaded road snapshots");
 
 
@@ -1410,7 +531,7 @@ public class SnapshotUtil {
 				s.restoreState(state, nextUpdateTick, phaseTick);
 			}
 		}
-		
+
 //		ContextCreator.logger.info("Loaded signal snapshots");
 
 
@@ -1427,7 +548,7 @@ public class SnapshotUtil {
 		}
 
 //		ContextCreator.logger.info("Loaded zone snapshots");
-		
+
 		// 10. Restore charging station state (after vehicles are created)
 		// We'll do this in two phases: first restore pricing/metrics/random, then queues
 
@@ -1445,7 +566,7 @@ public class SnapshotUtil {
 			cs.numChargedBus.set(toInt(css.get("numChargedBus")));
 			cs.setRandom(deserializeRandom((String) css.get("rand")));
 		}
-		
+
 //		ContextCreator.logger.info("Loaded cs snapshots");
 
 		// 11. Restore vehicles
@@ -1652,9 +773,500 @@ public class SnapshotUtil {
 		ContextCreator.logger.info("Simulation state loaded successfully from: " + zipPath);
 	}
 
-	// ------------------------------------------------------------------ //
-	//                     Vehicle restore helpers                         //
-	// ------------------------------------------------------------------ //
+	public static boolean wasLastLoadFastRestore() {
+		return lastLoadFastRestore;
+	}
+
+	// --- Facility membership and network compatibility ---
+
+	/** Check every facility ID set, including the connector roads that participate in stepping. */
+	public static boolean matchesCurrentFacilityMembership(SimulationSnapshot snapshot) {
+		ArrayList<Integer> roadIDs = new ArrayList<Integer>();
+		for (Road road : ContextCreator.getRoadContext().getAllSteppableRoads()) {
+			roadIDs.add(road.getID());
+		}
+		return sameIDs(snapshot.roadSnapshots, roadIDs)
+				&& sameIDs(snapshot.laneSnapshots, ContextCreator.getLaneContext().getIDList())
+				&& sameIDs(snapshot.zoneSnapshots, ContextCreator.getZoneContext().getIDList())
+				&& sameIDs(snapshot.chargingStationSnapshots, ContextCreator.getChargingStationContext().getIDList())
+				&& sameIDs(snapshot.signalSnapshots, ContextCreator.getSignalContext().getIDList());
+	}
+
+	private static String currentTopologyMismatchReason(
+			HashMap<String, Object> globalState) throws IOException {
+		if (globalState == null
+				|| !globalState.containsKey(CONNECTOR_SCHEMA_VERSION_KEY)
+				|| !globalState.containsKey(NETWORK_SHA256_KEY)
+				|| !globalState.containsKey(SWEPT_COLLISION_CHECK_KEY)) {
+			return "snapshot predates topology fingerprints";
+		}
+		int savedSchema = toInt(globalState.get(CONNECTOR_SCHEMA_VERSION_KEY));
+		if (savedSchema != RoadContext.CONNECTOR_TOPOLOGY_SCHEMA_VERSION) {
+			return "connector schema " + savedSchema + " differs from runtime schema "
+					+ RoadContext.CONNECTOR_TOPOLOGY_SCHEMA_VERSION;
+		}
+		String savedPath = normalizedConfiguredPath(globalState.get(NETWORK_FILE_KEY));
+		String currentPath = normalizedConfiguredPath(GlobalVariables.NETWORK_FILE);
+		if (savedPath.isEmpty() || !savedPath.equals(currentPath)) {
+			return "configured network path differs";
+		}
+		String savedHash = String.valueOf(globalState.get(NETWORK_SHA256_KEY));
+		String currentHash = sha256NetworkFile(GlobalVariables.NETWORK_FILE);
+		if (!savedHash.equalsIgnoreCase(currentHash)) {
+			return "network SHA-256 differs";
+		}
+		boolean savedSweptCollision =
+				toBool(globalState.get(SWEPT_COLLISION_CHECK_KEY));
+		if (savedSweptCollision
+				!= GlobalVariables.ENABLE_INTERSECTION_SWEPT_COLLISION_CHECK) {
+			return "intersection conflict configuration differs";
+		}
+		return null;
+	}
+
+	private static boolean canRestoreToCurrentFacilities(SimulationSnapshot snapshot) {
+		try {
+			String topologyMismatch =
+					currentTopologyMismatchReason(snapshot.globalState);
+			if (topologyMismatch != null) {
+				ContextCreator.logger.info("Fast load disabled: " + topologyMismatch);
+				return false;
+			}
+			return ContextCreator.getRoadContext() != null
+					&& ContextCreator.getLaneContext() != null
+					&& ContextCreator.getZoneContext() != null
+					&& ContextCreator.getChargingStationContext() != null
+					&& ContextCreator.getSignalContext() != null
+					&& matchesCurrentFacilityMembership(snapshot);
+		} catch (Exception e) {
+			ContextCreator.logger.warn("Fast load facility check failed; will reload network: " + e.getMessage());
+			return false;
+		}
+	}
+
+	private static boolean sameIDs(ArrayList<HashMap<String, Object>> snapshots, List<Integer> currentIDs) {
+		if (snapshots == null || currentIDs == null || snapshots.size() != currentIDs.size()) {
+			return false;
+		}
+		HashSet<Integer> expected = new HashSet<>();
+		for (HashMap<String, Object> snap : snapshots) {
+			expected.add(toInt(snap.get("id")));
+		}
+		return expected.equals(new HashSet<Integer>(currentIDs));
+	}
+
+	private static void prepareNetworkForFullReload(
+			HashMap<String, Object> globalState) throws IOException {
+		GlobalVariables.reloadNetworkConfig();
+		if (globalState == null) {
+			throw new IOException("Snapshot global state is unavailable");
+		}
+		if (globalState.containsKey(SNAPSHOT_FORMAT_VERSION_KEY)
+				&& toInt(globalState.get(SNAPSHOT_FORMAT_VERSION_KEY))
+						> SNAPSHOT_FORMAT_VERSION) {
+			throw new IOException("Snapshot format "
+					+ toInt(globalState.get(SNAPSHOT_FORMAT_VERSION_KEY))
+					+ " is newer than supported format " + SNAPSHOT_FORMAT_VERSION);
+		}
+		if (!globalState.containsKey(CONNECTOR_SCHEMA_VERSION_KEY)
+				|| !globalState.containsKey(NETWORK_SHA256_KEY)) {
+			ContextCreator.logger.warn("Legacy snapshot has no network fingerprint; "
+					+ "performing a full network rebuild without content validation.");
+			return;
+		}
+		int savedSchema = toInt(globalState.get(CONNECTOR_SCHEMA_VERSION_KEY));
+		if (savedSchema != RoadContext.CONNECTOR_TOPOLOGY_SCHEMA_VERSION) {
+			throw new IOException("Snapshot connector schema " + savedSchema
+					+ " is incompatible with runtime schema "
+					+ RoadContext.CONNECTOR_TOPOLOGY_SCHEMA_VERSION);
+		}
+		String savedPath = normalizedConfiguredPath(globalState.get(NETWORK_FILE_KEY));
+		String configuredPath = normalizedConfiguredPath(GlobalVariables.NETWORK_FILE);
+		if (!savedPath.isEmpty() && !savedPath.equals(configuredPath)) {
+			throw new IOException("Snapshot network path " + savedPath
+					+ " does not match restored Data.properties path " + configuredPath);
+		}
+		String savedHash = String.valueOf(globalState.get(NETWORK_SHA256_KEY));
+		String configuredHash = sha256NetworkFile(GlobalVariables.NETWORK_FILE);
+		if (!savedHash.equalsIgnoreCase(configuredHash)) {
+			throw new IOException("Network file SHA-256 does not match the snapshot: "
+					+ GlobalVariables.NETWORK_FILE);
+		}
+		if (globalState.containsKey(SWEPT_COLLISION_CHECK_KEY)
+				&& toBool(globalState.get(SWEPT_COLLISION_CHECK_KEY))
+						!= GlobalVariables.ENABLE_INTERSECTION_SWEPT_COLLISION_CHECK) {
+			throw new IOException("Restored intersection conflict configuration "
+					+ "does not match the snapshot");
+		}
+	}
+
+	private static Path resolveNetworkPath(String configuredPath) throws IOException {
+		if (configuredPath == null || configuredPath.trim().isEmpty()) {
+			throw new IOException("NETWORK_FILE is empty");
+		}
+		Path path = Paths.get(configuredPath.trim());
+		if (!path.isAbsolute()) {
+			path = Paths.get(System.getProperty("user.dir")).resolve(path);
+		}
+		path = path.normalize();
+		if (!Files.isRegularFile(path)) {
+			throw new IOException("Network file does not exist: " + path);
+		}
+		return path;
+	}
+
+	private static String normalizedConfiguredPath(Object path) {
+		return path == null ? "" : path.toString().trim().replace('\\', '/');
+	}
+
+	static String sha256NetworkFile(String configuredPath) throws IOException {
+		MessageDigest digest;
+		try {
+			digest = MessageDigest.getInstance("SHA-256");
+		} catch (NoSuchAlgorithmException e) {
+			throw new IllegalStateException("SHA-256 is unavailable", e);
+		}
+		Path path = resolveNetworkPath(configuredPath);
+		try (InputStream input = Files.newInputStream(path)) {
+			byte[] buffer = new byte[64 * 1024];
+			int count;
+			while ((count = input.read(buffer)) >= 0) {
+				if (count > 0) digest.update(buffer, 0, count);
+			}
+		}
+		StringBuilder result = new StringBuilder(64);
+		for (byte value : digest.digest()) {
+			result.append(String.format(Locale.ROOT, "%02x", value & 0xff));
+		}
+		return result.toString();
+	}
+
+	private static void putNetworkTopologyState(HashMap<String, Object> globalState)
+			throws IOException {
+		globalState.put(SNAPSHOT_FORMAT_VERSION_KEY, SNAPSHOT_FORMAT_VERSION);
+		globalState.put(CONNECTOR_SCHEMA_VERSION_KEY,
+				RoadContext.CONNECTOR_TOPOLOGY_SCHEMA_VERSION);
+		globalState.put(NETWORK_FILE_KEY, GlobalVariables.NETWORK_FILE);
+		globalState.put(NETWORK_SHA256_KEY,
+				sha256NetworkFile(GlobalVariables.NETWORK_FILE));
+		globalState.put(SWEPT_COLLISION_CHECK_KEY,
+				GlobalVariables.ENABLE_INTERSECTION_SWEPT_COLLISION_CHECK);
+	}
+
+	// --- Run settings, counters and random state ---
+
+	// A reset can restore different settings from the last ZIP's on-disk Data.properties.
+	private static void putRuntimeSettings(HashMap<String, Object> globalState) {
+		globalState.put("chargingTaperStartSoc", GlobalVariables.CHARGING_TAPER_START_SOC);
+		globalState.put("chargingTargetSoc", GlobalVariables.CHARGING_TARGET_SOC);
+		putBackgroundTrafficState(globalState);
+	}
+
+	private static void restoreRuntimeSettings(HashMap<String, Object> globalState) {
+		// Older ZIPs use the values read from their Data.properties.
+		GlobalVariables.restoreChargingConfig(
+				toDouble(globalState.getOrDefault("chargingTaperStartSoc", GlobalVariables.CHARGING_TAPER_START_SOC)),
+				toDouble(globalState.getOrDefault("chargingTargetSoc", GlobalVariables.CHARGING_TARGET_SOC)));
+		restoreBackgroundTrafficState(globalState);
+	}
+
+	private static void putBackgroundTrafficState(HashMap<String, Object> globalState) {
+		BackgroundTraffic profile = ContextCreator.background_traffic;
+		if (globalState == null || profile == null) return;
+		int currentTick = ContextCreator.getCurrentTick();
+		BackgroundTraffic.ProfileStateSnapshot profileState =
+				profile.snapshotProfileState(currentTick);
+		globalState.put("backgroundSpeedEventFile", profileState.getEventFilePath());
+		globalState.put("backgroundSpeedStdFile", profileState.getStdFilePath());
+		globalState.put("backgroundSpeedHourOffset", profileState.getProfileHourOffset());
+		globalState.put("backgroundSpeedCurrentHour",
+				profileState.getCurrentProfileHour());
+	}
+
+	private static void restoreBackgroundTrafficState(HashMap<String, Object> globalState) {
+		if (globalState == null) return;
+		String eventFile = globalState.containsKey("backgroundSpeedEventFile")
+				? (String) globalState.get("backgroundSpeedEventFile") : GlobalVariables.BT_EVENT_FILE;
+		String stdFile = globalState.containsKey("backgroundSpeedStdFile")
+				? (String) globalState.get("backgroundSpeedStdFile") : GlobalVariables.BT_STD_FILE;
+		int savedTick = globalState.containsKey("currentTick")
+				? toInt(globalState.get("currentTick")) : 0;
+		boolean hasSavedHourOffset = globalState.containsKey("backgroundSpeedHourOffset");
+		int hourOffset = hasSavedHourOffset
+				? toInt(globalState.get("backgroundSpeedHourOffset")) : GlobalVariables.BT_START_HOUR;
+		// The saved offset is the authoritative clock anchor. Current-hour-only
+		// snapshots can reconstruct it, but must not override an exact offset by
+		// using this process's potentially different refresh interval.
+		if (!hasSavedHourOffset && globalState.containsKey("backgroundSpeedCurrentHour")) {
+			int elapsedHours = Math.floorDiv(Math.max(0, savedTick),
+					Math.max(1, GlobalVariables.SIMULATION_SPEED_REFRESH_INTERVAL));
+			hourOffset = toInt(globalState.get("backgroundSpeedCurrentHour")) - elapsedHours;
+		}
+		GlobalVariables.restoreBackgroundTrafficConfig(eventFile, stdFile, hourOffset);
+		if (ContextCreator.background_traffic == null) {
+			ContextCreator.background_traffic = new BackgroundTraffic(eventFile, stdFile, hourOffset);
+		} else {
+			ContextCreator.background_traffic.restoreProfileState(eventFile, stdFile, hourOffset);
+		}
+	}
+
+	private static int getAgentIDCounter() {
+		// Access the static agentID field via reflection since it's private
+		try {
+			java.lang.reflect.Field f = ContextCreator.class.getDeclaredField("agentID");
+			f.setAccessible(true);
+			return f.getInt(null);
+		} catch (Exception e) {
+			ContextCreator.logger.error("Failed to read agentID: " + e.getMessage());
+			return 0;
+		}
+	}
+
+	private static void setAgentIDCounter(int value) {
+		try {
+			java.lang.reflect.Field f = ContextCreator.class.getDeclaredField("agentID");
+			f.setAccessible(true);
+			f.setInt(null, value);
+		} catch (Exception e) {
+			ContextCreator.logger.error("Failed to set agentID: " + e.getMessage());
+		}
+	}
+
+	/** Serialize a java.util.Random to a Base64 string. */
+	public static String serializeRandom(Random rand) {
+		try (ByteArrayOutputStream baos = new ByteArrayOutputStream();
+			 ObjectOutputStream oos = new ObjectOutputStream(baos)) {
+			oos.writeObject(rand);
+			oos.flush();
+			return Base64.getEncoder().encodeToString(baos.toByteArray());
+		} catch (IOException e) {
+			ContextCreator.logger.error("Failed to serialize Random: " + e.getMessage());
+			return "";
+		}
+	}
+
+	/** Deserialize a java.util.Random from a Base64 string. */
+	public static Random deserializeRandom(String base64) {
+		if (base64 == null || base64.isEmpty()) return new Random();
+		try (ByteArrayInputStream bais = new ByteArrayInputStream(Base64.getDecoder().decode(base64));
+			 ObjectInputStream ois = new ObjectInputStream(bais)) {
+			ois.setObjectInputFilter(info -> {
+				if (info.serialClass() == null) return ObjectInputFilter.Status.UNDECIDED;
+				return info.serialClass() == Random.class
+						? ObjectInputFilter.Status.ALLOWED : ObjectInputFilter.Status.REJECTED;
+			});
+			return (Random) ois.readObject();
+		} catch (IOException | ClassNotFoundException e) {
+			ContextCreator.logger.error("Failed to deserialize Random: " + e.getMessage());
+			return new Random();
+		}
+	}
+
+	// --- Vehicle capture ---
+
+	public static HashMap<String, Object> snapshotVehicle(Vehicle v) {
+		synchronized (v) {
+		HashMap<String, Object> m = new HashMap<>();
+		m.put("id", v.getID());
+		m.put("vehicleClass", v.getVehicleClass());
+		m.put("vehicleSensorType", v.getVehicleSensorType());
+		m.put("vehicleState", v.getState());
+		m.put("length", v.length());
+		v.saveDrivingState(m);
+		m.put("coordX", v.getCurrentCoord().x);
+		m.put("coordY", v.getCurrentCoord().y);
+		m.put("coordZ", v.getCurrentCoord().z);
+		m.put("roadID", v.getRoad() != null ? v.getRoad().getID() : -1);
+		m.put("laneIndex", (v.getLane() != null && v.getRoad() != null) ? v.getRoad().getLaneIndex(v.getLane()) : -1);
+		m.put("distance", v.getDistanceToNextJunction());
+		m.put("speed", v.currentSpeed());
+		m.put("desiredSpeed", v.getDesiredSpeed());
+		m.put("accRate", v.currentAcc());
+		m.put("bearing", v.getBearing());
+		m.put("originID", v.getOriginID());
+		m.put("destID", v.getDestID());
+		m.put("depTime", v.getDepTime());
+		m.put("accumulatedDistance", v.getAccummulatedDistance());
+		m.put("numTrips", v.getNumTrips());
+		m.put("onRoad", v.isOnRoad());
+		m.put("onLane", v.isOnLane());
+		m.put("movingFlag", v.getMovingFlag());
+		m.put("stuckTime", v.getStuckTime());
+		m.put("stuckFlag", v.getStuckFlag());
+		m.put("stopLineWaitTicks", v.getStopLineWaitTicks());
+		m.put("laneChangeActive", v.isLaneChanging());
+		m.put("laneChangeTargetLaneIndex",
+				v.isLaneChanging() && v.getRoad() != null
+						? v.getRoad().getLaneIndex(v.getLaneChangeTargetLane()) : -1);
+		m.put("laneChangeElapsedSeconds", v.getLaneChangeElapsedSeconds());
+		m.put("laneChangeDurationSeconds", v.getLaneChangeDurationSeconds());
+		m.put("laneChangeLateralDistanceMeters", v.getLaneChangeLateralDistanceMeters());
+		m.put("currentParkingRoad", v.getCurrentParkingRoad());
+		addTaxiPoolSnapshotFields(m, v);
+		addConnectorSnapshotFields(m, v.getConnectorPersistenceSnapshot());
+
+		// Origin road
+		try {
+			m.put("originRoadID", v.getOriginRoad());
+		} catch (Exception e) {
+			m.put("originRoadID", -1);
+		}
+		m.put("lastDeparturableRoadID", v.getLastDeparturableRoad());
+		m.put("recoveryRoadID", v.hasPendingRecovery() ? v.getRecoveryRoad().getID() : -1);
+		m.put("recoveryReadyTick", v.getRecoveryReadyTick());
+		if (v.isWaitingForLaneAccess()) m.put("waitingForLaneAccess", true);
+		m.put("lastDeparturableRoadExitTick", v.getLastDeparturableRoadExitTick());
+		m.put("departurableExcursionTicks", v.getAccumulatedDeparturableExcursionTicks());
+		m.put("departurableExcursionStartTick", v.getDeparturableExcursionStartTick());
+
+		// Dest road
+		try {
+			m.put("destRoadID", v.getDestRoad());
+		} catch (Exception e) {
+			m.put("destRoadID", -1);
+		}
+
+		// Routing state
+		ArrayList<Integer> roadPathIDs = new ArrayList<>();
+		if (v.getRoadPath() != null) {
+			for (Road r : v.getRoadPath()) {
+				roadPathIDs.add(r.getID());
+			}
+		}
+		m.put("roadPath", roadPathIDs);
+		m.put("distToTravel", v.getDistToTravel());
+		m.put("atOrigin", v.isAtOrigin());
+		m.put("isReachDest", v.isReachDest());
+		m.put("linkTravelTime", v.getLinkTravelTime());
+		m.put("nextRoadID", v.getNextRoad() != null ? v.getNextRoad().getID() : -1);
+
+		// Activity plan
+		ArrayList<HashMap<String, Object>> plans = new ArrayList<>();
+		if (v.getPlan() != null) {
+			for (Plan p : v.getPlan()) {
+				HashMap<String, Object> pm = new HashMap<>();
+				pm.put("zoneID", p.getDestZoneID());
+				pm.put("roadID", p.getDestRoadID());
+				pm.put("departureTime", p.getDepartureTime());
+				plans.add(pm);
+			}
+		}
+		m.put("plans", plans);
+
+		// Random seeds
+		m.put("rand", serializeRandom(v.getRandom()));
+		m.put("randRoute", serializeRandom(v.getRandomRoute()));
+		m.put("randRelocate", serializeRandom(v.getRandomRelocate()));
+		m.put("randCarFollow", serializeRandom(v.getRandomCarFollow()));
+
+		// EV-specific fields
+		if (v instanceof ElectricVehicle) {
+			ElectricVehicle ev = (ElectricVehicle) v;
+			m.put("batteryLevel", ev.getBatteryLevel());
+			m.put("batteryCapacity", ev.getBatteryCapacity());
+			m.put("onChargingRoute", ev.isOnChargingRoute());
+			m.put("chargerType", ev.getChargerType());
+			m.put("stateBeforeCharging", ev.getStateBeforeCharging());
+			m.put("totalConsume", ev.getTotalConsume());
+			m.put("tripConsume", ev.getTripConsume());
+			m.put("linkConsume", ev.getLinkConsume());
+			m.put("mass", ev.getMass_());
+			m.put("lowerRechargeLevel", ev.getLowerRechargeLevel());
+			m.put("higherRechargeLevel", ev.getHigherRechargeLevel());
+			m.put("metersPerKwh", ev.getMetersPerKwh());
+			ElectricVehicle.EnergyParameters energy = ev.getEnergyParameters();
+			if (energy != null) {
+				HashMap<String, Object> parameters = new HashMap<>();
+				if (energy.frontalArea != null) parameters.put("frontalArea", energy.frontalArea);
+				if (energy.dragCoefficient != null) parameters.put("dragCoefficient", energy.dragCoefficient);
+				if (energy.rollingCoefficient != null) parameters.put("rollingCoefficient", energy.rollingCoefficient);
+				if (energy.rollingC1 != null) parameters.put("rollingC1", energy.rollingC1);
+				if (energy.rollingC2 != null) parameters.put("rollingC2", energy.rollingC2);
+				if (energy.motorEfficiency != null) parameters.put("motorEfficiency", energy.motorEfficiency);
+				if (energy.gearEfficiency != null) parameters.put("gearEfficiency", energy.gearEfficiency);
+				if (energy.auxiliaryPower != null) parameters.put("auxiliaryPower", energy.auxiliaryPower);
+				if (energy.regenCoefficient != null) parameters.put("regenCoefficient", energy.regenCoefficient);
+				m.put("energyParameters", parameters);
+			}
+			m.put("chargingTime", ev.getChargingTime());
+			m.put("chargingWaitingTime", ev.getChargingWaitingTime());
+			m.put("initialChargingState", ev.getInitialChargingState());
+		}
+
+		// Taxi-specific
+		if (v instanceof ElectricTaxi) {
+			ElectricTaxi taxi = (ElectricTaxi) v;
+			m.put("passNum", taxi.getPassNum());
+			m.put("currentZone", taxi.getCurrentZone());
+			m.put("cruisingTime", taxi.getCruisingTime());
+			m.put("matchedRequests", taxi.getMatchedRequests());
+			m.put("matchedPassengers", taxi.getMatchedPassengers());
+			m.put("pickupRequests", taxi.getPickupRequests());
+			m.put("pickupPassengers", taxi.getPickupPassengers());
+			m.put("dropoffRequests", taxi.getDropoffRequests());
+			m.put("dropoffPassengers", taxi.getDropoffPassengers());
+			m.put("toBoardRequests", snapshotRequestQueue(taxi.getToBoardRequests()));
+			m.put("onBoardRequests", snapshotRequestQueue(taxi.getOnBoardRequests()));
+		}
+
+		// Bus-specific
+		if (v instanceof ElectricBus) {
+			ElectricBus bus = (ElectricBus) v;
+			m.put("serviceType", bus.getServiceType().name());
+			m.put("routeID", bus.getRouteID());
+			m.put("passNum", bus.getPassNum());
+			m.put("nextStop", bus.getNextStop());
+			m.put("matchedRequests", bus.getMatchedRequests());
+			m.put("matchedPassengers", bus.getMatchedPassengers());
+			m.put("pickupRequests", bus.getPickupRequests());
+			m.put("pickupPassengers", bus.getPickupPassengers());
+			m.put("dropoffRequests", bus.getDropoffRequests());
+			m.put("dropoffPassengers", bus.getDropoffPassengers());
+			m.put("stopZones", bus.getStopZones());
+			m.put("departureTimes", bus.getDepartureTimes());
+			// Bus request queues (per-stop)
+			ArrayList<Object> tbr = new ArrayList<>();
+			for (Queue<Request> q : bus.getToBoardRequests()) {
+				tbr.add(snapshotRequestQueue(q));
+			}
+			m.put("busToBoardRequests", tbr);
+			ArrayList<Object> obr = new ArrayList<>();
+			for (Queue<Request> q : bus.getOnBoardRequests()) {
+				obr.add(snapshotRequestQueue(q));
+			}
+			m.put("busOnBoardRequests", obr);
+		}
+
+		return m;
+	}
+	}
+
+	private static void addTaxiPoolSnapshotFields(HashMap<String, Object> target,
+			Vehicle vehicle) {
+		if (!(vehicle instanceof ElectricTaxi)) return;
+		VehicleContext vehicleContext = ContextCreator.getVehicleContext();
+		if (vehicleContext == null) return;
+
+		// The version distinguishes exact empty membership from a legacy snapshot.
+		target.put("taxiPoolStateVersion", 1);
+		Integer availableZone = vehicleContext.getAvailableTaxiZone(vehicle.getID());
+		if (availableZone != null) {
+			target.put("availableTaxiZoneID", availableZone);
+		}
+	}
+
+	private static ArrayList<Integer> vehicleIDList(Collection<? extends Vehicle> vehicles) {
+		ArrayList<Integer> ids = new ArrayList<>();
+		if (vehicles != null) {
+			for (Vehicle v : vehicles) {
+				ids.add(v.getID());
+			}
+		}
+		return ids;
+	}
+
+	// --- Vehicle reconstruction and fleet membership ---
+	// Recreate vehicles before resolving references to them in queues and lane changes.
 
 	private static HashMap<Integer, Vehicle> restoreVehicles(ArrayList<HashMap<String, Object>> vehicleSnapshots) {
 		HashMap<Integer, Vehicle> restoredVehicleMap = new HashMap<>();
@@ -1826,6 +1438,46 @@ public class SnapshotUtil {
 		return restoredVehicleMap;
 	}
 
+	private static Vehicle restoreBaseVehicle(HashMap<String, Object> vs) {
+		return new Vehicle(Vehicle.GV,
+				Vehicle.NONE_OF_THE_ABOVE, restoredVehicleLength(vs));
+	}
+
+	private static ElectricVehicle restoreElectricVehicle(HashMap<String, Object> vs) {
+		ElectricVehicle ev = new ElectricVehicle(Vehicle.EV,
+				Vehicle.NONE_OF_THE_ABOVE, restoredVehicleLength(vs));
+		restoreEVFields(ev, vs);
+		return ev;
+	}
+
+	private static double restoredVehicleLength(HashMap<String, Object> vs) {
+		return vs != null && vs.containsKey("length")
+				? toDouble(vs.get("length")) : GlobalVariables.DEFAULT_VEHICLE_LENGTH;
+	}
+
+	private static void restoreEVFields(ElectricVehicle ev, HashMap<String, Object> vs) {
+		ev.setEnergyParameters(vs.get("energyParameters") == null ? null
+				: gson.fromJson(gson.toJsonTree(vs.get("energyParameters")),
+						ElectricVehicle.EnergyParameters.class));
+		if (vs.containsKey("batteryLevel")) ev.setBatteryLevelDirectly(toDouble(vs.get("batteryLevel")));
+		if (vs.containsKey("batteryCapacity")) ev.setBatteryCapacity(toDouble(vs.get("batteryCapacity")));
+		if (vs.containsKey("onChargingRoute")) ev.setOnChargingRoute(toBool(vs.get("onChargingRoute")));
+		if (vs.containsKey("chargerType")) ev.setChargerType(toInt(vs.get("chargerType")));
+		// Older files lack this field. They treated every charging stop as part of a private trip.
+		ev.setStateBeforeCharging(vs.containsKey("stateBeforeCharging")
+				? toInt(vs.get("stateBeforeCharging")) : Vehicle.PRIVATE_TRIP);
+		if (vs.containsKey("totalConsume")) ev.setTotalConsume(toDouble(vs.get("totalConsume")));
+		if (vs.containsKey("tripConsume")) ev.setTripConsume(toDouble(vs.get("tripConsume")));
+		if (vs.containsKey("linkConsume")) ev.setLinkConsume(toDouble(vs.get("linkConsume")));
+		if (vs.containsKey("mass")) ev.setMass_(toDouble(vs.get("mass")));
+		if (vs.containsKey("lowerRechargeLevel")) ev.setLowerRechargeLevel(toDouble(vs.get("lowerRechargeLevel")));
+		if (vs.containsKey("higherRechargeLevel")) ev.setHigherRechargeLevel(toDouble(vs.get("higherRechargeLevel")));
+		if (vs.containsKey("metersPerKwh")) ev.setMetersPerKwh(toDouble(vs.get("metersPerKwh")));
+		if (vs.containsKey("chargingTime")) ev.setChargingTime(toInt(vs.get("chargingTime")));
+		if (vs.containsKey("chargingWaitingTime")) ev.setChargingWaitingTime(toInt(vs.get("chargingWaitingTime")));
+		if (vs.containsKey("initialChargingState")) ev.setInitialChargingState(toDouble(vs.get("initialChargingState")));
+	}
+
 	private static ElectricTaxi restoreTaxi(HashMap<String, Object> vs) {
 		ElectricTaxi taxi = new ElectricTaxi(restoredVehicleLength(vs));
 		restoreEVFields(taxi, vs);
@@ -1850,6 +1502,35 @@ public class SnapshotUtil {
 		taxi.setOnBoardRequests(onBoard);
 
 		return taxi;
+	}
+
+	private static void restoreTaxiPoolMembership(HashMap<String, Object> snapshot,
+			ElectricTaxi taxi, VehicleContext vehicleContext, int vehicleState) {
+		if (snapshot.containsKey("taxiPoolStateVersion")) {
+			int version = toInt(snapshot.get("taxiPoolStateVersion"));
+			if (version != 1) {
+				throw new IllegalStateException("Unsupported taxi pool snapshot version "
+						+ version + " for taxi " + taxi.getID());
+			}
+			if (snapshot.containsKey("availableTaxiZoneID")) {
+				vehicleContext.addAvailableTaxi(taxi,
+						toInt(snapshot.get("availableTaxiZoneID")));
+			}
+			return;
+		}
+
+		// Legacy snapshots inferred membership from operational state.
+		if (vehicleState == Vehicle.PARKING || vehicleState == Vehicle.CRUISING_TRIP) {
+			vehicleContext.addAvailableTaxi(taxi, taxi.getCurrentZone());
+		} else if (vehicleState == Vehicle.NONE_OF_THE_ABOVE
+				&& toBool(snapshot.get("onRoad"))
+				&& (GlobalVariables.DISPATCHING_CONTROLLED_BY_CONTROL_APIS
+						|| GlobalVariables.REPOSITIONING_CONTROLLED_BY_CONTROL_APIS)) {
+			// Pre-fix snapshots did not persist the pool entry created by
+			// becomeAvailableForExternalControl(). Its distinctive on-road NONE state
+			// is safe to recover only while external fleet control is enabled.
+			vehicleContext.addAvailableTaxi(taxi, taxi.getCurrentZone());
+		}
 	}
 
 	private static ElectricBus restoreBus(HashMap<String, Object> vs) {
@@ -1891,16 +1572,37 @@ public class SnapshotUtil {
 		return bus;
 	}
 
-	private static ElectricVehicle restoreElectricVehicle(HashMap<String, Object> vs) {
-		ElectricVehicle ev = new ElectricVehicle(Vehicle.EV,
-				Vehicle.NONE_OF_THE_ABOVE, restoredVehicleLength(vs));
-		restoreEVFields(ev, vs);
-		return ev;
+	// --- Driving state and recovery ---
+
+	private static void restoreDesiredSpeed(HashMap<String, Object> snapshot,
+			Vehicle vehicle) {
+		if (snapshot.containsKey("desiredSpeed")) {
+			vehicle.setDesiredSpeed(toDouble(snapshot.get("desiredSpeed")));
+		} else {
+			vehicle.initializeDesiredSpeedAfterLegacyRestore();
+		}
 	}
 
-	private static Vehicle restoreBaseVehicle(HashMap<String, Object> vs) {
-		return new Vehicle(Vehicle.GV,
-				Vehicle.NONE_OF_THE_ABOVE, restoredVehicleLength(vs));
+	static int restoredStuckTime(Map<String, Object> snapshot) {
+		return snapshot.containsKey("stuckTime")
+				? Math.max(0, toInt(snapshot.get("stuckTime"))) : 0;
+	}
+
+	static boolean restoredStuckFlag(Map<String, Object> snapshot,
+			int restoredStuckTime, int threshold) {
+		boolean savedFlag = snapshot.containsKey("stuckFlag")
+				&& toBool(snapshot.get("stuckFlag"));
+		return savedFlag || restoredStuckTime >= threshold;
+	}
+
+	private static void restoreVehicleStuckState(Vehicle vehicle,
+			Map<String, Object> snapshot) {
+		int stuckTime = restoredStuckTime(snapshot);
+		vehicle.restoreStuckState(stuckTime,
+				restoredStuckFlag(snapshot, stuckTime,
+						GlobalVariables.MAX_ROAD_TRAVERSAL_PATIENCE),
+				snapshot.containsKey("stopLineWaitTicks")
+						? toInt(snapshot.get("stopLineWaitTicks")) : 0);
 	}
 
 	private static void restoreVehicleRecoveryState(Vehicle vehicle, Map<String, Object> snapshot) {
@@ -1916,34 +1618,6 @@ public class SnapshotUtil {
 				snapshot.containsKey("lastDeparturableRoadExitTick") ? toInt(snapshot.get("lastDeparturableRoadExitTick")) : -1,
 				snapshot.containsKey("departurableExcursionTicks") ? toInt(snapshot.get("departurableExcursionTicks")) : 0,
 				snapshot.containsKey("departurableExcursionStartTick") ? toInt(snapshot.get("departurableExcursionStartTick")) : -1);
-	}
-
-	private static double restoredVehicleLength(HashMap<String, Object> vs) {
-		return vs != null && vs.containsKey("length")
-				? toDouble(vs.get("length")) : GlobalVariables.DEFAULT_VEHICLE_LENGTH;
-	}
-
-	private static void restoreEVFields(ElectricVehicle ev, HashMap<String, Object> vs) {
-		ev.setEnergyParameters(vs.get("energyParameters") == null ? null
-				: gson.fromJson(gson.toJsonTree(vs.get("energyParameters")),
-						ElectricVehicle.EnergyParameters.class));
-		if (vs.containsKey("batteryLevel")) ev.setBatteryLevelDirectly(toDouble(vs.get("batteryLevel")));
-		if (vs.containsKey("batteryCapacity")) ev.setBatteryCapacity(toDouble(vs.get("batteryCapacity")));
-		if (vs.containsKey("onChargingRoute")) ev.setOnChargingRoute(toBool(vs.get("onChargingRoute")));
-		if (vs.containsKey("chargerType")) ev.setChargerType(toInt(vs.get("chargerType")));
-		// Older files lack this field. They treated every charging stop as part of a private trip.
-		ev.setStateBeforeCharging(vs.containsKey("stateBeforeCharging")
-				? toInt(vs.get("stateBeforeCharging")) : Vehicle.PRIVATE_TRIP);
-		if (vs.containsKey("totalConsume")) ev.setTotalConsume(toDouble(vs.get("totalConsume")));
-		if (vs.containsKey("tripConsume")) ev.setTripConsume(toDouble(vs.get("tripConsume")));
-		if (vs.containsKey("linkConsume")) ev.setLinkConsume(toDouble(vs.get("linkConsume")));
-		if (vs.containsKey("mass")) ev.setMass_(toDouble(vs.get("mass")));
-		if (vs.containsKey("lowerRechargeLevel")) ev.setLowerRechargeLevel(toDouble(vs.get("lowerRechargeLevel")));
-		if (vs.containsKey("higherRechargeLevel")) ev.setHigherRechargeLevel(toDouble(vs.get("higherRechargeLevel")));
-		if (vs.containsKey("metersPerKwh")) ev.setMetersPerKwh(toDouble(vs.get("metersPerKwh")));
-		if (vs.containsKey("chargingTime")) ev.setChargingTime(toInt(vs.get("chargingTime")));
-		if (vs.containsKey("chargingWaitingTime")) ev.setChargingWaitingTime(toInt(vs.get("chargingWaitingTime")));
-		if (vs.containsKey("initialChargingState")) ev.setInitialChargingState(toDouble(vs.get("initialChargingState")));
 	}
 
 	private static void restoreLaneChangeStates(
@@ -1976,6 +1650,115 @@ public class SnapshotUtil {
 			Vehicle vehicle = vehicles.get(toInt(state.get("id")));
 			if (vehicle != null) vehicle.restoreDrivingState(state);
 		}
+	}
+
+	// --- Roads, lanes, connector occupancy and departures ---
+
+	public static HashMap<String, Object> snapshotRoad(Road r) {
+		HashMap<String, Object> m = new HashMap<>();
+		m.put("id", r.getID());
+		m.put("travelTime", r.getTravelTime());
+		m.put("travelTimeP90", r.getTravelTimeP90());
+		m.put("travelTimeEstimatorVersion", 2);
+		m.put("completedTravelTimeMean", r.getCompletedTravelTimeMean());
+		m.put("completedTravelTimeVariance", r.getCompletedTravelTimeVariance());
+		m.put("effectiveTravelTimeSampleCount", r.getTravelTimeEffectiveSampleCount());
+		m.put("lastTravelTimeSampleTick", r.getLastTravelTimeSampleTick());
+		m.put("lastTravelTimeUpdateTick", r.getLastTravelTimeUpdateTick());
+		m.put("travelTimeConfidence", r.getTravelTimeConfidence());
+		m.put("liveTravelTimeVehicleCount", r.getTravelTimeLiveVehicleCount());
+		m.put("liveTravelTimeStoppedCount", r.getTravelTimeLiveStoppedCount());
+		m.put("liveTravelTimeLowerBound", r.getTravelTimeLiveLowerBound());
+		m.put("liveTravelTimeMeanSpeed", r.getTravelTimeLiveMeanSpeed());
+		m.put("pendingTravelTimeSum", r.getPendingTravelTimeSum());
+		m.put("pendingTravelTimeSquareSum", r.getPendingTravelTimeSquareSum());
+		m.put("pendingTravelTimeCount", r.getPendingTravelTimeCount());
+		m.put("completedTravelTimeHistogram",
+				r.getCompletedTravelTimeHistogramSnapshot());
+		m.put("pendingTravelTimeHistogram",
+				r.getPendingTravelTimeHistogramSnapshot());
+		m.put("speedLimit", r.getSpeedLimit());
+		m.put("lastBackgroundSpeedHour", r.getLastBackgroundSpeedHour());
+		m.put("controlType", r.getControlType());
+		m.put("currentEnergy", r.currentEnergy);
+		m.put("totalEnergy", r.totalEnergy);
+		m.put("currentFlow", r.currentFlow);
+		m.put("totalFlow", r.totalFlow);
+		m.put("prevFlow", r.prevFlow);
+		m.put("parkingCapacity", r.getParkingCapacity());
+		m.put("parkedNum", r.getParkedNum());
+		ArrayList<Integer> enteringVehicleIDs = new ArrayList<>();
+		for (Vehicle v : r.getEnteringVehicleQueueSnapshot()) {
+			enteringVehicleIDs.add(v.getID());
+		}
+		m.put("enteringVehicleQueue", enteringVehicleIDs);
+		return m;
+	}
+
+	private static void restoreRoadTravelTimeEstimator(Road road, HashMap<String, Object> state) {
+		if (road == null || state == null || !state.containsKey("travelTimeEstimatorVersion")) return;
+		road.restoreTravelTimeEstimatorState(
+				toDouble(state.get("completedTravelTimeMean")),
+				toDouble(state.get("completedTravelTimeVariance")),
+				toDouble(state.get("effectiveTravelTimeSampleCount")),
+				toInt(state.get("lastTravelTimeSampleTick")),
+				toInt(state.get("lastTravelTimeUpdateTick")),
+				toDouble(state.get("travelTimeConfidence")),
+				toInt(state.get("liveTravelTimeVehicleCount")),
+				toInt(state.get("liveTravelTimeStoppedCount")),
+				toDouble(state.get("liveTravelTimeLowerBound")),
+				toDouble(state.get("liveTravelTimeMeanSpeed")),
+				toDouble(state.get("pendingTravelTimeSum")),
+				toDouble(state.get("pendingTravelTimeSquareSum")),
+				toInt(state.get("pendingTravelTimeCount")),
+				state.containsKey("travelTimeP90")
+						? toDouble(state.get("travelTimeP90")) : Double.NaN,
+				toFloatArray(state.get("completedTravelTimeHistogram")),
+				toFloatArray(state.get("pendingTravelTimeHistogram")));
+	}
+
+	private static void addConnectorSnapshotFields(HashMap<String, Object> target,
+			Vehicle.ConnectorPersistenceSnapshot connectorState) {
+		if (connectorState == null) return;
+		ConnectorRoad connector = connectorState.getConnector();
+		ConnectorRoad.ConnectorPath connectorPath = connectorState.getConnectorPath();
+		target.put("connectorStateVersion", 4);
+		target.put("connectorActive", true);
+		target.put("connectorOrigID", connector.getOrigID());
+		target.put("connectorPathId", connectorPath.getConnectorPathID());
+		target.put("connectorPathSourceLaneID", connectorPath.getSourceLane().getID());
+		target.put("connectorPathTargetLaneID", connectorPath.getTargetLane().getID());
+		target.put("connectorPathViaLaneIDs",
+				new ArrayList<String>(connectorPath.getViaLaneIDs()));
+		target.put("connectorPathInternalEdgeIDs",
+				new ArrayList<String>(connectorPath.getInternalEdgeIDs()));
+		target.put("connectorSourceRoadID", connector.getSourceRoad().getID());
+		target.put("connectorTargetRoadID", connector.getTargetRoad().getID());
+		target.put("connectorIntersectionID", connector.getIntersectionID());
+		target.put("connectorDistance", connectorState.getDistance());
+		target.put("connectorNextDistance", connectorState.getNextDistance());
+		target.put("connectorSegmentIndex", connectorState.getSegmentIndex());
+		target.put("connectorLaneSlope", connectorState.getLaneSlope());
+		ArrayList<ArrayList<Double>> coordinates = new ArrayList<ArrayList<Double>>();
+		for (Coordinate coordinate : connectorState.getRemainingCoordinates()) {
+			ArrayList<Double> point = new ArrayList<Double>(3);
+			point.add(coordinate.x);
+			point.add(coordinate.y);
+			point.add(Double.isNaN(coordinate.z) ? 0.0 : coordinate.z);
+			coordinates.add(point);
+		}
+		target.put("connectorCoordMap", coordinates);
+	}
+
+	public static HashMap<String, Object> snapshotLane(Lane l) {
+		HashMap<String, Object> m = new HashMap<>();
+		m.put("id", l.getID());
+		m.put("speed", l.getSpeed());
+		m.put("rand", serializeRandom(l.getRandom()));
+		if (l instanceof AccessControlledLane) {
+			m.put("accessPolicy", LaneAccessControl.snapshotPolicy((AccessControlledLane) l));
+		}
+		return m;
 	}
 
 	private static void restoreConnectorStates(
@@ -2112,52 +1895,176 @@ public class SnapshotUtil {
 		}
 	}
 
-	// ------------------------------------------------------------------ //
-	//               Request and queue restore helpers                     //
-	// ------------------------------------------------------------------ //
+	// --- Zones, charging stations and signals ---
 
-	private static void restoreRequestQueue(Queue<Request> queue, List<?> data) {
-		if (queue == null) return;
-		queue.clear();
-		if (data == null) return;
-		for (Object obj : data) {
-			Map<?, ?> rm = (Map<?, ?>) obj;
-			Request r = new Request(
-					toInt(rm.get("origin")),
-					toInt(rm.get("dest")),
-					toInt(rm.get("originRoad")),
-					toInt(rm.get("destRoad")),
-					toInt(rm.get("numPeople")));
-			r.setID(toInt(rm.get("id")));
-			int maxWaitingTime = toInt(rm.get("maxWaitingTime"));
-			if (rm.containsKey("maxWaitingTimeExplicit") && toBool(rm.get("maxWaitingTimeExplicit"))) {
-				r.setMaxWaitingTime(maxWaitingTime);
-			} else {
-				r.setGeneratedMaxWaitingTime(maxWaitingTime);
+	public static HashMap<String, Object> snapshotZone(Zone z) {
+		HashMap<String, Object> m = new HashMap<>();
+		m.put("id", z.getID());
+		m.put("publicTripTimeIndex", z.getPublicTripTimeIndex());
+		m.put("privateTripTimeIndex", z.getPrivateTripTimeIndex());
+		m.put("lastDemandUpdateHour", z.getLastDemandUpdateHour());
+		m.put("parkingVehicleStock", z.getParkingVehicleStock());
+		m.put("futureDemand", z.getFutureDemand());
+		m.put("futureSupply", z.getFutureSupply());
+		m.put("vehicleSurplus", z.getVehicleSurplus());
+		m.put("vehicleDeficiency", z.getVehicleDeficiency());
+
+		// Metrics
+		m.put("numberOfGeneratedTaxiRequest", z.numberOfGeneratedTaxiRequest);
+		m.put("numberOfGeneratedBusRequest", z.numberOfGeneratedBusRequest);
+		m.put("numberOfGeneratedPrivateEVTrip", z.numberOfGeneratedPrivateEVTrip);
+		m.put("numberOfGeneratedPrivateGVTrip", z.numberOfGeneratedPrivateGVTrip);
+		m.put("arrivedPrivateEVTrip", z.arrivedPrivateEVTrip);
+		m.put("arrivedPrivateGVTrip", z.arrivedPrivateGVTrip);
+		m.put("taxiPickupRequest", z.taxiPickupRequest);
+		m.put("busPickupRequest", z.busPickupRequest);
+		m.put("taxiPickupPassengers", z.taxiPickupPassengers);
+		m.put("busPickupPassengers", z.busPickupPassengers);
+		m.put("taxiPickedUpRequest", z.taxiPickedUpRequest);
+		m.put("busPickedUpRequest", z.busPickedUpRequest);
+		m.put("taxiPickedUpPassengers", z.taxiPickedUpPassengers);
+		m.put("busPickedUpPassengers", z.busPickedUpPassengers);
+		m.put("taxiServedRequest", z.taxiServedRequest);
+		m.put("busServedRequest", z.busServedRequest);
+		m.put("taxiServedPassengers", z.taxiServedPassengers);
+		m.put("busServedPassengers", z.busServedPassengers);
+		m.put("numberOfLeavedTaxiRequest", z.numberOfLeavedTaxiRequest);
+		m.put("numberOfLeavedBusRequest", z.numberOfLeavedBusRequest);
+		m.put("numberOfLeavedTaxiPassengers", z.numberOfLeavedTaxiPassengers);
+		m.put("numberOfLeavedBusPassengers", z.numberOfLeavedBusPassengers);
+		m.put("numberOfRelocatedVehicles", z.numberOfRelocatedVehicles);
+		m.put("taxiServedPassWaitingTime", z.taxiServedPassWaitingTime);
+		m.put("busServedPassWaitingTime", z.busServedPassWaitingTime);
+		m.put("taxiLeavedPassWaitingTime", z.taxiLeavedPassWaitingTime);
+		m.put("busLeavedPassWaitingTime", z.busLeavedPassWaitingTime);
+		m.put("taxiParkingTime", z.taxiParkingTime);
+		m.put("taxiCruisingTime", z.taxiCruisingTime);
+		m.put("nRequestForTaxi", z.getTaxiRequestNum());
+		m.put("nRequestForBus", z.getBusRequestNum());
+
+		// Passenger queues
+		m.put("taxiRequests", snapshotRequestQueue(z.getTaxiRequestQueue()));
+		m.put("busRequests", snapshotRequestQueue(z.getBusRequestQueue()));
+		m.put("pendingTaxiRequests", snapshotRequestQueue(z.getToAddTaxiRequestQueue()));
+		m.put("pendingBusRequests", snapshotRequestQueue(z.getToAddBusRequestQueue()));
+
+		// Sharable requests
+		HashMap<String, Object> sharableMap = new HashMap<>();
+		if (z.getSharableRequestForTaxi() != null) {
+			for (Map.Entry<Integer, Queue<Request>> entry : z.getSharableRequestForTaxi().entrySet()) {
+				sharableMap.put(String.valueOf(entry.getKey()), snapshotRequestQueue(entry.getValue()));
 			}
-			r.setCurrentWaitingTime(toInt(rm.get("currentWaitingTime")));
-			r.setWillingToShare(toBool(rm.get("willingToShare")));
-			r.setBusRoute(toInt(rm.get("busRouteID")));
-			r.generationTime = toInt(rm.get("generationTime"));
-			r.matchedTime = toInt(rm.get("matchedTime"));
-			r.pickupTime = toInt(rm.get("pickupTime"));
-			r.arriveTIme = toInt(rm.get("arriveTime"));
-
-			// Restore activity plan for requests
-			List<?> planList = (List<?>) rm.get("activityPlan");
-			if (planList != null && !planList.isEmpty()) {
-				LinkedList<Plan> plans = new LinkedList<>();
-				for (Object po : planList) {
-					Map<?, ?> pm = (Map<?, ?>) po;
-					plans.add(new Plan(toInt(pm.get("zoneID")), toInt(pm.get("roadID")),
-							toDouble(pm.get("departureTime"))));
-				}
-				r.clearActivityPlan();
-				r.getActivityPlan().addAll(plans);
-			}
-
-			queue.add(r);
 		}
+		m.put("sharableRequests", sharableMap);
+
+		// Random seeds
+		m.put("rand", serializeRandom(z.getRandom()));
+		m.put("randDemand", serializeRandom(z.getRandomDemand()));
+		m.put("randDiffusion", serializeRandom(z.getRandomDiffusion()));
+		m.put("randMode", serializeRandom(z.getRandomMode()));
+		m.put("randShare", serializeRandom(z.getRandomShare()));
+		m.put("randRelocate", serializeRandom(z.getRandomRelocate()));
+
+		return m;
+	}
+
+	private static void restoreZoneSnapshot(Zone z, HashMap<String, Object> zs) {
+		z.setPublicTripTimeIndex(zs.containsKey("publicTripTimeIndex") ? toInt(zs.get("publicTripTimeIndex")) : -1);
+		z.setPrivateTripTimeIndex(zs.containsKey("privateTripTimeIndex") ? toInt(zs.get("privateTripTimeIndex")) : 0);
+		z.setLastDemandUpdateHour(zs.containsKey("lastDemandUpdateHour") ? toInt(zs.get("lastDemandUpdateHour")) : -1);
+		z.invalidateModeSplitCache();
+
+		z.setParkingVehicleStock(toInt(zs.get("parkingVehicleStock")));
+		z.setFutureDemand(toDouble(zs.get("futureDemand")));
+		z.setFutureSupply(toInt(zs.get("futureSupply")));
+		z.setVehicleSurplus(toDouble(zs.get("vehicleSurplus")));
+		z.setVehicleDeficiency(toDouble(zs.get("vehicleDeficiency")));
+
+		z.numberOfGeneratedTaxiRequest = toInt(zs.get("numberOfGeneratedTaxiRequest"));
+		z.numberOfGeneratedBusRequest = toInt(zs.get("numberOfGeneratedBusRequest"));
+		z.numberOfGeneratedPrivateEVTrip = toInt(zs.get("numberOfGeneratedPrivateEVTrip"));
+		z.numberOfGeneratedPrivateGVTrip = toInt(zs.get("numberOfGeneratedPrivateGVTrip"));
+		z.arrivedPrivateEVTrip = toInt(zs.get("arrivedPrivateEVTrip"));
+		z.arrivedPrivateGVTrip = toInt(zs.get("arrivedPrivateGVTrip"));
+		z.taxiPickupRequest = toInt(zs.get("taxiPickupRequest"));
+		z.busPickupRequest = toInt(zs.get("busPickupRequest"));
+		z.taxiPickupPassengers = toInt(zs.get("taxiPickupPassengers"));
+		z.busPickupPassengers = toInt(zs.get("busPickupPassengers"));
+		z.taxiPickedUpRequest = toInt(zs.get("taxiPickedUpRequest"));
+		z.busPickedUpRequest = toInt(zs.get("busPickedUpRequest"));
+		z.taxiPickedUpPassengers = toInt(zs.get("taxiPickedUpPassengers"));
+		z.busPickedUpPassengers = toInt(zs.get("busPickedUpPassengers"));
+		z.taxiServedRequest = toInt(zs.get("taxiServedRequest"));
+		z.busServedRequest = toInt(zs.get("busServedRequest"));
+		z.taxiServedPassengers = toInt(zs.get("taxiServedPassengers"));
+		z.busServedPassengers = toInt(zs.get("busServedPassengers"));
+		z.numberOfLeavedTaxiRequest = toInt(zs.get("numberOfLeavedTaxiRequest"));
+		z.numberOfLeavedBusRequest = toInt(zs.get("numberOfLeavedBusRequest"));
+		z.numberOfLeavedTaxiPassengers = toInt(zs.get("numberOfLeavedTaxiPassengers"));
+		z.numberOfLeavedBusPassengers = toInt(zs.get("numberOfLeavedBusPassengers"));
+		z.numberOfRelocatedVehicles = toInt(zs.get("numberOfRelocatedVehicles"));
+		z.taxiServedPassWaitingTime = toInt(zs.get("taxiServedPassWaitingTime"));
+		z.busServedPassWaitingTime = toInt(zs.get("busServedPassWaitingTime"));
+		z.taxiLeavedPassWaitingTime = toInt(zs.get("taxiLeavedPassWaitingTime"));
+		z.busLeavedPassWaitingTime = toInt(zs.get("busLeavedPassWaitingTime"));
+		z.taxiParkingTime = toInt(zs.get("taxiParkingTime"));
+		z.taxiCruisingTime = toInt(zs.get("taxiCruisingTime"));
+		z.setNRequestForTaxi(toInt(zs.get("nRequestForTaxi")));
+		z.setNRequestForBus(toInt(zs.get("nRequestForBus")));
+
+		restoreRequestQueue(z.getTaxiRequestQueue(), (List<?>) zs.get("taxiRequests"));
+		restoreRequestQueue(z.getBusRequestQueue(), (List<?>) zs.get("busRequests"));
+		restoreRequestQueue(z.getToAddTaxiRequestQueue(), (List<?>) zs.get("pendingTaxiRequests"));
+		restoreRequestQueue(z.getToAddBusRequestQueue(), (List<?>) zs.get("pendingBusRequests"));
+
+		Map<?, ?> sharableMap = (Map<?, ?>) zs.get("sharableRequests");
+		if (sharableMap != null) {
+			for (Map.Entry<?, ?> entry : sharableMap.entrySet()) {
+				int destZone = toInt(entry.getKey());
+				Queue<Request> queue = z.getSharableRequestForTaxi().get(destZone);
+				if (queue == null) {
+					queue = new LinkedList<Request>();
+					z.getSharableRequestForTaxi().put(destZone, queue);
+				}
+				restoreRequestQueue(queue, (List<?>) entry.getValue());
+			}
+		}
+
+		z.setRandom(deserializeRandom((String) zs.get("rand")));
+		z.setRandomDemand(deserializeRandom((String) zs.get("randDemand")));
+		z.setRandomDiffusion(deserializeRandom((String) zs.get("randDiffusion")));
+		z.setRandomMode(deserializeRandom((String) zs.get("randMode")));
+		z.setRandomShare(deserializeRandom((String) zs.get("randShare")));
+		z.setRandomRelocate(deserializeRandom((String) zs.get("randRelocate")));
+	}
+
+	public static HashMap<String, Object> snapshotChargingStation(ChargingStation cs) {
+		HashMap<String, Object> m = new HashMap<>();
+		m.put("id", cs.getID());
+		m.put("priceL2", cs.getPriceL2());
+		m.put("priceL3", cs.getPriceL3());
+		m.put("numChargedCar", cs.numChargedCar);
+		m.put("numChargedBus", cs.numChargedBus);
+		m.put("rand", serializeRandom(cs.getRandom()));
+
+		// Queues: store vehicle IDs
+		m.put("queueL2", vehicleIDList(cs.getQueueL2()));
+		m.put("queueL3", vehicleIDList(cs.getQueueL3()));
+		m.put("queueBus", vehicleIDList(cs.getQueueBus()));
+		m.put("chargingL2", vehicleIDList(cs.getChargingL2()));
+		m.put("chargingL3", vehicleIDList(cs.getChargingL3()));
+		m.put("chargingBus", vehicleIDList(cs.getChargingBus()));
+
+		return m;
+	}
+
+	public static HashMap<String, Object> snapshotSignal(Signal s) {
+		HashMap<String, Object> m = new HashMap<>();
+		m.put("id", s.getID());
+		m.put("state", s.getState());
+		m.put("nextUpdateTick", s.getNextUpdateTick());
+		m.put("phaseTick", s.getPhaseTick());
+		return m;
 	}
 
 	private static void restoreChargingQueue(LinkedList<ElectricVehicle> queue, List<?> idList,
@@ -2216,9 +2123,105 @@ public class SnapshotUtil {
 		}
 	}
 
-	// ------------------------------------------------------------------ //
-	//                     Type conversion helpers                         //
-	// ------------------------------------------------------------------ //
+	// --- Passenger requests and queues ---
+
+	public static HashMap<String, Object> snapshotRequest(Request r) {
+		HashMap<String, Object> m = new HashMap<>();
+		m.put("id", r.getID());
+		m.put("origin", r.getOriginZone());
+		m.put("dest", r.getDestZone());
+		m.put("originRoad", r.getOriginRoad());
+		m.put("destRoad", r.getDestRoad());
+		m.put("numPeople", r.getNumPeople());
+		m.put("maxWaitingTime", r.getMaxWaitingTime());
+		m.put("maxWaitingTimeExplicit", r.hasExplicitMaxWaitingTime());
+		m.put("currentWaitingTime", r.getCurrentWaitingTime());
+		m.put("willingToShare", r.isShareable());
+		m.put("busRouteID", r.getBusRoute());
+		m.put("generationTime", r.generationTime);
+		m.put("matchedTime", r.matchedTime);
+		m.put("pickupTime", r.pickupTime);
+		m.put("arriveTime", r.arriveTIme);
+		// Activity plan
+		ArrayList<HashMap<String, Object>> plans = new ArrayList<>();
+		if (r.getActivityPlan() != null) {
+			for (Plan p : r.getActivityPlan()) {
+				HashMap<String, Object> pm = new HashMap<>();
+				pm.put("zoneID", p.getDestZoneID());
+				pm.put("roadID", p.getDestRoadID());
+				pm.put("departureTime", p.getDepartureTime());
+				plans.add(pm);
+			}
+		}
+		m.put("activityPlan", plans);
+		return m;
+	}
+
+	public static ArrayList<HashMap<String, Object>> snapshotRequestQueue(Queue<Request> q) {
+		ArrayList<HashMap<String, Object>> list = new ArrayList<>();
+		if (q != null) {
+			for (Request r : q) {
+				list.add(snapshotRequest(r));
+			}
+		}
+		return list;
+	}
+
+	private static void restoreRequestQueue(Queue<Request> queue, List<?> data) {
+		if (queue == null) return;
+		queue.clear();
+		if (data == null) return;
+		for (Object obj : data) {
+			Map<?, ?> rm = (Map<?, ?>) obj;
+			Request r = new Request(
+					toInt(rm.get("origin")),
+					toInt(rm.get("dest")),
+					toInt(rm.get("originRoad")),
+					toInt(rm.get("destRoad")),
+					toInt(rm.get("numPeople")));
+			r.setID(toInt(rm.get("id")));
+			int maxWaitingTime = toInt(rm.get("maxWaitingTime"));
+			if (rm.containsKey("maxWaitingTimeExplicit") && toBool(rm.get("maxWaitingTimeExplicit"))) {
+				r.setMaxWaitingTime(maxWaitingTime);
+			} else {
+				r.setGeneratedMaxWaitingTime(maxWaitingTime);
+			}
+			r.setCurrentWaitingTime(toInt(rm.get("currentWaitingTime")));
+			r.setWillingToShare(toBool(rm.get("willingToShare")));
+			r.setBusRoute(toInt(rm.get("busRouteID")));
+			r.generationTime = toInt(rm.get("generationTime"));
+			r.matchedTime = toInt(rm.get("matchedTime"));
+			r.pickupTime = toInt(rm.get("pickupTime"));
+			r.arriveTIme = toInt(rm.get("arriveTime"));
+
+			// Restore activity plan for requests
+			List<?> planList = (List<?>) rm.get("activityPlan");
+			if (planList != null && !planList.isEmpty()) {
+				LinkedList<Plan> plans = new LinkedList<>();
+				for (Object po : planList) {
+					Map<?, ?> pm = (Map<?, ?>) po;
+					plans.add(new Plan(toInt(pm.get("zoneID")), toInt(pm.get("roadID")),
+							toDouble(pm.get("departureTime"))));
+				}
+				r.clearActivityPlan();
+				r.getActivityPlan().addAll(plans);
+			}
+
+			queue.add(r);
+		}
+	}
+
+	// --- Indexing and type conversion ---
+
+	private static HashMap<Integer, HashMap<String, Object>> mapByID(ArrayList<HashMap<String, Object>> snapshots) {
+		HashMap<Integer, HashMap<String, Object>> stateMap = new HashMap<>();
+		if (snapshots != null) {
+			for (HashMap<String, Object> snap : snapshots) {
+				stateMap.put(toInt(snap.get("id")), snap);
+			}
+		}
+		return stateMap;
+	}
 
 	private static int toInt(Object obj) {
 		if (obj == null) return 0;

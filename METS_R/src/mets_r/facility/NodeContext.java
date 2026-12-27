@@ -5,9 +5,6 @@ import mets_r.ContextCreator;
 /**
  * 
  * Context which holds node objects
- * 
- * @author Zengxiang Lei
- *
  */
 
 public class NodeContext extends FacilityContext<Node> {

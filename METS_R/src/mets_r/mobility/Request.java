@@ -8,8 +8,6 @@ import mets_r.GlobalVariables;
 
 /**
  * Trip request
- * 
- * @author: Zengxiang Lei
  **/
 
 public class Request {

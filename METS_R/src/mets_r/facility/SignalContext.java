@@ -12,9 +12,6 @@ import mets_r.ContextCreator;
 /**
  * 
  * Context which holds signal objects
- * 
- * @author Zengxiang Lei
- *
  */
 
 public class SignalContext extends FacilityContext<Signal> {

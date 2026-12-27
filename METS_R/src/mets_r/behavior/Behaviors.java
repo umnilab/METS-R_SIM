@@ -22,16 +22,16 @@ public final class Behaviors {
 	private Behaviors() {
 	}
 
-	public static CarFollowingBehavior carFollowing = carFollowing(GlobalVariables.CAR_FOLLOWING_MODEL);
-	public static LaneChangingBehavior laneChanging = laneChanging(GlobalVariables.LANE_CHANGING_MODEL);
-	public static RouteChoiceBehavior routeChoice = GlobalVariables.K_SHORTEST_PATH
+	public static final CarFollowingBehavior carFollowing = carFollowing(GlobalVariables.CAR_FOLLOWING_MODEL);
+	public static final LaneChangingBehavior laneChanging = laneChanging(GlobalVariables.LANE_CHANGING_MODEL);
+	public static final RouteChoiceBehavior routeChoice = GlobalVariables.K_SHORTEST_PATH
 			? new LogitPathChoice() : new ShortestPathChoice();
-	public static PassengerBehavior passenger = new LogitPassenger();
-	public static TaxiBehavior taxi = new ZoneBasedTaxi();
-	public static ChargingVehicleBehavior privateCharging = new PrivateCharging();
-	public static ChargingVehicleBehavior taxiCharging = new FleetCharging(ChargingStation.L3);
-	public static ChargingVehicleBehavior busCharging = new FleetCharging(ChargingStation.BUS);
-	public static ChargingStationBehavior chargingStation = new TaperedCharging();
+	public static final PassengerBehavior passenger = new LogitPassenger();
+	public static final TaxiBehavior taxi = new ZoneBasedTaxi();
+	public static final ChargingVehicleBehavior privateCharging = new PrivateCharging();
+	public static final ChargingVehicleBehavior taxiCharging = new FleetCharging(ChargingStation.L3);
+	public static final ChargingVehicleBehavior busCharging = new FleetCharging(ChargingStation.BUS);
+	public static final ChargingStationBehavior chargingStation = new TaperedCharging();
 
 	public static CarFollowingBehavior carFollowing(String name) {
 		return switch (name) {

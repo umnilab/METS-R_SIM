@@ -4,15 +4,6 @@ import java.util.Random;
 
 /**
  * Central location for any useful variables (e.g. filenames).
- * 
- * @author Nick Malleson
- * @author Samiul Hasan (SH)
- * @author Xianyuan Zhan
- * @author Xinwu Qian
- * @author Hemant Gehlot
- * Above are the authors for A-RESCUE 1.0 and 2.0
- * @author Zengxiang Lei
- * @author Jiawei Xue
  */
 
 /*

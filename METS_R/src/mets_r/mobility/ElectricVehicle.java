@@ -12,9 +12,6 @@ import mets_r.facility.Road;
 
 /**
  * Electric vehicles
- * 
- * @author Zengxiang Lei
- *
  */
 
 public class ElectricVehicle extends Vehicle {

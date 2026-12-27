@@ -23,74 +23,32 @@ import mets_r.mobility.ElectricVehicle;
 import mets_r.mobility.Vehicle;
 
 /**
- * Inherit from A-RESCUE
- * Modified by: Zengxiang Lei
+ * A directed road segment with lane occupancy, departure queues and travel time estimates.
+ * The road maintains one vehicle order across lanes. Each lane also maintains its own order.
+ *
+ * <p>Adapted from A-RESCUE by Zengxiang Lei.
  */
-
 public class Road {
-	/* Constants */
-	public final static int Street = 1;
-	public final static int Highway = 2;
-	public final static int Bridge = 3;
-	public final static int Tunnel = 4;
-	public final static int Driveway = 8;
-	public final static int Ramp = 9;
-	public final static int U_Turn = 13;
-	
-	public final static int COSIM = 1;
-	
-	public final static int NONE_OF_THE_ABOVE = -1;
+	// --- Constants ---
 
+	// Road types
+	public static final int Street = 1;
+	public static final int Highway = 2;
+	public static final int Bridge = 3;
+	public static final int Tunnel = 4;
+	public static final int Driveway = 8;
+	public static final int Ramp = 9;
+	public static final int U_Turn = 13;
+
+	public static final int COSIM = 1;
+	public static final int NONE_OF_THE_ABOVE = -1;
+
+	// Speed units and street parking defaults
 	private static final double MPH_TO_METERS_PER_SECOND = 0.44694;
 	private static final double DEFAULT_STREET_PARKING_CAPACITY_PER_METER = 0.115;
 	private static final double DEFAULT_STREET_PARKING_MAX_SPEED_MPS = 30.0 * MPH_TO_METERS_PER_SECOND;
-	
-	/* Private variables */
-	private int ID;
-	private String origID;
-	private int roadType = NONE_OF_THE_ABOVE;
-	private int controlType = NONE_OF_THE_ABOVE;
-	private double length;
-	private ArrayList<Coordinate> coords;
-	
-	// Connection with other facilities
-	private ArrayList<Lane> lanes; // Lanes inside the road
-	private Node upStreamNode;
-	private Node downStreamNode;
-	private ArrayList<Road> upStreamRoads;
-	private ArrayList<Integer> downStreamRoads; // Includes the opposite link in U-turn
-	private int upStreamJunction;
-	private int downStreamJunction;
-	private int neighboringDepartureZone;
-	private int neighboringArrivalZone;
-	private double distToDepartureZone;
-	private double distToArrivalZone;
-	
-	private boolean _canBeOrigin;
-	private boolean _canBeDest;
-	// Physical insertion is an endpoint concern, not a routing-topology concern.
-	// Keep it separate from _canBeOrigin so an unusable spawn shape cannot remove
-	// an otherwise valid road from routes that merely traverse it.
-	private boolean hasUsableDepartureGeometry;
-	
-	// For vehicle movement
-	private int lastUpdateHour; // To find the current hour of the simulation
-	private AtomicInteger nVehicles_; // Number of vehicles currently in the road
-	/* Incremented on every macro-list membership change for sparse link output. */
-	private AtomicInteger vehicleCountStateVersion;
-	private int previousVehicleCountStateVersion;
-	private volatile int parking_capacity; // Maximum parked vehicles; -1 means unlimited
-	private boolean parkingCapacityExplicitlySet;
-	private AtomicInteger parked_num; // Number of vehicles currently parked on this road
-	private volatile boolean parkingStateDirty;
-	private int prevParkingCapacity;
-	private int prevParkedNum;
-	private Vehicle lastVehicle_; // Vehicle stored as a linked list
-	private Vehicle firstVehicle_;
-	private Vehicle prevFirstVehicle; // For parallel computing
-	/* Active native lane changes reserve their target lane in stable vehicle-ID order. */
-	private TreeMap<Integer, TreeMap<Integer, Vehicle>> laneChangeReservations;
-	private volatile boolean nativeReleaseInProgress;
+
+	// Travel time estimator
 	private static final double TRAVEL_TIME_HISTORY_HALF_LIFE_SECONDS = 900.0;
 	private static final double TRAVEL_TIME_PRIOR_SAMPLE_STRENGTH = 3.0;
 	private static final double TRAVEL_TIME_EFFECTIVE_SAMPLE_CAP = 100.0;
@@ -104,19 +62,85 @@ public class Road {
 	private static final double TRAVEL_TIME_MAX_INCREASE_SECONDS_PER_REFRESH = 90.0;
 	private static final double TRAVEL_TIME_MAX_DECREASE_FACTOR_PER_REFRESH = 0.50;
 	private static final double TRAVEL_TIME_MAX_DECREASE_SECONDS_PER_REFRESH = 300.0;
+
+	// Histogram bounds in seconds
 	private static final int TRAVEL_TIME_HISTOGRAM_BUCKETS = 64;
 	private static final double TRAVEL_TIME_HISTOGRAM_MIN_SECONDS = 0.25;
 	private static final double TRAVEL_TIME_HISTOGRAM_MAX_SECONDS = TRAVEL_TIME_MAX_SECONDS;
 	private static final double TRAVEL_TIME_HISTOGRAM_LOG_RANGE = Math.log(
 			TRAVEL_TIME_HISTOGRAM_MAX_SECONDS / TRAVEL_TIME_HISTOGRAM_MIN_SECONDS);
 
-	private volatile double travelTime;
-	private volatile double travelTimeP90;
-	private TreeMap<Integer, ArrayList<Vehicle>> departureVehMap; // Use this class to control the vehicle that entering
-	private ConcurrentLinkedQueue<Vehicle> toAddDepartureVeh; // Tree map is not thread-safe, so use this 
+	// --- Private fields ---
+
+	private int ID;
+	private String origID;
+	private int roadType = NONE_OF_THE_ABOVE;
+	private int controlType = NONE_OF_THE_ABOVE;
+	private double length;
+	private ArrayList<Coordinate> coords;
+
+	// Lanes, network connections and neighboring zones
+	private ArrayList<Lane> lanes; // Lanes inside the road
+	private Node upStreamNode;
+	private Node downStreamNode;
+	private ArrayList<Road> upStreamRoads;
+	private ArrayList<Integer> downStreamRoads; // Includes the opposite link in U-turn
+	private int upStreamJunction;
+	private int downStreamJunction;
+	private int neighboringDepartureZone;
+	private int neighboringArrivalZone;
+	private double distToDepartureZone;
+	private double distToArrivalZone;
+
+	private boolean _canBeOrigin;
+	private boolean _canBeDest;
+
+	// Physical insertion is an endpoint concern, not a routing-topology concern.
+	// Keep it separate from _canBeOrigin so an unusable spawn shape cannot remove
+	// an otherwise valid road from routes that merely traverse it.
+	private boolean hasUsableDepartureGeometry;
+
+	// Road membership and movement
+	private int lastUpdateHour; // To find the current hour of the simulation
+	private AtomicInteger nVehicles_; // Number of vehicles currently in the road
+	private Vehicle lastVehicle_; // Vehicle stored as a linked list
+	private Vehicle firstVehicle_;
+	private Vehicle prevFirstVehicle; // For parallel computing
+
+	/* Incremented on every macro-list membership change for sparse link output. */
+	private AtomicInteger vehicleCountStateVersion;
+	private int previousVehicleCountStateVersion;
+
+	/* Active native lane changes reserve their target lane in stable vehicle-ID order. */
+	private TreeMap<Integer, TreeMap<Integer, Vehicle>> laneChangeReservations;
+	private volatile boolean nativeReleaseInProgress;
+
+	// Accessed only by this road's vehicles during their owning worker's turn.
+	private boolean realizingMovement;
+
+	// Street parking
+	private volatile int parking_capacity; // Maximum parked vehicles; -1 means unlimited
+	private boolean parkingCapacityExplicitlySet;
+	private AtomicInteger parked_num; // Number of vehicles currently parked on this road
+	private volatile boolean parkingStateDirty;
+	private int prevParkingCapacity;
+	private int prevParkedNum;
+
+	// Departure queues and reusable tick buffers
+	private TreeMap<Integer, ArrayList<Vehicle>> departureVehMap; // Vehicles grouped by earliest entry tick.
+	private ConcurrentLinkedQueue<Vehicle> toAddDepartureVeh; // Concurrent arrivals awaiting promotion.
 	private final ArrayList<Vehicle> stepVehicleBuffer = new ArrayList<Vehicle>();
 	private final ArrayList<Vehicle> departureBuffer = new ArrayList<Vehicle>();
+
 	private double speedLimit_; // Speed for travel time estimation
+	private double roundaboutSpeedCap = Double.POSITIVE_INFINITY;
+
+	// Lane access policy used to compute the queued departure times.
+	private long enteringAccessEpoch = Long.MIN_VALUE;
+
+	// Completed traversals and published estimates
+	private volatile double travelTime;
+	private volatile double travelTimeP90;
 	private double travelTimeSum;
 	private double travelTimeSquareSum;
 	private int travelTimeCount;
@@ -127,6 +151,8 @@ public class Road {
 	private float[] pendingTravelTimeHistogram;
 	private int lastTravelTimeSampleTick;
 	private volatile int lastTravelTimeUpdateTick;
+
+	// Confidence and live traffic observations
 	private volatile double travelTimeConfidence;
 	private volatile int liveTravelTimeVehicleCount;
 	private volatile int liveTravelTimeStoppedCount;
@@ -134,26 +160,28 @@ public class Road {
 	private volatile double liveTravelTimeMeanSpeed;
 	private double[] liveTravelTimeProjectionBuffer;
 	private double[] liveTravelTimeBucketBuffer;
+
 	/* Set once when this physical road first enters the estimator refresh set. */
 	private volatile boolean travelTimeEstimatorRegistered;
+
 	private double avgEnergyConsumption;
 	private double energyConsumptionSum;
 	private int energyConsumptionCount;
-	
-	// For parallel computing - AtomicInteger for thread safety since these are
-	// modified by setShadowImpact/clearShadowImpact from parallel road step threads
-	// and read by the METIS partitioner for edge weight computation.
+
+	// Road workers update these counts while the partitioner reads them for edge weights.
 	private AtomicInteger nShadowVehicles;
 	private AtomicInteger nFutureRoutingVehicles;
-	
-	/* Public variables */
-	public double currentEnergy;
-    public double totalEnergy;
-    public int currentFlow;
-    public int totalFlow;
-    public int prevFlow;
 
-	// Road constructor
+	// --- Public fields ---
+
+	public double currentEnergy;
+	public double totalEnergy;
+	public int currentFlow;
+	public int totalFlow;
+	public int prevFlow;
+
+	// --- Construction and identity ---
+
 	public Road(int id) {
 		this.ID = id;
 		this.origID = Integer.toString(id);
@@ -216,34 +244,40 @@ public class Road {
 		this.currentEnergy = 0;
 		this.currentFlow = 0;
 	}
-	
+
 	public Road(int id, double length) {
 		this(id);
 		this.setLength(length);
 	}
 
-	// Get the speed limit
-	private double roundaboutSpeedCap = Double.POSITIVE_INFINITY;
-	public double getRoundaboutSpeedCap() { return roundaboutSpeedCap; }
-	public synchronized void setRoundaboutSpeedCap(double cap) {
-		if (Double.isNaN(cap) || cap <= 0.0) throw new IllegalArgumentException("Roundabout cap must be positive");
-		roundaboutSpeedCap = cap;
-		this.speedLimit_ = Math.min(this.speedLimit_, cap);
-		for (Lane lane : this.lanes) lane.setSpeed(Math.min(lane.getSpeed(), cap));
-		resetTravelTimeEstimator();
+	public int getID() {
+		return ID;
 	}
 
-	public double getSpeedLimit() {
-		return Math.min(this.speedLimit_, roundaboutSpeedCap);
+	public String getOrigID() {
+		return this.origID;
 	}
 
-	/* New step function using node based routing */
-	// @ScheduledMethod(start=1, priority=1, duration=1)
-	// Scheduling step
+	public void setOrigID(String newID) {
+		if (newID == null ? this.origID != null : !newID.equals(this.origID)) {
+			this.origID = newID;
+			markPhysicalTopologyChanged();
+		}
+	}
+
 	public static String label(Road road) {
 		return road == null ? "null" : road.getOrigID() + "(" + road.getID() + ")";
 	}
 
+	@Override
+	public String toString() {
+		return "Agent id: " + this.ID + " type: " + this.roadType;
+	}
+
+	// --- Simulation tick ---
+	// Every road publishes its lane entrances in part 1 before any road starts part 2.
+
+	/** Admit departures, decide lane changes and publish the resulting lane entrances. */
 	public void stepPart1() {
 		if (ContextCreator.getRoadContext().get(this.getID()) != this) return;
 
@@ -388,13 +422,7 @@ public class Road {
 		}
 	}
 
-	// Accessed only by this road's vehicles during their owning worker's turn.
-	private boolean realizingMovement;
-
-	public boolean isRealizingMovement() {
-		return realizingMovement;
-	}
-
+	/** Plan acceleration for the whole road before moving its first vehicle. */
 	public void stepPart2() {
 		if (ContextCreator.getRoadContext().get(this.getID()) != this
 				|| getControlType() == Road.COSIM || firstVehicle_ == null) return;
@@ -446,206 +474,251 @@ public class Road {
 		}
 	}
 
-	/**
-	 * Teleport vehicle for trace-based replay
-	 * 
-	 * This function would not check the collision issue 
-	 * since it is used for synchronize the vehicle information
-	 * from other sources and the "collision" could just be
-	 * caused by the order of vehicle updates.
-	 */
-	public void teleportVehicle(Vehicle veh, Lane lane, double dist) { 
-		if (veh == null) {
-			throw new IllegalArgumentException("Vehicle must not be null");
-		}
-		veh.requireNoPendingRecoveryForPositioning();
-		if (lane == null || lane.getRoad() != this) {
-			throw new IllegalArgumentException("Teleport lane must belong to the target road");
-		}
-		double laneLength = lane.getLength();
-		if (!Double.isFinite(laneLength) || laneLength < 0.0
-				|| !Double.isFinite(dist) || dist < 0.0 || dist > laneLength) {
-			throw new IllegalArgumentException("Teleport distance must be within the target lane");
-		}
-		if (lane.getCoords() == null || lane.getCoords().size() < 2) {
-			throw new IllegalArgumentException("Teleport lane must have usable geometry");
-		}
-		if (veh.getLane() != null) {
-			throw new IllegalStateException("Vehicle must be detached from its lane before teleporting");
-		}
-		if (veh.getRoad() != this) {
-			veh.appendToRoadForTeleport(this);
-		}
-		
-		// Move veh to the x and y location
-		veh.teleportToLane(lane, dist);
-		// A trace-replay teleport is discontinuous, so visualization must not
-		// interpolate from the vehicle's pre-teleport position.
-		veh.syncPreviousEpochCoord();
-		
-		// Insert the veh to the proper macroList loc, find the macroleading and trailing veh
-		veh.advanceInMacroList();
-		// Trace replay may also move a vehicle backward (larger distance to the
-		// downstream junction). advanceInMacroList only repairs forward moves.
-		veh.retreatInMacroList();
+	public boolean isRealizingMovement() {
+		return realizingMovement;
 	}
 
-	@Override
-	public String toString() {
-		return "Agent id: " + this.ID + " type: " + this.roadType;
-	}
-	
-	public int getID() {
-		return ID;
-	}
-	
-	public Coordinate getStartCoord() {
-		Coordinate first_coord = this.coords.get(0);
-		return new Coordinate(first_coord.x, first_coord.y,
-				Double.isNaN(first_coord.z) ? 0.0 : first_coord.z);
-	}
-	
-	public Coordinate getEndCoord() {
-		Coordinate last_coord = this.coords.get(this.coords.size()-1);
-		return new Coordinate(last_coord.x, last_coord.y,
-				Double.isNaN(last_coord.z) ? 0.0 : last_coord.z);
-	}
-	
-	public void setCoords(Coordinate[] coordinates) {
-		this.coords = new ArrayList<Coordinate>(Arrays.asList(coordinates));
-	}
-	
-	public void setCoords(ArrayList<Coordinate> coordinates) {
-		this.coords = coordinates;
-	}
+	// --- Departure queues ---
+	// Workers enqueue arrivals concurrently. The road orders them by entry tick and then by vehicle ID within each incoming batch.
 
-	
-	public ArrayList<Coordinate> getCoords() {
-		// Deep copy to avoid being modified somewhere
-		ArrayList<Coordinate> res = new ArrayList<Coordinate>();
-		for(Coordinate coord: this.coords) {
-			Coordinate coord2 = new Coordinate();
-			coord2.x = coord.x;
-			coord2.y = coord.y;
-			coord2.z = coord.z;
-			res.add(coord2);
-		}
-		return res;
-	}
-
-	public void sortLanes() {
-		Collections.sort(this.lanes, new LaneComparator());
-		for (int i = 0; i < this.lanes.size(); i++) this.lanes.get(i).bindReference(this, i);
-	}
-
-	public Node getUpStreamNode() {
-		return upStreamNode;
-	}
-	
-	public void setUpStreamNode(Node node) {
-		if (this.upStreamNode != node) {
-			this.upStreamNode = node;
-			markPhysicalTopologyChanged();
-		}
-	}
-	
-	public Node getDownStreamNode() {
-		return downStreamNode;
-	}
-	
-	public void setDownStreamNode(Node node) {
-		if (this.downStreamNode != node) {
-			this.downStreamNode = node;
-			markPhysicalTopologyChanged();
-		}
-	}
-	
-	public synchronized void setLength(double length) {
-		// A malformed imported / dynamically assigned length must not poison every
-		// downstream speed and routing calculation. Zero remains a valid connector
-		// length; only negative and non-finite values are normalized.
-		this.length = Double.isFinite(length) && length >= 0.0 ? length : 0.0;
-		this.resetTravelTimeEstimator();
-		this.refreshDefaultParkingCapacity();
-		markPhysicalTopologyChanged();
-	}
-
-	public double getLength() {
-		if (this.length <= 0 && this.lanes.size() > 0){ // no length is provided
-		    for(Lane lane: this.lanes) {
-		    	this.length += lane.getLength();
-		    }
-		    this.length /= this.lanes.size();
-		}
-		this.refreshDefaultParkingCapacity();
-		return this.length;
-	}
-
-	public void addDownStreamRoad(int dsRoad) {
-		if (!this.downStreamRoads.contains(dsRoad)) {
-			this.downStreamRoads.add(dsRoad);
-			markPhysicalTopologyChanged();
+	public void addVehicleToPendingQueue(Vehicle v) {
+		if (v != null) {
+			synchronized (v) {
+				if (v.hasPendingRecovery() && v.getRecoveryRoad() != this) {
+					v.getRecoveryRoad().addVehicleToPendingQueue(v);
+					return;
+				}
+				RoadContext roadContext = ContextCreator.getRoadContext();
+				if (v.isOnRoad()) {
+					// An active vehicle can never own an entering-queue slot.
+					roadContext.removeVehicleFromEnteringQueues(v);
+					this.removeVehicleFromEnteringQueue(v);
+					return;
+				}
+				if (this.hasOneCurrentEnteringQueueOccurrence(v)
+						&& roadContext.isOnlyEnteringVehicleRegistered(this, v)) {
+					// Repeated departure/recovery requests for the same road are
+					// idempotent and must not move the vehicle to the back of the queue.
+					roadContext.markRoadActive(this);
+					return;
+				}
+				// Queue ownership is unique per vehicle. Remove the prior indexed
+				// owner (or a duplicate on this road) before publishing the new one.
+				if (roadContext.hasEnteringVehicleRegistration(v)) {
+					roadContext.removeVehicleFromEnteringQueues(v);
+				} else {
+					this.removeVehicleFromEnteringQueue(v);
+				}
+				// A concurrent admission may have won before this enqueue acquired
+				// the vehicle monitor. Do not create a stale entry for an on-road
+				// vehicle.
+				if (v.isOnRoad()) return;
+				this.toAddDepartureVeh.add(v);
+				roadContext.registerEnteringVehicle(this, v);
+				roadContext.markRoadActive(this);
+			}
 		}
 	}
 
-	public void removeDownStreamRoad(int dsRoad) {
-		if (this.downStreamRoads.remove(Integer.valueOf(dsRoad))) {
-			markPhysicalTopologyChanged();
+	public synchronized void addVehicleToDepartureMap() {
+		refreshAccessDepartureTimes();
+		if (this.toAddDepartureVeh.isEmpty()) {
+			return;
+		}
+		ArrayList<Vehicle> pending = this.departureBuffer;
+		pending.clear();
+		for (Vehicle v = this.toAddDepartureVeh.poll(); v != null; v = this.toAddDepartureVeh.poll()) {
+			pending.add(v);
+		}
+		pending.sort((a, b) -> Integer.compare(a.getID(), b.getID()));
+		for (Vehicle v : pending) {
+			int departuretime_ = v.getEarliestEntryTick();
+			if (!this.departureVehMap.containsKey(departuretime_)) {
+				ArrayList<Vehicle> temporalList = new ArrayList<Vehicle>();
+				temporalList.add(v);
+				this.departureVehMap.put(departuretime_, temporalList);
+			} else {
+				this.departureVehMap.get(departuretime_).add(v);
+			}
+		}
+		pending.clear();
+	}
+
+	/** Refresh only at a policy boundary, so denied vehicles cannot hide eligible departures. */
+	public synchronized void refreshAccessDepartureTimes() {
+		long epoch = LaneAccessControl.getEpoch();
+		if (enteringAccessEpoch == epoch) return;
+		enteringAccessEpoch = epoch;
+		if (this.departureVehMap.isEmpty()) return;
+		ArrayList<Vehicle> queued = new ArrayList<Vehicle>();
+		for (ArrayList<Vehicle> group : this.departureVehMap.values()) queued.addAll(group);
+		this.departureVehMap.clear();
+		for (Vehicle vehicle : queued) {
+			int ready = vehicle.getEarliestEntryTick();
+			this.departureVehMap.computeIfAbsent(ready, ignored -> new ArrayList<Vehicle>()).add(vehicle);
 		}
 	}
-	
-	public void addUpStreamRoad(Road usRoad, int priority) { // priority: 0 - straight, 1 - right turn, 2 - left turn
-		if (!this.upStreamRoads.contains(usRoad)) {
-			this.upStreamRoads.add(Math.min(this.upStreamRoads.size(), priority), usRoad);
+
+	public synchronized Vehicle departureVehicleQueueHead() {
+		refreshAccessDepartureTimes();
+		while (!this.departureVehMap.isEmpty()) {
+			int firstDeparture_ = this.departureVehMap.firstKey();
+			ArrayList<Vehicle> queue = this.departureVehMap.get(firstDeparture_);
+			if (queue != null && !queue.isEmpty()) {
+				return queue.get(0);
+			}
+			this.departureVehMap.remove(firstDeparture_);
+		}
+		return null;
+	}
+
+	/** Remove all local pending entries for this vehicle. */
+	public synchronized void removeVehicleFromNewQueue(int departureTime, Vehicle v) {
+		// Departure time can change after an entry was queued. Remove every local
+		// occurrence instead of trusting a possibly stale TreeMap key.
+		this.removeVehicleFromEnteringQueue(v);
+	}
+
+	public synchronized boolean removeVehicleFromEnteringQueue(Vehicle v) {
+		if (v == null) return false;
+		boolean removed = false;
+		for (Vehicle queued : new ArrayList<Vehicle>(this.toAddDepartureVeh)) {
+			if (!sameEnteringVehicle(queued, v)) continue;
+			while (this.toAddDepartureVeh.remove(queued)) {
+				removed = true;
+			}
+		}
+		ArrayList<Integer> emptyDepartureTimes = new ArrayList<Integer>();
+		for (Map.Entry<Integer, ArrayList<Vehicle>> entry : this.departureVehMap.entrySet()) {
+			Iterator<Vehicle> iterator = entry.getValue().iterator();
+			while (iterator.hasNext()) {
+				if (sameEnteringVehicle(iterator.next(), v)) {
+					iterator.remove();
+					removed = true;
+				}
+			}
+			if (entry.getValue().isEmpty()) {
+				emptyDepartureTimes.add(entry.getKey());
+			}
+		}
+		for (Integer departureTime : emptyDepartureTimes) {
+			this.departureVehMap.remove(departureTime);
+		}
+		if (removed || !containsVehicleInEnteringQueue(v)) {
+			ContextCreator.getRoadContext().unregisterEnteringVehicle(this, v);
+		}
+		return removed;
+	}
+
+	private synchronized int enteringQueueOccurrenceCount(Vehicle v) {
+		if (v == null) return 0;
+		int occurrences = 0;
+		for (Vehicle queued : this.toAddDepartureVeh) {
+			if (sameEnteringVehicle(queued, v)) occurrences++;
+		}
+		for (ArrayList<Vehicle> queue : this.departureVehMap.values()) {
+			if (queue == null) continue;
+			for (Vehicle queued : queue) {
+				if (sameEnteringVehicle(queued, v)) occurrences++;
+			}
+		}
+		return occurrences;
+	}
+
+	private synchronized boolean hasOneCurrentEnteringQueueOccurrence(Vehicle v) {
+		if (v == null) return false;
+		int occurrences = 0;
+		boolean currentPlacement = false;
+		for (Vehicle queued : this.toAddDepartureVeh) {
+			if (sameEnteringVehicle(queued, v)) {
+				occurrences++;
+				// Pending entries are keyed from the latest departure time when
+				// addVehicleToDepartureMap() promotes them.
+				currentPlacement = true;
+			}
+		}
+		for (Map.Entry<Integer, ArrayList<Vehicle>> entry : this.departureVehMap.entrySet()) {
+			for (Vehicle queued : entry.getValue()) {
+				if (sameEnteringVehicle(queued, v)) {
+					occurrences++;
+					currentPlacement = entry.getKey().intValue() == v.getEarliestEntryTick();
+				}
+			}
+		}
+		return occurrences == 1 && currentPlacement;
+	}
+
+	private synchronized boolean containsVehicleInEnteringQueue(Vehicle v) {
+		return enteringQueueOccurrenceCount(v) > 0;
+	}
+
+	private static boolean sameEnteringVehicle(Vehicle first, Vehicle second) {
+		return first == second || (first != null && second != null
+				&& first.getID() == second.getID());
+	}
+
+	private void unregisterEnteringQueueMemberships() {
+		for (Vehicle v : getEnteringVehicleQueueSnapshot()) {
+			ContextCreator.getRoadContext().unregisterEnteringVehicle(this, v);
 		}
 	}
 
-	public void removeUpStreamRoad(Road usRoad) {
-		this.upStreamRoads.remove(usRoad);
-	}
-
-	public ArrayList<Integer> getDownStreamRoads() {
-		return this.downStreamRoads;
-	}
-	
-	public ArrayList<String> getDownStreamRoadOrigIDs() {
-		ArrayList<String> res = new ArrayList<String>();
-		for(int rid: this.downStreamRoads) {
-			res.add(ContextCreator.getRoadContext().get(rid).getOrigID());
+	public synchronized int getPendingDepartureVehicleNum() {
+		int count = this.toAddDepartureVeh.size();
+		for (ArrayList<Vehicle> queue : this.departureVehMap.values()) {
+			if (queue != null) {
+				count += queue.size();
+			}
 		}
-		return res;
-	}
-	
-	public boolean canBeOrigin() {
-		return this._canBeOrigin;
-	}
-	
-	public boolean canBeDest(){
-		return this._canBeDest;
+		return count;
 	}
 
-	/** A physical road that can host the start of a vehicle trip. */
-	public boolean canBeTripOrigin() {
-		return !(this instanceof ConnectorRoad) && this._canBeOrigin
-				&& this.hasUsableDepartureGeometry;
+	public synchronized List<Vehicle> getEnteringVehicleQueueSnapshot() {
+		refreshAccessDepartureTimes();
+		LinkedHashMap<Integer, Vehicle> uniqueVehicles = new LinkedHashMap<Integer, Vehicle>();
+		for (ArrayList<Vehicle> queue : this.departureVehMap.values()) {
+			for (Vehicle vehicle : queue) {
+				if (vehicle != null && !vehicle.isOnRoad()
+						&& !uniqueVehicles.containsKey(vehicle.getID())) {
+					uniqueVehicles.put(vehicle.getID(), vehicle);
+				}
+			}
+		}
+		ArrayList<Vehicle> pending = new ArrayList<Vehicle>(this.toAddDepartureVeh);
+		pending.sort((a, b) -> {
+			int departCompare = Integer.compare(a.getEarliestEntryTick(), b.getEarliestEntryTick());
+			return departCompare != 0 ? departCompare : Integer.compare(a.getID(), b.getID());
+		});
+		for (Vehicle vehicle : pending) {
+			if (vehicle != null && !vehicle.isOnRoad()
+					&& !uniqueVehicles.containsKey(vehicle.getID())) {
+				uniqueVehicles.put(vehicle.getID(), vehicle);
+			}
+		}
+		return new ArrayList<Vehicle>(uniqueVehicles.values());
 	}
 
-	/** A physical road that can host the end of a vehicle trip. */
-	public boolean canBeTripDestination() {
-		return !(this instanceof ConnectorRoad) && this._canBeDest;
-	}
-	
-	public void setCanBeOrigin(Boolean b) {
-		this._canBeOrigin = b;
-	}
-	
-	public void setCanBeDest(Boolean b) {
-		this._canBeDest = b;
+	public synchronized void restoreEnteringVehicleQueue(List<Vehicle> vehicles) {
+		unregisterEnteringQueueMemberships();
+		this.departureVehMap.clear();
+		this.toAddDepartureVeh.clear();
+		this.laneChangeReservations.clear();
+		if (vehicles == null) return;
+		Set<Integer> restoredVehicleIDs = new HashSet<Integer>();
+		for (Vehicle v : vehicles) {
+			if (v == null || v.isOnRoad() || !restoredVehicleIDs.add(v.getID())) continue;
+			int departureTime = v.getEarliestEntryTick();
+			ArrayList<Vehicle> queue = this.departureVehMap.get(departureTime);
+			if (queue == null) {
+				queue = new ArrayList<Vehicle>();
+				this.departureVehMap.put(departureTime, queue);
+			}
+			queue.add(v);
+			ContextCreator.getRoadContext().registerEnteringVehicle(this, v);
+		}
 	}
 
-	public void setHasUsableDepartureGeometry(boolean usable) {
-		this.hasUsableDepartureGeometry = usable;
-	}
+	// --- Vehicle membership and trace replay ---
 
 	public void changeNumberOfVehicles(int nVeh) {
 		int vehicleCount = this.nVehicles_.addAndGet(nVeh);
@@ -678,10 +751,65 @@ public class Road {
 	public Vehicle firstVehicle() {
 		return firstVehicle_;
 	}
-	
+
 	public Vehicle lastVehicle() {
 		return lastVehicle_;
 	}
+
+	public int getVehicleNum() {
+		return this.nVehicles_.get();
+	}
+
+	public boolean hasActiveVehicles() {
+		if (this.nVehicles_.get() > 0 || this.firstVehicle_ != null || this.lastVehicle_ != null
+				|| !this.departureVehMap.isEmpty() || !this.toAddDepartureVeh.isEmpty()) {
+			return true;
+		}
+		for (Lane lane : this.lanes) {
+			if (lane.nVehicles() > 0) return true;
+		}
+		return false;
+	}
+
+	/** Replay a measured position without collision checks. Observations can arrive out of vehicle order. */
+	public void teleportVehicle(Vehicle veh, Lane lane, double dist) {
+		if (veh == null) {
+			throw new IllegalArgumentException("Vehicle must not be null");
+		}
+		veh.requireNoPendingRecoveryForPositioning();
+		if (lane == null || lane.getRoad() != this) {
+			throw new IllegalArgumentException("Teleport lane must belong to the target road");
+		}
+		double laneLength = lane.getLength();
+		if (!Double.isFinite(laneLength) || laneLength < 0.0
+				|| !Double.isFinite(dist) || dist < 0.0 || dist > laneLength) {
+			throw new IllegalArgumentException("Teleport distance must be within the target lane");
+		}
+		if (lane.getCoords() == null || lane.getCoords().size() < 2) {
+			throw new IllegalArgumentException("Teleport lane must have usable geometry");
+		}
+		if (veh.getLane() != null) {
+			throw new IllegalStateException("Vehicle must be detached from its lane before teleporting");
+		}
+		if (veh.getRoad() != this) {
+			veh.appendToRoadForTeleport(this);
+		}
+
+		// Move veh to the x and y location
+		veh.teleportToLane(lane, dist);
+		// A trace-replay teleport is discontinuous, so visualization must not
+		// interpolate from the vehicle's pre-teleport position.
+		veh.syncPreviousEpochCoord();
+
+		// Insert the veh to the proper macroList loc, find the macroleading and trailing veh
+		veh.advanceInMacroList();
+		// Trace replay may also move a vehicle backward (larger distance to the
+		// downstream junction). advanceInMacroList only repairs forward moves.
+		veh.retreatInMacroList();
+	}
+
+	// --- Lane change reservations ---
+	// A maneuver occupies both lanes until the vehicle leaves its source lane.
 
 	/** Publish an active native lane change without changing lane-list membership. */
 	public synchronized boolean registerLaneChangeReservation(Lane targetLane, Vehicle vehicle) {
@@ -786,33 +914,253 @@ public class Road {
 		return new ArrayList<Vehicle>(vehiclesByID.values());
 	}
 
+	// --- Co-simulation handover ---
+	// When native control resumes, project external poses onto lanes before rebuilding vehicle order.
+
+	public int getControlType() {
+		return controlType;
+	}
+
+	public void setControlType(int controlType) {
+		boolean releasingCoSimControl;
+		synchronized (this) {
+			releasingCoSimControl = this.controlType == Road.COSIM && controlType != Road.COSIM;
+			if (!releasingCoSimControl) {
+				if (this.controlType != Road.COSIM && controlType == Road.COSIM) {
+					ArrayList<Vehicle> activeLaneChanges = this.activeLaneChangeVehicles();
+					for (Vehicle vehicle : activeLaneChanges) {
+						if (vehicle != null) vehicle.cancelLaneChangeForRoadLifecycle();
+					}
+					this.laneChangeReservations.clear();
+				}
+				this.controlType = controlType;
+				return;
+			}
+			if (this.nativeReleaseInProgress) return;
+			this.nativeReleaseInProgress = true;
+		}
+		try {
+		if (!releasingCoSimControl) {
+			this.controlType = controlType;
+			return;
+		}
+		if (this.getVehicleNum() == 0) {
+			this.laneChangeReservations.clear();
+			this.controlType = controlType;
+			return;
+		}
+
+		ArrayList<Vehicle> vehicles = new ArrayList<Vehicle>();
+		Vehicle current = this.firstVehicle();
+		while (current != null) {
+			vehicles.add(current);
+			current = current.macroTrailing();
+		}
+		if (vehicles.isEmpty()) {
+			ContextCreator.logger.error("Cannot release COSIM road " + this.ID
+					+ ": macro count is nonzero but its vehicle list is empty");
+			return;
+		}
+
+		ArrayList<Vehicle> vehiclesToAdapt = new ArrayList<Vehicle>();
+		for (Vehicle vehicle : vehicles) {
+			if (!this.occupiesIncidentConnector(vehicle)) {
+				vehiclesToAdapt.add(vehicle);
+			}
+		}
+
+		List<NativeReleasePlacement> placements =
+				this.planNativeReleasePlacements(vehiclesToAdapt);
+		if (placements == null) {
+			ContextCreator.logger.warn("Keeping road " + this.ID
+					+ " under COSIM control because no valid native lane projection exists");
+			return;
+		}
+
+		// Connector occupants retain their connector representation. Physical-road
+		// occupants are mapped independently to their direct lane projections; no
+		// collision-free interval packing is attempted during hand-back.
+		for (NativeReleasePlacement placement : placements) {
+			placement.vehicle.removeFromCurrentLane();
+		}
+		boolean overlapWarningRaised = false;
+		for (NativeReleasePlacement placement : placements) {
+			placement.vehicle.teleportToLane(placement.lane, placement.distance);
+			boolean placed = placement.vehicle.getLane() == placement.lane;
+			if (!placed) {
+				throw new IllegalStateException("Preplanned native placement failed for vehicle "
+						+ placement.vehicle.getID() + " on road " + this.ID);
+			}
+			// Releasing external control may snap a pose backward or laterally. Treat
+			// that placement as a discontinuity so the next trajectory snapshot does
+			// not interpolate a false high-speed sweep from the last external pose.
+			placement.vehicle.syncPreviousEpochCoord();
+			if (!overlapWarningRaised) {
+				double end = placement.distance
+						+ Math.max(0.0, placement.vehicle.length());
+				Vehicle other = placement.vehicle.leading();
+				if (other != null) {
+					double otherStart = other.getDistanceToNextJunction();
+					double otherEnd = otherStart + Math.max(0.0, other.length());
+					if (placement.distance >= otherEnd - 0.001
+							|| otherStart >= end - 0.001) other = null;
+				}
+				if (other == null) {
+					other = placement.vehicle.trailing();
+					if (other != null) {
+						double otherStart = other.getDistanceToNextJunction();
+						double otherEnd = otherStart + Math.max(0.0, other.length());
+						if (placement.distance >= otherEnd - 0.001
+								|| otherStart >= end - 0.001) other = null;
+					}
+				}
+				if (other != null) {
+					ContextCreator.logger.warn("OVERLAP:" + placement.vehicle.getID()
+							+ "," + other.getID() + "@" + placement.lane.getID());
+					overlapWarningRaised = true;
+				}
+			}
+		}
+
+		Collections.sort(vehicles, (a, b) -> {
+			int byDistance = Double.compare(a.getDistanceToNextJunction(), b.getDistanceToNextJunction());
+			return byDistance != 0 ? byDistance : Integer.compare(a.getID(), b.getID());
+		});
+		for (Vehicle vehicle : vehicles) {
+			vehicle.macroLeading(null);
+			vehicle.macroTrailing(null);
+		}
+		this.firstVehicle(vehicles.get(0));
+		for (int i = 1; i < vehicles.size(); i++) {
+			Vehicle leading = vehicles.get(i - 1);
+			Vehicle trailing = vehicles.get(i);
+			leading.macroTrailing(trailing);
+			trailing.macroLeading(leading);
+		}
+		this.lastVehicle(vehicles.get(vehicles.size() - 1));
+		synchronized (this) {
+			this.controlType = controlType;
+		}
+		} finally {
+			synchronized (this) {
+				this.nativeReleaseInProgress = false;
+			}
+		}
+	}
+
+	/** Set connector ownership without physical-road hand-back projection. */
+	protected synchronized void setControlTypeDirect(int controlType) {
+		this.controlType = controlType;
+	}
+
 	public boolean isNativeReleaseInProgress() {
 		return this.nativeReleaseInProgress;
 	}
 
-	/* Number of vehicles on the road */
-	public int getVehicleNum() {
-		return this.nVehicles_.get();
+	private boolean occupiesIncidentConnector(Vehicle vehicle) {
+		if (vehicle == null) return false;
+		ConnectorRoad connector = vehicle.getCurrentConnector();
+		if (connector == null) return false;
+		return connector.getSourceRoad() == this || connector.getTargetRoad() == this;
 	}
 
-	public synchronized int getPendingDepartureVehicleNum() {
-		int count = this.toAddDepartureVeh.size();
-		for (ArrayList<Vehicle> queue : this.departureVehMap.values()) {
-			if (queue != null) {
-				count += queue.size();
+	private List<NativeReleasePlacement> planNativeReleasePlacements(List<Vehicle> vehicles) {
+		ArrayList<NativeReleasePlacement> result = new ArrayList<NativeReleasePlacement>();
+		for (Vehicle vehicle : vehicles) {
+				NativeReleaseProjection best = null;
+				for (Lane lane : this.lanes) {
+					NativeReleaseProjection candidate =
+							this.projectForNativeRelease(vehicle, lane);
+					if (candidate != null && (best == null
+							|| candidate.perpendicularDistance < best.perpendicularDistance
+							|| (candidate.perpendicularDistance == best.perpendicularDistance
+									&& candidate.lane.getID() < best.lane.getID()))) {
+						best = candidate;
+					}
+				}
+				if (best == null) return null;
+				result.add(new NativeReleasePlacement(
+						vehicle, best.lane, best.distance));
+		}
+		return result;
+	}
+
+	private NativeReleaseProjection projectForNativeRelease(Vehicle vehicle, Lane lane) {
+		if (lane == null || lane.getRoad() != this) return null;
+		ArrayList<Coordinate> coordinates = lane.getCoords();
+		if (coordinates == null || coordinates.isEmpty()) return null;
+		Coordinate pose = vehicle.getCurrentCoord();
+		double bestPerpendicular = Double.POSITIVE_INFINITY;
+		double bestDistance = Double.NaN;
+		double distanceFromEnd = 0.0;
+		for (int i = coordinates.size() - 1; i > 0; i--) {
+			Coordinate downstream = coordinates.get(i);
+			Coordinate upstream = coordinates.get(i - 1);
+			double segmentLength = ContextCreator.getCityContext().getDistance(downstream, upstream);
+			if (!Double.isFinite(segmentLength) || segmentLength < 0.0) segmentLength = 0.0;
+			double dx = upstream.x - downstream.x;
+			double dy = upstream.y - downstream.y;
+			double lengthSquared = dx * dx + dy * dy;
+			if (lengthSquared > 0.0 && segmentLength > 0.0) {
+				double parameter = ((pose.x - downstream.x) * dx + (pose.y - downstream.y) * dy)
+						/ lengthSquared;
+				if (parameter >= 0.0 && parameter <= 1.0) {
+					Coordinate projected = new Coordinate(downstream.x + parameter * dx,
+							downstream.y + parameter * dy);
+					double perpendicular = ContextCreator.getCityContext().getDistance(pose, projected);
+					if (Double.isFinite(perpendicular) && perpendicular < bestPerpendicular) {
+						bestPerpendicular = perpendicular;
+						bestDistance = distanceFromEnd + parameter * segmentLength;
+					}
+				}
+			}
+			distanceFromEnd += segmentLength;
+		}
+		if (!Double.isFinite(bestDistance)) {
+			double toEnd = ContextCreator.getCityContext().getDistance(pose,
+					coordinates.get(coordinates.size() - 1));
+			double toStart = ContextCreator.getCityContext().getDistance(pose, coordinates.get(0));
+			if (toEnd <= toStart) {
+				bestPerpendicular = toEnd;
+				bestDistance = 0.0;
+			} else {
+				bestPerpendicular = toStart;
+				bestDistance = Double.isFinite(lane.getGeometricLength())
+						? lane.getGeometricLength()
+						: lane.toGeometricDistance(lane.getLength());
 			}
 		}
-		return count;
+		if (!Double.isFinite(bestPerpendicular) || !Double.isFinite(bestDistance)) return null;
+		bestDistance = lane.toLogicalDistance(bestDistance);
+		return new NativeReleaseProjection(lane,
+				Math.max(0.0, Math.min(lane.getLength(), bestDistance)), bestPerpendicular);
 	}
 
-	public int getStepLoadWeight() {
-		long weight = 1L
-				+ (long) this.getVehicleNum() * Math.max(1, GlobalVariables.PART_ALPHA)
-				+ (long) this.getPendingDepartureVehicleNum() * Math.max(1, GlobalVariables.PART_ALPHA)
-				+ (long) this.getShadowVehicleNum() * Math.max(1, GlobalVariables.PART_BETA)
-				+ (long) this.getFutureRoutingVehNum() * Math.max(1, GlobalVariables.PART_GAMMA);
-		return weight >= Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) weight;
+	private static final class NativeReleaseProjection {
+		final Lane lane;
+		final double distance;
+		final double perpendicularDistance;
+
+		NativeReleaseProjection(Lane lane, double distance, double perpendicularDistance) {
+			this.lane = lane;
+			this.distance = distance;
+			this.perpendicularDistance = perpendicularDistance;
+		}
 	}
+
+	private static final class NativeReleasePlacement {
+		final Vehicle vehicle;
+		final Lane lane;
+		final double distance;
+
+		NativeReleasePlacement(Vehicle vehicle, Lane lane, double distance) {
+			this.vehicle = vehicle;
+			this.lane = lane;
+			this.distance = distance;
+		}
+	}
+
+	// --- Street parking ---
 
 	public int getParkingCapacity() {
 		return this.parking_capacity;
@@ -884,129 +1232,367 @@ public class Road {
 		}
 	}
 
-	public boolean hasActiveVehicles() {
-		if (this.nVehicles_.get() > 0 || this.firstVehicle_ != null || this.lastVehicle_ != null
-				|| !this.departureVehMap.isEmpty() || !this.toAddDepartureVeh.isEmpty()) {
-			return true;
-		}
-		for (Lane lane : this.lanes) {
-			if (lane.nVehicles() > 0) return true;
-		}
-		return false;
+	// --- Geometry, road type and speed limits ---
+
+	public Coordinate getStartCoord() {
+		Coordinate first_coord = this.coords.get(0);
+		return new Coordinate(first_coord.x, first_coord.y,
+				Double.isNaN(first_coord.z) ? 0.0 : first_coord.z);
 	}
 
-	public void restoreRuntimeState(double restoredTravelTime, double restoredSpeedLimit,
-			double restoredCurrentEnergy, double restoredTotalEnergy, int restoredCurrentFlow,
-			int restoredTotalFlow, int restoredPrevFlow, int restoredControlType,
-			int restoredParkingCapacity, int restoredParkedNum,
-			int restoredBackgroundSpeedHour) {
-		unregisterEnteringQueueMemberships();
-		this.lastUpdateHour = restoredBackgroundSpeedHour;
-		this.nVehicles_.set(0);
-		this.firstVehicle_ = null;
-		this.lastVehicle_ = null;
-		this.prevFirstVehicle = null;
-		this.departureVehMap.clear();
-		this.toAddDepartureVeh.clear();
-		double currentSpeedLimit = Double.isFinite(this.speedLimit_)
-				&& this.speedLimit_ >= 0.0 ? this.speedLimit_ : 0.0;
-		this.speedLimit_ = Double.isFinite(restoredSpeedLimit)
-				&& restoredSpeedLimit >= 0.0 ? restoredSpeedLimit : currentSpeedLimit;
+	public Coordinate getEndCoord() {
+		Coordinate last_coord = this.coords.get(this.coords.size()-1);
+		return new Coordinate(last_coord.x, last_coord.y,
+				Double.isNaN(last_coord.z) ? 0.0 : last_coord.z);
+	}
+
+	public void setCoords(Coordinate[] coordinates) {
+		this.coords = new ArrayList<Coordinate>(Arrays.asList(coordinates));
+	}
+
+	public void setCoords(ArrayList<Coordinate> coordinates) {
+		this.coords = coordinates;
+	}
+
+	public ArrayList<Coordinate> getCoords() {
+		// Deep copy to avoid being modified somewhere
+		ArrayList<Coordinate> res = new ArrayList<Coordinate>();
+		for(Coordinate coord: this.coords) {
+			Coordinate coord2 = new Coordinate();
+			coord2.x = coord.x;
+			coord2.y = coord.y;
+			coord2.z = coord.z;
+			res.add(coord2);
+		}
+		return res;
+	}
+
+	public synchronized void setLength(double length) {
+		// A malformed imported / dynamically assigned length must not poison every
+		// downstream speed and routing calculation. Zero remains a valid connector
+		// length; only negative and non-finite values are normalized.
+		this.length = Double.isFinite(length) && length >= 0.0 ? length : 0.0;
+		this.resetTravelTimeEstimator();
+		this.refreshDefaultParkingCapacity();
+		markPhysicalTopologyChanged();
+	}
+
+	public double getLength() {
+		if (this.length <= 0 && this.lanes.size() > 0){ // no length is provided
+		    for(Lane lane: this.lanes) {
+				this.length += lane.getLength();
+		    }
+		    this.length /= this.lanes.size();
+		}
+		this.refreshDefaultParkingCapacity();
+		return this.length;
+	}
+
+	public int getRoadType() {
+		return roadType;
+	}
+
+	public void setRoadType(int roadType) {
+		// update speed limit
+		switch(roadType) {
+			case Road.Street:
+				this.speedLimit_ = GlobalVariables.STREET_SPEED * 0.44694;
+				break;
+			case Road.Highway:
+				this.speedLimit_ = GlobalVariables.HIGHWAY_SPEED * 0.44694;
+				break;
+			case Road.Bridge:
+				this.speedLimit_ = GlobalVariables.BRIDGE_SPEED * 0.44694;
+				break;
+			case Road.Tunnel:
+				this.speedLimit_ = GlobalVariables.TUNNEL_SPEED * 0.44694;
+				break;
+			case Road.Driveway:
+				this.speedLimit_ = GlobalVariables.DRIVEWAY_SPEED * 0.44694;
+				break;
+			case Road.Ramp:
+				this.speedLimit_ = GlobalVariables.RAMP_SPEED * 0.44694;
+				break;
+			case Road.U_Turn:
+				this.speedLimit_ = GlobalVariables.UTURN_SPEED * 0.44694;
+				break;
+			default:
+				this.speedLimit_ = GlobalVariables.STREET_SPEED * 0.44694;
+				break;
+		}
+		this.roadType = roadType;
 		this.speedLimit_ = Math.min(this.speedLimit_, this.roundaboutSpeedCap);
-		double restoredFreeFlow = freeFlowTravelTime();
-		double safeRestoredTravelTime = Double.isFinite(restoredTravelTime)
-				&& restoredTravelTime >= 0.0 ? restoredTravelTime : restoredFreeFlow;
-		this.travelTime = safeRestoredTravelTime;
-		this.travelTimeP90 = safeRestoredTravelTime;
-		this.travelTimeSum = 0.0;
-		this.travelTimeSquareSum = 0.0;
-		this.travelTimeCount = 0;
-		this.completedTravelTimeMean = safeRestoredTravelTime;
-		this.completedTravelTimeVariance = 0.0;
-		this.effectiveTravelTimeSampleCount = 0.0;
-		this.completedTravelTimeHistogram = null;
-		this.pendingTravelTimeHistogram = null;
-		this.lastTravelTimeSampleTick = -1;
-		this.lastTravelTimeUpdateTick = ContextCreator.getCurrentTick();
-		this.travelTimeConfidence = TRAVEL_TIME_PRIOR_CONFIDENCE;
-		this.liveTravelTimeVehicleCount = 0;
-		this.liveTravelTimeStoppedCount = 0;
-		this.liveTravelTimeLowerBound = 0.0;
-		this.liveTravelTimeMeanSpeed = 0.0;
-		this.avgEnergyConsumption = 0.0;
-		this.energyConsumptionSum = 0.0;
-		this.energyConsumptionCount = 0;
-		this.nShadowVehicles.set(0);
-		this.nFutureRoutingVehicles.set(0);
-		this.currentEnergy = restoredCurrentEnergy;
-		this.totalEnergy = restoredTotalEnergy;
-		this.currentFlow = restoredCurrentFlow;
-		this.totalFlow = restoredTotalFlow;
-		this.prevFlow = restoredPrevFlow;
-		this.controlType = restoredControlType;
-		this.parking_capacity = restoredParkingCapacity == -1 ? -1 : Math.max(0, restoredParkingCapacity);
-		this.parkingCapacityExplicitlySet = true;
-		this.parked_num.set(Math.max(0, restoredParkedNum));
-		this.prevParkingCapacity = this.parking_capacity;
-		this.prevParkedNum = this.parked_num.get();
-		this.parkingStateDirty = true;
+		this.resetTravelTimeEstimator();
+		this.refreshDefaultParkingCapacity();
 	}
 
-	/** Restore estimator version 2, including the ETA percentile distribution. */
-	public synchronized void restoreTravelTimeEstimatorState(double restoredCompletedMean,
-			double restoredCompletedVariance, double restoredEffectiveSampleCount,
-			int restoredLastSampleTick, int restoredLastUpdateTick,
-			double restoredConfidence, int restoredLiveVehicleCount,
-			int restoredLiveStoppedCount, double restoredLiveLowerBound,
-			double restoredLiveMeanSpeed, double restoredPendingSum,
-			double restoredPendingSquareSum, int restoredPendingCount,
-			double restoredTravelTimeP90, float[] restoredCompletedHistogram,
-			float[] restoredPendingHistogram) {
-		double prior = freeFlowTravelTime();
-		this.completedTravelTimeMean = finiteNonNegative(restoredCompletedMean,
-				Math.max(prior, this.travelTime));
-		this.completedTravelTimeVariance = finiteNonNegative(restoredCompletedVariance, 0.0);
-		this.effectiveTravelTimeSampleCount = clamp(
-				finiteNonNegative(restoredEffectiveSampleCount, 0.0),
-				0.0, TRAVEL_TIME_EFFECTIVE_SAMPLE_CAP);
-		this.lastTravelTimeSampleTick = restoredLastSampleTick;
-		this.lastTravelTimeUpdateTick = restoredLastUpdateTick;
-		this.travelTimeConfidence = clamp(finiteNonNegative(restoredConfidence,
-				TRAVEL_TIME_PRIOR_CONFIDENCE), TRAVEL_TIME_PRIOR_CONFIDENCE, 0.95);
-		this.liveTravelTimeVehicleCount = Math.max(0, restoredLiveVehicleCount);
-		this.liveTravelTimeStoppedCount = Math.min(this.liveTravelTimeVehicleCount,
-				Math.max(0, restoredLiveStoppedCount));
-		this.liveTravelTimeLowerBound = finiteNonNegative(restoredLiveLowerBound, 0.0);
-		this.liveTravelTimeMeanSpeed = finiteNonNegative(restoredLiveMeanSpeed, 0.0);
-		this.travelTimeSum = finiteNonNegative(restoredPendingSum, 0.0);
-		this.travelTimeSquareSum = finiteNonNegative(restoredPendingSquareSum, 0.0);
-		this.travelTimeCount = Math.max(0, restoredPendingCount);
-		this.pendingTravelTimeHistogram = sanitizeHistogram(restoredPendingHistogram);
-		if (this.pendingTravelTimeHistogram == null && this.travelTimeCount > 0) {
-			this.pendingTravelTimeHistogram = new float[TRAVEL_TIME_HISTOGRAM_BUCKETS];
-			double pendingMeanSeconds = Math.max(GlobalVariables.SIMULATION_STEP_SIZE, 0.0001)
-					* this.travelTimeSum / this.travelTimeCount;
-			this.pendingTravelTimeHistogram[travelTimeHistogramBucket(pendingMeanSeconds)] =
-					(float) this.travelTimeCount;
-		}
-		this.completedTravelTimeHistogram = sanitizeHistogram(restoredCompletedHistogram);
-		if (this.completedTravelTimeHistogram == null
-				&& this.effectiveTravelTimeSampleCount > 0.0001) {
-			this.completedTravelTimeHistogram = new float[TRAVEL_TIME_HISTOGRAM_BUCKETS];
-			double legacyP90 = completedP90FromMoments(this.completedTravelTimeMean,
-					this.completedTravelTimeVariance);
-			this.completedTravelTimeHistogram[travelTimeHistogramBucket(legacyP90)] =
-					(float) this.effectiveTravelTimeSampleCount;
-		}
-		this.travelTimeP90 = Math.max(this.travelTime,
-				finiteNonNegative(restoredTravelTimeP90,
-						completedP90FromMoments(this.completedTravelTimeMean,
-								this.completedTravelTimeVariance)));
-		if (this.travelTimeCount > 0) this.onTravelTimeObservationRecorded();
-		if (hasTravelTimeEstimatorEvidence()) markTravelTimeEstimatorRelevant();
+	public double getSpeedLimit() {
+		return Math.min(this.speedLimit_, roundaboutSpeedCap);
 	}
 
-	/* For adaptive network partitioning */
+	public synchronized void setSpeedLimit(double speedLimit) {
+		this.speedLimit_ = Double.isFinite(speedLimit) && speedLimit >= 0.0
+				? Math.min(speedLimit, roundaboutSpeedCap) : 0.0;
+		this.resetTravelTimeEstimator();
+		this.refreshDefaultParkingCapacity();
+		RoadContext roadContext = ContextCreator.getRoadContext();
+		if (roadContext != null) roadContext.markRoutingMetricChanged(this);
+	}
+
+	public double getRoundaboutSpeedCap() { return roundaboutSpeedCap; }
+
+	public synchronized void setRoundaboutSpeedCap(double cap) {
+		if (Double.isNaN(cap) || cap <= 0.0) throw new IllegalArgumentException("Roundabout cap must be positive");
+		roundaboutSpeedCap = cap;
+		this.speedLimit_ = Math.min(this.speedLimit_, cap);
+		for (Lane lane : this.lanes) lane.setSpeed(Math.min(lane.getSpeed(), cap));
+		resetTravelTimeEstimator();
+	}
+
+	/**
+	 * Set the physical target speed and its corresponding free-flow routing cost.
+	 *
+	 * <p>The lane speeds drive vehicle behavior, while the road speed limit constrains
+	 * existing vehicles and supplies the routing fallback travel time. Clearing old
+	 * samples prevents observations collected under the previous target from
+	 * immediately replacing the new cost.
+	 *
+	 * @param targetSpeed target speed in meters per second
+	 */
+	public synchronized void setTargetSpeed(double targetSpeed) {
+		if (!Double.isFinite(targetSpeed) || targetSpeed <= 0.0) {
+			throw new IllegalArgumentException("Target speed must be a finite positive value: " + targetSpeed);
+		}
+		targetSpeed = Math.min(targetSpeed, roundaboutSpeedCap);
+		for (Lane lane : this.getLanes()) {
+			lane.setSpeed(targetSpeed);
+		}
+		this.speedLimit_ = targetSpeed;
+		resetTravelTimeEstimator();
+	}
+
+	/**
+	 * Apply this road's value from the hourly background-speed profile.
+	 *
+	 * @return true when a valid profile value changed the target speed
+	 */
+	public synchronized boolean updateBackgroundSpeed() {
+		BackgroundTraffic.BackgroundSpeedSample speedSample = ContextCreator.background_traffic
+				.getBackgroundTrafficForSimulationTick(this.origID, ContextCreator.getCurrentTick());
+		int profileHour = speedSample.getProfileHour();
+		if (this.lastUpdateHour == profileHour) {
+			return false;
+		}
+		// Mark missing or invalid entries as handled so they are not retried every tick.
+		this.lastUpdateHour = profileHour;
+		double newSpeedMph = speedSample.getSpeed();
+		if (!Double.isFinite(newSpeedMph) || newSpeedMph <= 0.0) {
+			return false;
+		}
+		setTargetSpeed(newSpeedMph * MPH_TO_METERS_PER_SECOND);
+		return true;
+	}
+
+	public int getLastBackgroundSpeedHour() {
+		return this.lastUpdateHour;
+	}
+
+	// --- Lane access and ordering ---
+
+	public Lane getLane(int i) {
+		return this.lanes.get(i);
+	}
+
+	public int getLaneIndex(Lane l) {
+		return this.lanes.indexOf(l);
+	}
+
+	public ArrayList<Lane> getLanes() {
+		return this.lanes;
+	}
+
+	public int getNumberOfLanes() {
+		return this.lanes.size();
+	}
+
+	/**
+	 * Rightmost (SUMO lane index 0) lane under {@link #sortLanes()}: smallest lane
+	 * integer id sorts to index 0.
+	 */
+	public Lane firstLane() {
+		Lane firstLane = null;
+		if (!this.getLanes().isEmpty()) {
+			firstLane = this.getLane(0);
+		}
+		return firstLane;
+	}
+
+	public void addLane(Lane l) {
+		this.lanes.add(l);
+		l.bindReference(this, this.lanes.size() - 1);
+		this.refreshDefaultParkingCapacity();
+	}
+
+	public void addLane(Lane l, int index) {
+		this.lanes.add(index, l);
+		for (int i = index; i < this.lanes.size(); i++) this.lanes.get(i).bindReference(this, i);
+		this.refreshDefaultParkingCapacity();
+	}
+
+	public void sortLanes() {
+		Collections.sort(this.lanes, new LaneComparator());
+		for (int i = 0; i < this.lanes.size(); i++) this.lanes.get(i).bindReference(this, i);
+	}
+
+	/** Lane identity changes only at a simulation boundary; all occupancy stays in place. */
+	public void replaceLaneReference(Lane previous, Lane replacement) {
+		int index = this.lanes.indexOf(previous);
+		if (index >= 0) {
+			replacement.inheritReference(previous);
+			this.lanes.set(index, replacement);
+			replacement.bindReference(this, index);
+		}
+	}
+
+	// --- Nodes, junctions and connected roads ---
+
+	public Node getUpStreamNode() {
+		return upStreamNode;
+	}
+
+	public void setUpStreamNode(Node node) {
+		if (this.upStreamNode != node) {
+			this.upStreamNode = node;
+			markPhysicalTopologyChanged();
+		}
+	}
+
+	public Node getDownStreamNode() {
+		return downStreamNode;
+	}
+
+	public void setDownStreamNode(Node node) {
+		if (this.downStreamNode != node) {
+			this.downStreamNode = node;
+			markPhysicalTopologyChanged();
+		}
+	}
+
+	public int getUpStreamJunction() {
+		return upStreamJunction;
+	}
+
+	public void setUpStreamJunction(int upStreamJunction) {
+		this.upStreamJunction = upStreamJunction;
+	}
+
+	public int getDownStreamJunction() {
+		return downStreamJunction;
+	}
+
+	public void setDownStreamJunction(int downStreamJunction) {
+		this.downStreamJunction = downStreamJunction;
+	}
+
+	public void addUpStreamRoad(Road usRoad, int priority) { // priority: 0 - straight, 1 - right turn, 2 - left turn
+		if (!this.upStreamRoads.contains(usRoad)) {
+			this.upStreamRoads.add(Math.min(this.upStreamRoads.size(), priority), usRoad);
+		}
+	}
+
+	public void removeUpStreamRoad(Road usRoad) {
+		this.upStreamRoads.remove(usRoad);
+	}
+
+	public void addDownStreamRoad(int dsRoad) {
+		if (!this.downStreamRoads.contains(dsRoad)) {
+			this.downStreamRoads.add(dsRoad);
+			markPhysicalTopologyChanged();
+		}
+	}
+
+	public void removeDownStreamRoad(int dsRoad) {
+		if (this.downStreamRoads.remove(Integer.valueOf(dsRoad))) {
+			markPhysicalTopologyChanged();
+		}
+	}
+
+	public ArrayList<Integer> getDownStreamRoads() {
+		return this.downStreamRoads;
+	}
+
+	public ArrayList<String> getDownStreamRoadOrigIDs() {
+		ArrayList<String> res = new ArrayList<String>();
+		for(int rid: this.downStreamRoads) {
+			res.add(ContextCreator.getRoadContext().get(rid).getOrigID());
+		}
+		return res;
+	}
+
+	// --- Trip endpoints and neighboring zones ---
+
+	public boolean canBeOrigin() {
+		return this._canBeOrigin;
+	}
+
+	public boolean canBeDest(){
+		return this._canBeDest;
+	}
+
+	/** A physical road that can host the start of a vehicle trip. */
+	public boolean canBeTripOrigin() {
+		return !(this instanceof ConnectorRoad) && this._canBeOrigin
+				&& this.hasUsableDepartureGeometry;
+	}
+
+	/** A physical road that can host the end of a vehicle trip. */
+	public boolean canBeTripDestination() {
+		return !(this instanceof ConnectorRoad) && this._canBeDest;
+	}
+
+	public void setCanBeOrigin(Boolean b) {
+		this._canBeOrigin = b;
+	}
+
+	public void setCanBeDest(Boolean b) {
+		this._canBeDest = b;
+	}
+
+	public void setHasUsableDepartureGeometry(boolean usable) {
+		this.hasUsableDepartureGeometry = usable;
+	}
+
+	public int getNeighboringZone(boolean goDest) {
+		if(goDest) return neighboringArrivalZone;
+		else return neighboringDepartureZone;
+	}
+
+	public void setNeighboringZone(int neighboringZone, boolean goDest) {
+		if (goDest) this.neighboringArrivalZone = neighboringZone;
+		else this.neighboringDepartureZone = neighboringZone;
+	}
+
+	public double getDistToZone(boolean goDest) {
+		if (goDest) return distToArrivalZone;
+		else return distToDepartureZone;
+	}
+
+	public void setDistToZone(double distToZone, boolean goDest) {
+		if (goDest) this.distToArrivalZone = distToZone;
+		else this.distToDepartureZone = distToZone;
+	}
+
+	// --- Partition load and routing demand ---
+
+	public int getStepLoadWeight() {
+		long weight = 1L
+				+ (long) this.getVehicleNum() * Math.max(1, GlobalVariables.PART_ALPHA)
+				+ (long) this.getPendingDepartureVehicleNum() * Math.max(1, GlobalVariables.PART_ALPHA)
+				+ (long) this.getShadowVehicleNum() * Math.max(1, GlobalVariables.PART_BETA)
+				+ (long) this.getFutureRoutingVehNum() * Math.max(1, GlobalVariables.PART_GAMMA);
+		return weight >= Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) weight;
+	}
+
 	public int getShadowVehicleNum() {
 		return this.nShadowVehicles.get();
 	}
@@ -1035,236 +1621,7 @@ public class Road {
 			this.nFutureRoutingVehicles.compareAndSet(val, 0);
 	}
 
-	// This add queue using TreeMap structure
-	private long enteringAccessEpoch = Long.MIN_VALUE;
-
-	/** Refresh only at a policy boundary, so denied vehicles cannot hide eligible departures. */
-	public synchronized void refreshAccessDepartureTimes() {
-		long epoch = LaneAccessControl.getEpoch();
-		if (enteringAccessEpoch == epoch) return;
-		enteringAccessEpoch = epoch;
-		if (this.departureVehMap.isEmpty()) return;
-		ArrayList<Vehicle> queued = new ArrayList<Vehicle>();
-		for (ArrayList<Vehicle> group : this.departureVehMap.values()) queued.addAll(group);
-		this.departureVehMap.clear();
-		for (Vehicle vehicle : queued) {
-			int ready = vehicle.getEarliestEntryTick();
-			this.departureVehMap.computeIfAbsent(ready, ignored -> new ArrayList<Vehicle>()).add(vehicle);
-		}
-	}
-
-	public synchronized void addVehicleToDepartureMap() {
-		refreshAccessDepartureTimes();
-		if (this.toAddDepartureVeh.isEmpty()) {
-			return;
-		}
-		ArrayList<Vehicle> pending = this.departureBuffer;
-		pending.clear();
-		for (Vehicle v = this.toAddDepartureVeh.poll(); v != null; v = this.toAddDepartureVeh.poll()) {
-			pending.add(v);
-		}
-		pending.sort((a, b) -> Integer.compare(a.getID(), b.getID()));
-		for (Vehicle v : pending) {
-			int departuretime_ = v.getEarliestEntryTick();
-			if (!this.departureVehMap.containsKey(departuretime_)) {
-				ArrayList<Vehicle> temporalList = new ArrayList<Vehicle>();
-				temporalList.add(v);
-				this.departureVehMap.put(departuretime_, temporalList);
-			} else {
-				this.departureVehMap.get(departuretime_).add(v);
-			}
-		}
-		pending.clear();
-	}
-
-	// This add vehicle to the thread-safe pending list
-	public void addVehicleToPendingQueue(Vehicle v) {
-		if (v != null) {
-			synchronized (v) {
-				if (v.hasPendingRecovery() && v.getRecoveryRoad() != this) {
-					v.getRecoveryRoad().addVehicleToPendingQueue(v);
-					return;
-				}
-				RoadContext roadContext = ContextCreator.getRoadContext();
-				if (v.isOnRoad()) {
-					// An active vehicle can never own an entering-queue slot.
-					roadContext.removeVehicleFromEnteringQueues(v);
-					this.removeVehicleFromEnteringQueue(v);
-					return;
-				}
-				if (this.hasOneCurrentEnteringQueueOccurrence(v)
-						&& roadContext.isOnlyEnteringVehicleRegistered(this, v)) {
-					// Repeated departure/recovery requests for the same road are
-					// idempotent and must not move the vehicle to the back of the queue.
-					roadContext.markRoadActive(this);
-					return;
-				}
-				// Queue ownership is unique per vehicle. Remove the prior indexed
-				// owner (or a duplicate on this road) before publishing the new one.
-				if (roadContext.hasEnteringVehicleRegistration(v)) {
-					roadContext.removeVehicleFromEnteringQueues(v);
-				} else {
-					this.removeVehicleFromEnteringQueue(v);
-				}
-				// A concurrent admission may have won before this enqueue acquired
-				// the vehicle monitor. Do not create a stale entry for an on-road
-				// vehicle.
-				if (v.isOnRoad()) return;
-				this.toAddDepartureVeh.add(v);
-				roadContext.registerEnteringVehicle(this, v);
-				roadContext.markRoadActive(this);
-			}
-		}
-	}
-
-	/** Remove all local pending entries for this vehicle. */
-	public synchronized void removeVehicleFromNewQueue(int departureTime, Vehicle v) {
-		// Departure time can change after an entry was queued. Remove every local
-		// occurrence instead of trusting a possibly stale TreeMap key.
-		this.removeVehicleFromEnteringQueue(v);
-	}
-
-	public synchronized boolean removeVehicleFromEnteringQueue(Vehicle v) {
-		if (v == null) return false;
-		boolean removed = false;
-		for (Vehicle queued : new ArrayList<Vehicle>(this.toAddDepartureVeh)) {
-			if (!sameEnteringVehicle(queued, v)) continue;
-			while (this.toAddDepartureVeh.remove(queued)) {
-				removed = true;
-			}
-		}
-		ArrayList<Integer> emptyDepartureTimes = new ArrayList<Integer>();
-		for (Map.Entry<Integer, ArrayList<Vehicle>> entry : this.departureVehMap.entrySet()) {
-			Iterator<Vehicle> iterator = entry.getValue().iterator();
-			while (iterator.hasNext()) {
-				if (sameEnteringVehicle(iterator.next(), v)) {
-					iterator.remove();
-					removed = true;
-				}
-			}
-			if (entry.getValue().isEmpty()) {
-				emptyDepartureTimes.add(entry.getKey());
-			}
-		}
-		for (Integer departureTime : emptyDepartureTimes) {
-			this.departureVehMap.remove(departureTime);
-		}
-		if (removed || !containsVehicleInEnteringQueue(v)) {
-			ContextCreator.getRoadContext().unregisterEnteringVehicle(this, v);
-		}
-		return removed;
-	}
-
-	private synchronized int enteringQueueOccurrenceCount(Vehicle v) {
-		if (v == null) return 0;
-		int occurrences = 0;
-		for (Vehicle queued : this.toAddDepartureVeh) {
-			if (sameEnteringVehicle(queued, v)) occurrences++;
-		}
-		for (ArrayList<Vehicle> queue : this.departureVehMap.values()) {
-			if (queue == null) continue;
-			for (Vehicle queued : queue) {
-				if (sameEnteringVehicle(queued, v)) occurrences++;
-			}
-		}
-		return occurrences;
-	}
-
-	private synchronized boolean hasOneCurrentEnteringQueueOccurrence(Vehicle v) {
-		if (v == null) return false;
-		int occurrences = 0;
-		boolean currentPlacement = false;
-		for (Vehicle queued : this.toAddDepartureVeh) {
-			if (sameEnteringVehicle(queued, v)) {
-				occurrences++;
-				// Pending entries are keyed from the latest departure time when
-				// addVehicleToDepartureMap() promotes them.
-				currentPlacement = true;
-			}
-		}
-		for (Map.Entry<Integer, ArrayList<Vehicle>> entry : this.departureVehMap.entrySet()) {
-			for (Vehicle queued : entry.getValue()) {
-				if (sameEnteringVehicle(queued, v)) {
-					occurrences++;
-					currentPlacement = entry.getKey().intValue() == v.getEarliestEntryTick();
-				}
-			}
-		}
-		return occurrences == 1 && currentPlacement;
-	}
-
-	private synchronized boolean containsVehicleInEnteringQueue(Vehicle v) {
-		return enteringQueueOccurrenceCount(v) > 0;
-	}
-
-	private static boolean sameEnteringVehicle(Vehicle first, Vehicle second) {
-		return first == second || (first != null && second != null
-				&& first.getID() == second.getID());
-	}
-
-	private void unregisterEnteringQueueMemberships() {
-		for (Vehicle v : getEnteringVehicleQueueSnapshot()) {
-			ContextCreator.getRoadContext().unregisterEnteringVehicle(this, v);
-		}
-	}
-
-	public synchronized Vehicle departureVehicleQueueHead() {
-		refreshAccessDepartureTimes();
-		while (!this.departureVehMap.isEmpty()) {
-			int firstDeparture_ = this.departureVehMap.firstKey();
-			ArrayList<Vehicle> queue = this.departureVehMap.get(firstDeparture_);
-			if (queue != null && !queue.isEmpty()) {
-				return queue.get(0);
-			}
-			this.departureVehMap.remove(firstDeparture_);
-		}
-		return null;
-	}
-
-	public synchronized List<Vehicle> getEnteringVehicleQueueSnapshot() {
-		refreshAccessDepartureTimes();
-		LinkedHashMap<Integer, Vehicle> uniqueVehicles = new LinkedHashMap<Integer, Vehicle>();
-		for (ArrayList<Vehicle> queue : this.departureVehMap.values()) {
-			for (Vehicle vehicle : queue) {
-				if (vehicle != null && !vehicle.isOnRoad()
-						&& !uniqueVehicles.containsKey(vehicle.getID())) {
-					uniqueVehicles.put(vehicle.getID(), vehicle);
-				}
-			}
-		}
-		ArrayList<Vehicle> pending = new ArrayList<Vehicle>(this.toAddDepartureVeh);
-		pending.sort((a, b) -> {
-			int departCompare = Integer.compare(a.getEarliestEntryTick(), b.getEarliestEntryTick());
-			return departCompare != 0 ? departCompare : Integer.compare(a.getID(), b.getID());
-		});
-		for (Vehicle vehicle : pending) {
-			if (vehicle != null && !vehicle.isOnRoad()
-					&& !uniqueVehicles.containsKey(vehicle.getID())) {
-				uniqueVehicles.put(vehicle.getID(), vehicle);
-			}
-		}
-		return new ArrayList<Vehicle>(uniqueVehicles.values());
-	}
-
-	public synchronized void restoreEnteringVehicleQueue(List<Vehicle> vehicles) {
-		unregisterEnteringQueueMemberships();
-		this.departureVehMap.clear();
-		this.toAddDepartureVeh.clear();
-		this.laneChangeReservations.clear();
-		if (vehicles == null) return;
-		Set<Integer> restoredVehicleIDs = new HashSet<Integer>();
-		for (Vehicle v : vehicles) {
-			if (v == null || v.isOnRoad() || !restoredVehicleIDs.add(v.getID())) continue;
-			int departureTime = v.getEarliestEntryTick();
-			ArrayList<Vehicle> queue = this.departureVehMap.get(departureTime);
-			if (queue == null) {
-				queue = new ArrayList<Vehicle>();
-				this.departureVehMap.put(departureTime, queue);
-			}
-			queue.add(v);
-			ContextCreator.getRoadContext().registerEnteringVehicle(this, v);
-		}
-	}
+	// --- Travel time observations and estimation ---
 
 	public double calcSpeed() {
 		double currentLength = this.length;
@@ -1279,6 +1636,43 @@ public class Road {
 		double fallbackSpeed = Double.isFinite(this.speedLimit_)
 				&& this.speedLimit_ > 0.0 ? this.speedLimit_ : 0.0001;
 		return Math.max(fallbackSpeed, 0.0001);
+	}
+
+	/** Claim a traversal once. The accumulator uses ticks and the percentile histogram uses seconds. */
+	public boolean recordTravelTime(Vehicle v, long traversalEpoch,
+			double traversalTicks) {
+		if (v == null || !v.completeRoadTraversal(traversalEpoch)) return false;
+		boolean observationRecorded = false;
+		synchronized (this) {
+			if (Double.isFinite(traversalTicks) && traversalTicks > 0.0) {
+				this.travelTimeSum += traversalTicks;
+				this.travelTimeSquareSum += traversalTicks * traversalTicks;
+				this.travelTimeCount += 1;
+				observationRecorded = true;
+				if (this.pendingTravelTimeHistogram == null) {
+					this.pendingTravelTimeHistogram =
+							new float[TRAVEL_TIME_HISTOGRAM_BUCKETS];
+				}
+				double traversalSeconds = traversalTicks
+						* Math.max(GlobalVariables.SIMULATION_STEP_SIZE, 0.0001);
+				this.pendingTravelTimeHistogram[
+						travelTimeHistogramBucket(traversalSeconds)] += 1.0f;
+			}
+		}
+		if (observationRecorded) {
+			this.onTravelTimeObservationRecorded();
+			markTravelTimeEstimatorRelevant();
+		}
+		if (v.getVehicleSensorType() == Vehicle.MOBILEDEVICE && ContextCreator.kafkaManager != null) {
+			ContextCreator.kafkaManager.produceLinkTravelTime(v.getID(), v.getVehicleClass(), this.getID(),
+					traversalTicks, this.getLength());
+		}
+		return true;
+	}
+
+	/** Connector override marks completed observations for event-driven refresh. */
+	protected void onTravelTimeObservationRecorded() {
+		// Physical roads are already refreshed by the fixed network schedule.
 	}
 
 	/**
@@ -1471,13 +1865,15 @@ public class Road {
 			newAvgEnergyConsumption = 0.0;
 		}
 		this.avgEnergyConsumption = newAvgEnergyConsumption;
-		
+
 		boolean changed = Math.abs(this.travelTime - newTravelTime)
 				> 0.000001 * Math.max(1.0, Math.abs(this.travelTime));
 		this.travelTime = newTravelTime;
 		this.travelTimeP90 = newTravelTimeP90;
 		return changed;
 	}
+
+	// --- Live observations and connector refresh ---
 
 	/**
 	 * Optional direct source for live estimator observations. Physical roads use
@@ -1568,25 +1964,8 @@ public class Road {
 			this.projectedTravelTimes[this.projectedCount++] = projection;
 		}
 	}
-	
-	public synchronized boolean stateHasChanged() {
-		int currentParkingCapacity = this.parking_capacity;
-		int currentParkedNum = this.parked_num.get();
-		int currentVehicleCountStateVersion = this.vehicleCountStateVersion.get();
-		if(this.prevFlow == this.totalFlow && this.prevParkingCapacity == currentParkingCapacity
-				&& this.prevParkedNum == currentParkedNum && !this.parkingStateDirty
-				&& this.previousVehicleCountStateVersion == currentVehicleCountStateVersion) {
-			return false;
-		}
-		else {
-			this.prevFlow = this.totalFlow;
-			this.prevParkingCapacity = currentParkingCapacity;
-			this.prevParkedNum = currentParkedNum;
-			this.previousVehicleCountStateVersion = currentVehicleCountStateVersion;
-			this.parkingStateDirty = false;
-			return true;
-		}
-	}
+
+	// --- Travel time estimates and diagnostics ---
 
 	public double getTravelTime() {
 		return this.travelTime;
@@ -1679,6 +2058,8 @@ public class Road {
 				: this.pendingTravelTimeHistogram.clone();
 	}
 
+	// --- Estimator lifecycle and topology changes ---
+
 	private synchronized void resetTravelTimeEstimator() {
 		double prior = freeFlowTravelTime();
 		this.travelTime = prior;
@@ -1735,6 +2116,8 @@ public class Road {
 				|| !Double.isFinite(this.speedLimit_) || this.speedLimit_ <= 0.0) return 0.0;
 		return this.length / this.speedLimit_;
 	}
+
+	// --- Travel time distribution and percentile helpers ---
 
 	private static double finiteNonNegative(double value, double fallback) {
 		return Double.isFinite(value) && value >= 0.0 ? value : fallback;
@@ -1875,103 +2258,8 @@ public class Road {
 		return hasWeight ? result : null;
 	}
 
-	public Lane getLane(int i) {
-		return this.lanes.get(i);
-	}
+	// --- Energy, flow and sparse output ---
 
-	public int getLaneIndex(Lane l) {
-		return this.lanes.indexOf(l);
-	}
-
-	/** Lane identity changes only at a simulation boundary; all occupancy stays in place. */
-	public void replaceLaneReference(Lane previous, Lane replacement) {
-		int index = this.lanes.indexOf(previous);
-		if (index >= 0) {
-			replacement.inheritReference(previous);
-			this.lanes.set(index, replacement);
-			replacement.bindReference(this, index);
-		}
-	}
-
-	public void addLane(Lane l) {
-		this.lanes.add(l);
-		l.bindReference(this, this.lanes.size() - 1);
-		this.refreshDefaultParkingCapacity();
-	}
-	
-	public void addLane(Lane l, int index) {
-		this.lanes.add(index, l);
-		for (int i = index; i < this.lanes.size(); i++) this.lanes.get(i).bindReference(this, i);
-		this.refreshDefaultParkingCapacity();
-	}
-
-	public ArrayList<Lane> getLanes() {
-		return this.lanes;
-	}
-
-	public int getNumberOfLanes() {
-		return this.lanes.size();
-	}
-
-	/**
-	 * Rightmost (SUMO lane index 0) lane under {@link #sortLanes()}: smallest lane
-	 * integer id sorts to index 0.
-	 */
-	public Lane firstLane() {
-		Lane firstLane = null;
-		if (!this.getLanes().isEmpty()) {
-			firstLane = this.getLane(0);
-		}
-		return firstLane;
-	}
-
-	/**
-	 * Set the physical target speed and its corresponding free-flow routing cost.
-	 *
-	 * <p>The lane speeds drive vehicle behavior, while the road speed limit constrains
-	 * existing vehicles and supplies the routing fallback travel time. Clearing old
-	 * samples prevents observations collected under the previous target from
-	 * immediately replacing the new cost.
-	 *
-	 * @param targetSpeed target speed in meters per second
-	 */
-	public synchronized void setTargetSpeed(double targetSpeed) {
-		if (!Double.isFinite(targetSpeed) || targetSpeed <= 0.0) {
-			throw new IllegalArgumentException("Target speed must be a finite positive value: " + targetSpeed);
-		}
-		targetSpeed = Math.min(targetSpeed, roundaboutSpeedCap);
-		for (Lane lane : this.getLanes()) {
-			lane.setSpeed(targetSpeed);
-		}
-		this.speedLimit_ = targetSpeed;
-		resetTravelTimeEstimator();
-	}
-
-	/**
-	 * Apply this road's value from the hourly background-speed profile.
-	 *
-	 * @return true when a valid profile value changed the target speed
-	 */
-	public synchronized boolean updateBackgroundSpeed() {
-		BackgroundTraffic.BackgroundSpeedSample speedSample = ContextCreator.background_traffic
-				.getBackgroundTrafficForSimulationTick(this.origID, ContextCreator.getCurrentTick());
-		int profileHour = speedSample.getProfileHour();
-		if (this.lastUpdateHour == profileHour) {
-			return false;
-		}
-		// Mark missing or invalid entries as handled so they are not retried every tick.
-		this.lastUpdateHour = profileHour;
-		double newSpeedMph = speedSample.getSpeed();
-		if (!Double.isFinite(newSpeedMph) || newSpeedMph <= 0.0) {
-			return false;
-		}
-		setTargetSpeed(newSpeedMph * MPH_TO_METERS_PER_SECOND);
-		return true;
-	}
-
-	public int getLastBackgroundSpeedHour() {
-		return this.lastUpdateHour;
-	}
 	public synchronized void recordEnergyConsumption(Vehicle v) {
 		this.totalFlow += 1;
 		this.currentFlow += 1;
@@ -2028,7 +2316,7 @@ public class Road {
 	public int getTotalFlow() {
 		return totalFlow;
 	}
-	
+
 	public synchronized double getAndResetCurrentEnergy() {
 		double res = this.currentEnergy;
 		this.currentEnergy = 0;
@@ -2041,373 +2329,137 @@ public class Road {
 		return res;
 	}
 
-	public void setRoadType(int roadType) {
-		// update speed limit
-		switch(roadType) {
-			case Road.Street:
-				this.speedLimit_ = GlobalVariables.STREET_SPEED * 0.44694; 
-				break;
-			case Road.Highway:
-				this.speedLimit_ = GlobalVariables.HIGHWAY_SPEED * 0.44694; 
-				break;
-			case Road.Bridge:
-				this.speedLimit_ = GlobalVariables.BRIDGE_SPEED * 0.44694; 
-				break;
-			case Road.Tunnel:
-				this.speedLimit_ = GlobalVariables.TUNNEL_SPEED * 0.44694; 
-				break;
-			case Road.Driveway:
-				this.speedLimit_ = GlobalVariables.DRIVEWAY_SPEED * 0.44694; 
-				break;
-			case Road.Ramp:
-				this.speedLimit_ = GlobalVariables.RAMP_SPEED * 0.44694; 
-				break;
-			case Road.U_Turn:
-				this.speedLimit_ = GlobalVariables.UTURN_SPEED * 0.44694; 
-				break;
-			default:
-				this.speedLimit_ = GlobalVariables.STREET_SPEED * 0.44694; 
-				break;
+	/** Compare with the previous output sample and advance the baseline when a change is reported. */
+	public synchronized boolean stateHasChanged() {
+		int currentParkingCapacity = this.parking_capacity;
+		int currentParkedNum = this.parked_num.get();
+		int currentVehicleCountStateVersion = this.vehicleCountStateVersion.get();
+		if(this.prevFlow == this.totalFlow && this.prevParkingCapacity == currentParkingCapacity
+				&& this.prevParkedNum == currentParkedNum && !this.parkingStateDirty
+				&& this.previousVehicleCountStateVersion == currentVehicleCountStateVersion) {
+			return false;
 		}
-		this.roadType = roadType;
+		else {
+			this.prevFlow = this.totalFlow;
+			this.prevParkingCapacity = currentParkingCapacity;
+			this.prevParkedNum = currentParkedNum;
+			this.previousVehicleCountStateVersion = currentVehicleCountStateVersion;
+			this.parkingStateDirty = false;
+			return true;
+		}
+	}
+
+	// --- Snapshot restoration ---
+
+	/** Clear transient membership before the snapshot loader restores vehicles and departure queues. */
+	public void restoreRuntimeState(double restoredTravelTime, double restoredSpeedLimit,
+			double restoredCurrentEnergy, double restoredTotalEnergy, int restoredCurrentFlow,
+			int restoredTotalFlow, int restoredPrevFlow, int restoredControlType,
+			int restoredParkingCapacity, int restoredParkedNum,
+			int restoredBackgroundSpeedHour) {
+		unregisterEnteringQueueMemberships();
+		this.lastUpdateHour = restoredBackgroundSpeedHour;
+		this.nVehicles_.set(0);
+		this.firstVehicle_ = null;
+		this.lastVehicle_ = null;
+		this.prevFirstVehicle = null;
+		this.departureVehMap.clear();
+		this.toAddDepartureVeh.clear();
+		double currentSpeedLimit = Double.isFinite(this.speedLimit_)
+				&& this.speedLimit_ >= 0.0 ? this.speedLimit_ : 0.0;
+		this.speedLimit_ = Double.isFinite(restoredSpeedLimit)
+				&& restoredSpeedLimit >= 0.0 ? restoredSpeedLimit : currentSpeedLimit;
 		this.speedLimit_ = Math.min(this.speedLimit_, this.roundaboutSpeedCap);
-		this.resetTravelTimeEstimator();
-		this.refreshDefaultParkingCapacity();
+		double restoredFreeFlow = freeFlowTravelTime();
+		double safeRestoredTravelTime = Double.isFinite(restoredTravelTime)
+				&& restoredTravelTime >= 0.0 ? restoredTravelTime : restoredFreeFlow;
+		this.travelTime = safeRestoredTravelTime;
+		this.travelTimeP90 = safeRestoredTravelTime;
+		this.travelTimeSum = 0.0;
+		this.travelTimeSquareSum = 0.0;
+		this.travelTimeCount = 0;
+		this.completedTravelTimeMean = safeRestoredTravelTime;
+		this.completedTravelTimeVariance = 0.0;
+		this.effectiveTravelTimeSampleCount = 0.0;
+		this.completedTravelTimeHistogram = null;
+		this.pendingTravelTimeHistogram = null;
+		this.lastTravelTimeSampleTick = -1;
+		this.lastTravelTimeUpdateTick = ContextCreator.getCurrentTick();
+		this.travelTimeConfidence = TRAVEL_TIME_PRIOR_CONFIDENCE;
+		this.liveTravelTimeVehicleCount = 0;
+		this.liveTravelTimeStoppedCount = 0;
+		this.liveTravelTimeLowerBound = 0.0;
+		this.liveTravelTimeMeanSpeed = 0.0;
+		this.avgEnergyConsumption = 0.0;
+		this.energyConsumptionSum = 0.0;
+		this.energyConsumptionCount = 0;
+		this.nShadowVehicles.set(0);
+		this.nFutureRoutingVehicles.set(0);
+		this.currentEnergy = restoredCurrentEnergy;
+		this.totalEnergy = restoredTotalEnergy;
+		this.currentFlow = restoredCurrentFlow;
+		this.totalFlow = restoredTotalFlow;
+		this.prevFlow = restoredPrevFlow;
+		this.controlType = restoredControlType;
+		this.parking_capacity = restoredParkingCapacity == -1 ? -1 : Math.max(0, restoredParkingCapacity);
+		this.parkingCapacityExplicitlySet = true;
+		this.parked_num.set(Math.max(0, restoredParkedNum));
+		this.prevParkingCapacity = this.parking_capacity;
+		this.prevParkedNum = this.parked_num.get();
+		this.parkingStateDirty = true;
 	}
-	
-	public int getRoadType() {
-		return roadType;
-	}
-	
-	public void setControlType(int controlType) {
-		boolean releasingCoSimControl;
-		synchronized (this) {
-			releasingCoSimControl = this.controlType == Road.COSIM && controlType != Road.COSIM;
-			if (!releasingCoSimControl) {
-				if (this.controlType != Road.COSIM && controlType == Road.COSIM) {
-					ArrayList<Vehicle> activeLaneChanges = this.activeLaneChangeVehicles();
-					for (Vehicle vehicle : activeLaneChanges) {
-						if (vehicle != null) vehicle.cancelLaneChangeForRoadLifecycle();
-					}
-					this.laneChangeReservations.clear();
-				}
-				this.controlType = controlType;
-				return;
-			}
-			if (this.nativeReleaseInProgress) return;
-			this.nativeReleaseInProgress = true;
+
+	/** Restore estimator version 2, including the ETA percentile distribution. */
+	public synchronized void restoreTravelTimeEstimatorState(double restoredCompletedMean,
+			double restoredCompletedVariance, double restoredEffectiveSampleCount,
+			int restoredLastSampleTick, int restoredLastUpdateTick,
+			double restoredConfidence, int restoredLiveVehicleCount,
+			int restoredLiveStoppedCount, double restoredLiveLowerBound,
+			double restoredLiveMeanSpeed, double restoredPendingSum,
+			double restoredPendingSquareSum, int restoredPendingCount,
+			double restoredTravelTimeP90, float[] restoredCompletedHistogram,
+			float[] restoredPendingHistogram) {
+		double prior = freeFlowTravelTime();
+		this.completedTravelTimeMean = finiteNonNegative(restoredCompletedMean,
+				Math.max(prior, this.travelTime));
+		this.completedTravelTimeVariance = finiteNonNegative(restoredCompletedVariance, 0.0);
+		this.effectiveTravelTimeSampleCount = clamp(
+				finiteNonNegative(restoredEffectiveSampleCount, 0.0),
+				0.0, TRAVEL_TIME_EFFECTIVE_SAMPLE_CAP);
+		this.lastTravelTimeSampleTick = restoredLastSampleTick;
+		this.lastTravelTimeUpdateTick = restoredLastUpdateTick;
+		this.travelTimeConfidence = clamp(finiteNonNegative(restoredConfidence,
+				TRAVEL_TIME_PRIOR_CONFIDENCE), TRAVEL_TIME_PRIOR_CONFIDENCE, 0.95);
+		this.liveTravelTimeVehicleCount = Math.max(0, restoredLiveVehicleCount);
+		this.liveTravelTimeStoppedCount = Math.min(this.liveTravelTimeVehicleCount,
+				Math.max(0, restoredLiveStoppedCount));
+		this.liveTravelTimeLowerBound = finiteNonNegative(restoredLiveLowerBound, 0.0);
+		this.liveTravelTimeMeanSpeed = finiteNonNegative(restoredLiveMeanSpeed, 0.0);
+		this.travelTimeSum = finiteNonNegative(restoredPendingSum, 0.0);
+		this.travelTimeSquareSum = finiteNonNegative(restoredPendingSquareSum, 0.0);
+		this.travelTimeCount = Math.max(0, restoredPendingCount);
+		this.pendingTravelTimeHistogram = sanitizeHistogram(restoredPendingHistogram);
+		if (this.pendingTravelTimeHistogram == null && this.travelTimeCount > 0) {
+			this.pendingTravelTimeHistogram = new float[TRAVEL_TIME_HISTOGRAM_BUCKETS];
+			double pendingMeanSeconds = Math.max(GlobalVariables.SIMULATION_STEP_SIZE, 0.0001)
+					* this.travelTimeSum / this.travelTimeCount;
+			this.pendingTravelTimeHistogram[travelTimeHistogramBucket(pendingMeanSeconds)] =
+					(float) this.travelTimeCount;
 		}
-		try {
-		if (!releasingCoSimControl) {
-			this.controlType = controlType;
-			return;
+		this.completedTravelTimeHistogram = sanitizeHistogram(restoredCompletedHistogram);
+		if (this.completedTravelTimeHistogram == null
+				&& this.effectiveTravelTimeSampleCount > 0.0001) {
+			this.completedTravelTimeHistogram = new float[TRAVEL_TIME_HISTOGRAM_BUCKETS];
+			double legacyP90 = completedP90FromMoments(this.completedTravelTimeMean,
+					this.completedTravelTimeVariance);
+			this.completedTravelTimeHistogram[travelTimeHistogramBucket(legacyP90)] =
+					(float) this.effectiveTravelTimeSampleCount;
 		}
-		if (this.getVehicleNum() == 0) {
-			this.laneChangeReservations.clear();
-			this.controlType = controlType;
-			return;
-		}
-
-		ArrayList<Vehicle> vehicles = new ArrayList<Vehicle>();
-		Vehicle current = this.firstVehicle();
-		while (current != null) {
-			vehicles.add(current);
-			current = current.macroTrailing();
-		}
-		if (vehicles.isEmpty()) {
-			ContextCreator.logger.error("Cannot release COSIM road " + this.ID
-					+ ": macro count is nonzero but its vehicle list is empty");
-			return;
-		}
-
-		ArrayList<Vehicle> vehiclesToAdapt = new ArrayList<Vehicle>();
-		for (Vehicle vehicle : vehicles) {
-			if (!this.occupiesIncidentConnector(vehicle)) {
-				vehiclesToAdapt.add(vehicle);
-			}
-		}
-
-		List<NativeReleasePlacement> placements =
-				this.planNativeReleasePlacements(vehiclesToAdapt);
-		if (placements == null) {
-			ContextCreator.logger.warn("Keeping road " + this.ID
-					+ " under COSIM control because no valid native lane projection exists");
-			return;
-		}
-
-		// Connector occupants retain their connector representation. Physical-road
-		// occupants are mapped independently to their direct lane projections; no
-		// collision-free interval packing is attempted during hand-back.
-		for (NativeReleasePlacement placement : placements) {
-			placement.vehicle.removeFromCurrentLane();
-		}
-		boolean overlapWarningRaised = false;
-		for (NativeReleasePlacement placement : placements) {
-			placement.vehicle.teleportToLane(placement.lane, placement.distance);
-			boolean placed = placement.vehicle.getLane() == placement.lane;
-			if (!placed) {
-				throw new IllegalStateException("Preplanned native placement failed for vehicle "
-						+ placement.vehicle.getID() + " on road " + this.ID);
-			}
-			// Releasing external control may snap a pose backward or laterally. Treat
-			// that placement as a discontinuity so the next trajectory snapshot does
-			// not interpolate a false high-speed sweep from the last external pose.
-			placement.vehicle.syncPreviousEpochCoord();
-			if (!overlapWarningRaised) {
-				double end = placement.distance
-						+ Math.max(0.0, placement.vehicle.length());
-				Vehicle other = placement.vehicle.leading();
-				if (other != null) {
-					double otherStart = other.getDistanceToNextJunction();
-					double otherEnd = otherStart + Math.max(0.0, other.length());
-					if (placement.distance >= otherEnd - 0.001
-							|| otherStart >= end - 0.001) other = null;
-				}
-				if (other == null) {
-					other = placement.vehicle.trailing();
-					if (other != null) {
-						double otherStart = other.getDistanceToNextJunction();
-						double otherEnd = otherStart + Math.max(0.0, other.length());
-						if (placement.distance >= otherEnd - 0.001
-								|| otherStart >= end - 0.001) other = null;
-					}
-				}
-				if (other != null) {
-					ContextCreator.logger.warn("OVERLAP:" + placement.vehicle.getID()
-							+ "," + other.getID() + "@" + placement.lane.getID());
-					overlapWarningRaised = true;
-				}
-			}
-		}
-
-		Collections.sort(vehicles, (a, b) -> {
-			int byDistance = Double.compare(a.getDistanceToNextJunction(), b.getDistanceToNextJunction());
-			return byDistance != 0 ? byDistance : Integer.compare(a.getID(), b.getID());
-		});
-		for (Vehicle vehicle : vehicles) {
-			vehicle.macroLeading(null);
-			vehicle.macroTrailing(null);
-		}
-		this.firstVehicle(vehicles.get(0));
-		for (int i = 1; i < vehicles.size(); i++) {
-			Vehicle leading = vehicles.get(i - 1);
-			Vehicle trailing = vehicles.get(i);
-			leading.macroTrailing(trailing);
-			trailing.macroLeading(leading);
-		}
-		this.lastVehicle(vehicles.get(vehicles.size() - 1));
-		synchronized (this) {
-			this.controlType = controlType;
-		}
-		} finally {
-			synchronized (this) {
-				this.nativeReleaseInProgress = false;
-			}
-		}
+		this.travelTimeP90 = Math.max(this.travelTime,
+				finiteNonNegative(restoredTravelTimeP90,
+						completedP90FromMoments(this.completedTravelTimeMean,
+								this.completedTravelTimeVariance)));
+		if (this.travelTimeCount > 0) this.onTravelTimeObservationRecorded();
+		if (hasTravelTimeEstimatorEvidence()) markTravelTimeEstimatorRelevant();
 	}
-
-	private boolean occupiesIncidentConnector(Vehicle vehicle) {
-		if (vehicle == null) return false;
-		ConnectorRoad connector = vehicle.getCurrentConnector();
-		if (connector == null) return false;
-		return connector.getSourceRoad() == this || connector.getTargetRoad() == this;
-	}
-
-	private List<NativeReleasePlacement> planNativeReleasePlacements(List<Vehicle> vehicles) {
-		ArrayList<NativeReleasePlacement> result = new ArrayList<NativeReleasePlacement>();
-		for (Vehicle vehicle : vehicles) {
-				NativeReleaseProjection best = null;
-				for (Lane lane : this.lanes) {
-					NativeReleaseProjection candidate =
-							this.projectForNativeRelease(vehicle, lane);
-					if (candidate != null && (best == null
-							|| candidate.perpendicularDistance < best.perpendicularDistance
-							|| (candidate.perpendicularDistance == best.perpendicularDistance
-									&& candidate.lane.getID() < best.lane.getID()))) {
-						best = candidate;
-					}
-				}
-				if (best == null) return null;
-				result.add(new NativeReleasePlacement(
-						vehicle, best.lane, best.distance));
-		}
-		return result;
-	}
-
-	private NativeReleaseProjection projectForNativeRelease(Vehicle vehicle, Lane lane) {
-		if (lane == null || lane.getRoad() != this) return null;
-		ArrayList<Coordinate> coordinates = lane.getCoords();
-		if (coordinates == null || coordinates.isEmpty()) return null;
-		Coordinate pose = vehicle.getCurrentCoord();
-		double bestPerpendicular = Double.POSITIVE_INFINITY;
-		double bestDistance = Double.NaN;
-		double distanceFromEnd = 0.0;
-		for (int i = coordinates.size() - 1; i > 0; i--) {
-			Coordinate downstream = coordinates.get(i);
-			Coordinate upstream = coordinates.get(i - 1);
-			double segmentLength = ContextCreator.getCityContext().getDistance(downstream, upstream);
-			if (!Double.isFinite(segmentLength) || segmentLength < 0.0) segmentLength = 0.0;
-			double dx = upstream.x - downstream.x;
-			double dy = upstream.y - downstream.y;
-			double lengthSquared = dx * dx + dy * dy;
-			if (lengthSquared > 0.0 && segmentLength > 0.0) {
-				double parameter = ((pose.x - downstream.x) * dx + (pose.y - downstream.y) * dy)
-						/ lengthSquared;
-				if (parameter >= 0.0 && parameter <= 1.0) {
-					Coordinate projected = new Coordinate(downstream.x + parameter * dx,
-							downstream.y + parameter * dy);
-					double perpendicular = ContextCreator.getCityContext().getDistance(pose, projected);
-					if (Double.isFinite(perpendicular) && perpendicular < bestPerpendicular) {
-						bestPerpendicular = perpendicular;
-						bestDistance = distanceFromEnd + parameter * segmentLength;
-					}
-				}
-			}
-			distanceFromEnd += segmentLength;
-		}
-		if (!Double.isFinite(bestDistance)) {
-			double toEnd = ContextCreator.getCityContext().getDistance(pose,
-					coordinates.get(coordinates.size() - 1));
-			double toStart = ContextCreator.getCityContext().getDistance(pose, coordinates.get(0));
-			if (toEnd <= toStart) {
-				bestPerpendicular = toEnd;
-				bestDistance = 0.0;
-			} else {
-				bestPerpendicular = toStart;
-				bestDistance = Double.isFinite(lane.getGeometricLength())
-						? lane.getGeometricLength()
-						: lane.toGeometricDistance(lane.getLength());
-			}
-		}
-		if (!Double.isFinite(bestPerpendicular) || !Double.isFinite(bestDistance)) return null;
-		bestDistance = lane.toLogicalDistance(bestDistance);
-		return new NativeReleaseProjection(lane,
-				Math.max(0.0, Math.min(lane.getLength(), bestDistance)), bestPerpendicular);
-	}
-
-	private static final class NativeReleaseProjection {
-		final Lane lane;
-		final double distance;
-		final double perpendicularDistance;
-
-		NativeReleaseProjection(Lane lane, double distance, double perpendicularDistance) {
-			this.lane = lane;
-			this.distance = distance;
-			this.perpendicularDistance = perpendicularDistance;
-		}
-	}
-
-	private static final class NativeReleasePlacement {
-		final Vehicle vehicle;
-		final Lane lane;
-		final double distance;
-
-		NativeReleasePlacement(Vehicle vehicle, Lane lane, double distance) {
-			this.vehicle = vehicle;
-			this.lane = lane;
-			this.distance = distance;
-		}
-	}
-	
-	public int getControlType() {
-		return controlType;
-	}
-
-	/** Set connector ownership without physical-road hand-back projection. */
-	protected synchronized void setControlTypeDirect(int controlType) {
-		this.controlType = controlType;
-	}
-
-	public boolean recordTravelTime(Vehicle v, long traversalEpoch,
-			double traversalTicks) {
-		if (v == null || !v.completeRoadTraversal(traversalEpoch)) return false;
-		boolean observationRecorded = false;
-		synchronized (this) {
-			if (Double.isFinite(traversalTicks) && traversalTicks > 0.0) {
-				this.travelTimeSum += traversalTicks;
-				this.travelTimeSquareSum += traversalTicks * traversalTicks;
-				this.travelTimeCount += 1;
-				observationRecorded = true;
-				if (this.pendingTravelTimeHistogram == null) {
-					this.pendingTravelTimeHistogram =
-							new float[TRAVEL_TIME_HISTOGRAM_BUCKETS];
-				}
-				double traversalSeconds = traversalTicks
-						* Math.max(GlobalVariables.SIMULATION_STEP_SIZE, 0.0001);
-				this.pendingTravelTimeHistogram[
-						travelTimeHistogramBucket(traversalSeconds)] += 1.0f;
-			}
-		}
-		if (observationRecorded) {
-			this.onTravelTimeObservationRecorded();
-			markTravelTimeEstimatorRelevant();
-		}
-		if (v.getVehicleSensorType() == Vehicle.MOBILEDEVICE && ContextCreator.kafkaManager != null) {
-			ContextCreator.kafkaManager.produceLinkTravelTime(v.getID(), v.getVehicleClass(), this.getID(),
-					traversalTicks, this.getLength());
-		}
-		return true;
-	}
-
-	/** Connector override marks completed observations for event-driven refresh. */
-	protected void onTravelTimeObservationRecorded() {
-		// Physical roads are already refreshed by the fixed network schedule.
-	}
-
-	public int getNeighboringZone(boolean goDest) {
-		if(goDest) return neighboringArrivalZone;
-		else return neighboringDepartureZone;
-	}
-
-	public void setNeighboringZone(int neighboringZone, boolean goDest) {
-		if (goDest) this.neighboringArrivalZone = neighboringZone;
-		else this.neighboringDepartureZone = neighboringZone;
-	}
-
-	public double getDistToZone(boolean goDest) {
-		if (goDest) return distToArrivalZone;
-		else return distToDepartureZone;
-	}
-
-	public void setDistToZone(double distToZone, boolean goDest) {
-		if (goDest) this.distToArrivalZone = distToZone; 
-		else this.distToDepartureZone = distToZone;
-	}
-
-	public int getUpStreamJunction() {
-		return upStreamJunction;
-	}
-
-	public void setUpStreamJunction(int upStreamJunction) {
-		this.upStreamJunction = upStreamJunction;
-	}
-
-	public int getDownStreamJunction() {
-		return downStreamJunction;
-	}
-
-	public void setDownStreamJunction(int downStreamJunction) {
-		this.downStreamJunction = downStreamJunction;
-	}
-
-	public synchronized void setSpeedLimit(double speedLimit) {
-		this.speedLimit_ = Double.isFinite(speedLimit) && speedLimit >= 0.0
-				? Math.min(speedLimit, roundaboutSpeedCap) : 0.0;
-		this.resetTravelTimeEstimator();
-		this.refreshDefaultParkingCapacity();
-		RoadContext roadContext = ContextCreator.getRoadContext();
-		if (roadContext != null) roadContext.markRoutingMetricChanged(this);
-	}
-	
-	public String getOrigID() {
-		return this.origID;
-	}
-	
-	public void setOrigID(String newID) {
-		if (newID == null ? this.origID != null : !newID.equals(this.origID)) {
-			this.origID = newID;
-			markPhysicalTopologyChanged();
-		}
-	}
-	
 }

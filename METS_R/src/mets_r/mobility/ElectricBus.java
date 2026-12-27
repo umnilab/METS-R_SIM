@@ -20,8 +20,6 @@ import mets_r.facility.Zone;
 /**
  * Electric buses
  * Can be used to represent microtransit if controlled via METS-R HPC
- * 
- * @author Zengxiang Lei, Jiawei Xue
  */
 
 public class ElectricBus extends ElectricVehicle {

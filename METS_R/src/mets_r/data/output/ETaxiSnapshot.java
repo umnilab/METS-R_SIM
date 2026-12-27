@@ -9,8 +9,6 @@ package mets_r.data.output;
  * This object is immutable and composed of simple data variables. It should be
  * trivial to serialize and reconstruct this object. All values are available
  * directly as public members and through "get" methods.
- * 
- * @author Zengxiang Lei
  **/
 
 public class ETaxiSnapshot {

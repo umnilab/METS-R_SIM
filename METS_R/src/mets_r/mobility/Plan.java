@@ -3,8 +3,6 @@ package mets_r.mobility;
 
 /**
  * Trip plan 
- * 
- * @author: Zengxiang Lei
  **/
 
 public class Plan { 

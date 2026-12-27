@@ -25,39 +25,55 @@ import mets_r.mobility.Vehicle;
 import mets_r.spatial.ShapefileRows;
 
 /**
- * Inherit from A-RESCUE
- **/
-
+ * Registers physical roads and publishes the connector topology for intersection movements.
+ * Scheduling, admission and routing use separate views of the same network.
+ *
+ * <p>Adapted from A-RESCUE.
+ */
 public class RoadContext extends FacilityContext<Road> {
+	// --- Constants ---
+
 	/** Bump when persisted connector identities or topology semantics change. */
 	public static final int CONNECTOR_TOPOLOGY_SCHEMA_VERSION = 6;
 	private static final double EARTH_RADIUS_METERS = 6371008.8;
 	private static final double INTERSECTION_CLEARANCE_MARGIN_METERS = 0.25;
 	private static final int FIRST_CONNECTOR_INTERNAL_ID = -2;
 
+	// --- Private fields ---
+
+	// Active roads and entry queue ownership
 	private ConcurrentHashMap<Integer, Boolean> activeRoadIDs;
 	private ConcurrentHashMap<Integer, ConcurrentHashMap<Integer, Boolean>> enteringVehicleRoadIDs;
 	private AtomicLong activeRoadMarkVersion;
-	private final HashMap<Long, Integer> connectorIDByMovement;
+
+	// Connector topology and active intersections
+	private final HashMap<Movement, Integer> connectorIDByMovement;
 	private int nextConnectorInternalID;
 	private volatile ConnectorTopology connectorTopology;
+	private final ReentrantReadWriteLock connectorTopologyLock;
 	private final ConcurrentHashMap<Integer, Boolean> activeIntersectionIDs;
+
+	// Travel time refresh
 	private final ConcurrentHashMap<Integer, Long> dirtyConnectorTravelTimeVersions;
 	private final AtomicLong connectorTravelTimeDirtyVersion;
-	private final ReentrantReadWriteLock connectorTopologyLock;
 	private final java.util.concurrent.ConcurrentSkipListMap<Integer, Road>
 			travelTimeEstimatorRoads;
+
+	// Routing graph versions
 	private final ConcurrentHashMap<Integer, Long> routingMetricRoadVersions;
 	private final AtomicLong routingMetricVersion;
 	private final AtomicLong physicalTopologyVersion;
 	private volatile boolean routingMetricTrackingEnabled;
-	
+
+	// --- Physical road registry ---
+	// Individual lookups also resolve connector IDs. The scheduler needs both kinds of road.
+
 	public RoadContext() {
 		super("RoadContext");
 		this.activeRoadIDs = new ConcurrentHashMap<Integer, Boolean>();
 		this.enteringVehicleRoadIDs = new ConcurrentHashMap<Integer, ConcurrentHashMap<Integer, Boolean>>();
 		this.activeRoadMarkVersion = new AtomicLong(0);
-		this.connectorIDByMovement = new HashMap<Long, Integer>();
+		this.connectorIDByMovement = new HashMap<>();
 		this.nextConnectorInternalID = FIRST_CONNECTOR_INTERNAL_ID;
 		this.connectorTopology = ConnectorTopology.empty();
 		this.activeIntersectionIDs = new ConcurrentHashMap<Integer, Boolean>();
@@ -90,15 +106,6 @@ public class RoadContext extends FacilityContext<Road> {
 		}
 	}
 
-	@Override
-	public void put(int id, Road road) {
-		super.put(id, road);
-		if (road != null && !(road instanceof ConnectorRoad)) {
-			this.physicalTopologyVersion.incrementAndGet();
-			this.routingMetricVersion.incrementAndGet();
-		}
-	}
-
 	public Road setAttribute(Road r, String[] att) {
 		if(Integer.parseInt(att[6])!=0)
 			r.addDownStreamRoad(Integer.parseInt(att[6]));
@@ -114,13 +121,33 @@ public class RoadContext extends FacilityContext<Road> {
 		r.setLength(Double.parseDouble(att[18]));
 		return r;
 	}
-	
-	public List<String> getOrigIDList(){
-		List<String> facilityIDList = new ArrayList<String>();
-		for(Road r: this.getAll()) {
-			facilityIDList.add(r.getOrigID());
-		}	
-		return facilityIDList;
+
+	@Override
+	public void put(int id, Road road) {
+		super.put(id, road);
+		if (road != null && !(road instanceof ConnectorRoad)) {
+			this.physicalTopologyVersion.incrementAndGet();
+			this.routingMetricVersion.incrementAndGet();
+		}
+	}
+
+	@Override
+	public void remove(int ID) {
+		Road road = super.get(ID);
+		if (this.activeRoadIDs.remove(ID) != null) {
+			this.activeRoadMarkVersion.incrementAndGet();
+		}
+		for (ConcurrentHashMap<Integer, Boolean> roadIDs : this.enteringVehicleRoadIDs.values()) {
+			roadIDs.remove(ID);
+		}
+		this.travelTimeEstimatorRoads.remove(ID);
+		this.routingMetricRoadVersions.remove(ID);
+		if (road != null) road.clearTravelTimeEstimatorRegistration();
+		super.remove(ID);
+		if (road != null) {
+			this.physicalTopologyVersion.incrementAndGet();
+			this.routingMetricVersion.incrementAndGet();
+		}
 	}
 
 	@Override
@@ -130,12 +157,115 @@ public class RoadContext extends FacilityContext<Road> {
 				: this.connectorTopology.connectorsByInternalID.get(id);
 	}
 
+	public List<String> getOrigIDList(){
+		List<String> facilityIDList = new ArrayList<String>();
+		for(Road r: this.getAll()) {
+			facilityIDList.add(r.getOrigID());
+		}
+		return facilityIDList;
+	}
+
 	public List<Road> getAllSteppableRoads() {
 		ArrayList<Road> roads = new ArrayList<Road>(super.getAll());
 		roads.addAll(this.connectorTopology.connectorsByInternalID.values());
 		roads.sort(Comparator.comparingInt(Road::getID));
 		return roads;
 	}
+
+	// --- Segment lookup and co-simulation views ---
+
+	public ConnectorRoad getConnector(Road sourceRoad, Road targetRoad) {
+		if (sourceRoad == null || targetRoad == null) return null;
+		return getConnector(sourceRoad.getID(), targetRoad.getID());
+	}
+
+	public ConnectorRoad getConnector(int sourceRoadID, int targetRoadID) {
+		return this.connectorTopology.connectorsByMovement.get(new Movement(sourceRoadID, targetRoadID));
+	}
+
+	public ConnectorRoad getConnector(int connectorInternalID) {
+		return this.connectorTopology.connectorsByInternalID.get(connectorInternalID);
+	}
+
+	public ConnectorRoad getConnector(String connectorOrigID) {
+		if (connectorOrigID == null) return null;
+		return this.connectorTopology.connectorsByAlias.get(connectorOrigID);
+	}
+
+	public Road getQueryableRoad(String origID) {
+		if (origID == null) return null;
+		ConnectorRoad connector = getConnector(origID);
+		if (connector != null) return connector;
+		if (ContextCreator.getCityContext() != null) {
+			Road indexedRoad = ContextCreator.getCityContext().findRoadWithOrigID(origID);
+			if (indexedRoad != null) return indexedRoad;
+		}
+		for (Road road : this.getAll()) {
+			if (road != null && origID.equals(road.getOrigID())) return road;
+		}
+		return null;
+	}
+
+	public List<String> getQueryableOrigIDList() {
+		ArrayList<String> result = new ArrayList<String>(getOrigIDList());
+		ArrayList<String> connectorIDs =
+				new ArrayList<String>(this.connectorTopology.connectorsByOrigID.keySet());
+		Collections.sort(connectorIDs);
+		result.addAll(connectorIDs);
+		return result;
+	}
+
+	public List<ConnectorRoad> getAllConnectors() {
+		ArrayList<ConnectorRoad> result =
+				new ArrayList<ConnectorRoad>(this.connectorTopology.connectorsByMovement.values());
+		result.sort(Comparator.comparing(ConnectorRoad::getOrigID));
+		return Collections.unmodifiableList(result);
+	}
+
+	public List<Road> getCoSimPhysicalRoadsSnapshot() {
+		ArrayList<Road> result = new ArrayList<Road>();
+		for (Road road : this.getAll()) {
+			if (road != null && road.getControlType() == Road.COSIM) result.add(road);
+		}
+		result.sort(Comparator.comparing(Road::getOrigID));
+		return Collections.unmodifiableList(result);
+	}
+
+	public List<ConnectorRoad> getCoSimConnectorsSnapshot() {
+		ArrayList<ConnectorRoad> result = new ArrayList<ConnectorRoad>();
+		for (ConnectorRoad connector : this.connectorTopology.connectorsByMovement.values()) {
+			if (connector != null && connector.getControlType() == Road.COSIM) result.add(connector);
+		}
+		result.sort(Comparator.comparing(ConnectorRoad::getOrigID));
+		return Collections.unmodifiableList(result);
+	}
+
+	public List<Road> getCoSimSegmentsSnapshot() {
+		ArrayList<Road> result = new ArrayList<Road>();
+		result.addAll(getCoSimPhysicalRoadsSnapshot());
+		result.addAll(getCoSimConnectorsSnapshot());
+		result.sort(Comparator.comparing(Road::getOrigID));
+		return Collections.unmodifiableList(result);
+	}
+
+	public Set<ConnectorRoad> getConnectorsForIntersection(int intersectionID) {
+		Set<ConnectorRoad> connectors =
+				this.connectorTopology.connectorsByIntersectionID.get(intersectionID);
+		return connectors == null ? Collections.<ConnectorRoad>emptySet() : connectors;
+	}
+
+	public int getQueryableVehicleCount(Road road) {
+		this.connectorTopologyLock.readLock().lock();
+		try {
+			if (road == null) return 0;
+			if (road instanceof ConnectorRoad) return ((ConnectorRoad) road).getVehicleNum();
+			return road.getVehicleNum();
+		} finally {
+			this.connectorTopologyLock.readLock().unlock();
+		}
+	}
+
+	// --- Connector topology and stable movement IDs ---
 
 	/**
 	 * Rebuild the queryable connector-road topology after junction movements and
@@ -170,8 +300,7 @@ public class RoadContext extends FacilityContext<Road> {
 			if (road != null && road.getOrigID() != null) physicalOrigIDs.add(road.getOrigID());
 		}
 
-		LinkedHashMap<Long, ConnectorRoad> connectorsByMovement =
-				new LinkedHashMap<Long, ConnectorRoad>();
+		LinkedHashMap<Movement, ConnectorRoad> connectorsByMovement = new LinkedHashMap<>();
 		LinkedHashMap<Integer, ConnectorRoad> connectorsByInternalID =
 				new LinkedHashMap<Integer, ConnectorRoad>();
 		LinkedHashMap<String, ConnectorRoad> connectorsByOrigID =
@@ -201,8 +330,8 @@ public class RoadContext extends FacilityContext<Road> {
 							|| sourceRoad.getDownStreamJunction() != junction.getID()) {
 						continue;
 					}
-					long movementKey = movementKey(sourceRoad.getID(), targetRoad.getID());
-					if (connectorsByMovement.containsKey(movementKey)) continue;
+					Movement movement = new Movement(sourceRoad.getID(), targetRoad.getID());
+					if (connectorsByMovement.containsKey(movement)) continue;
 
 					ConnectorDefinition definition =
 							connectorDefinition(sourceRoad, targetRoad);
@@ -222,7 +351,7 @@ public class RoadContext extends FacilityContext<Road> {
 					}
 					ConnectorRoad displayCollision = connectorsByAlias.get(connectorOrigID);
 					if (displayCollision != null
-							&& displayCollision.getMovementKey() != movementKey) {
+							&& displayCollision.getMovementKey() != movement.key()) {
 						throw new IllegalStateException("Ambiguous connector ID "
 								+ connectorOrigID + " for movements "
 								+ displayCollision.getSourceRoad().getOrigID() + " -> "
@@ -230,7 +359,7 @@ public class RoadContext extends FacilityContext<Road> {
 								+ sourceRoad.getOrigID() + " -> " + targetRoad.getOrigID());
 					}
 
-					ConnectorRoad connector = previous.connectorsByMovement.get(movementKey);
+					ConnectorRoad connector = previous.connectorsByMovement.get(movement);
 					if (connector == null
 							|| connector.getSourceRoad() != sourceRoad
 							|| connector.getTargetRoad() != targetRoad
@@ -239,15 +368,15 @@ public class RoadContext extends FacilityContext<Road> {
 							|| !usableAliases.equals(connector.getAliases())
 							|| definition.configuredControlType
 									!= connector.getConfiguredControlType()) {
-						connector = new ConnectorRoad(connectorInternalID(movementKey),
-								movementKey, sourceRoad, targetRoad, junction.getID(), connectorOrigID,
+						connector = new ConnectorRoad(connectorInternalID(movement),
+								movement.key(), sourceRoad, targetRoad, junction.getID(), connectorOrigID,
 								usableAliases, definition.configuredControlType, definition.paths);
 					}
 					// Connectors are internal transition state rather than trip endpoints.
 					connector.setCanBeOrigin(true);
 					connector.setCanBeDest(false);
 					if (definition.loadedFromNetXML) explicitConnectorCount++;
-					connectorsByMovement.put(movementKey, connector);
+					connectorsByMovement.put(movement, connector);
 					connectorsByInternalID.put(connector.getID(), connector);
 					connectorsByOrigID.put(connectorOrigID, connector);
 					for (String alias : connector.getAliases()) {
@@ -332,23 +461,77 @@ public class RoadContext extends FacilityContext<Road> {
 		}
 	}
 
-	private int connectorInternalID(long movementKey) {
-		Integer existing = this.connectorIDByMovement.get(movementKey);
+	// Long.hashCode on the packed ID is source XOR target, which clusters adjacent road IDs.
+	// Use an ordered pair for map lookups and keep the packed ID on the connector.
+	private record Movement(int source, int target) {
+		long key() { return movementKey(source, target); }
+	}
+
+	public static long movementKey(int sourceRoadID, int targetRoadID) {
+		return ((long) sourceRoadID << 32) ^ (targetRoadID & 0xffffffffL);
+	}
+
+	private int connectorInternalID(Movement movement) {
+		Integer existing = this.connectorIDByMovement.get(movement);
 		if (existing != null) return existing.intValue();
 		int connectorID = this.nextConnectorInternalID;
 		while (connectorID == -1 || this.connectorTopology.connectorsByInternalID
 				.containsKey(connectorID)) {
 			connectorID--;
 		}
-		this.connectorIDByMovement.put(movementKey, connectorID);
+		this.connectorIDByMovement.put(movement, connectorID);
 		this.nextConnectorInternalID = connectorID == Integer.MIN_VALUE
 				? FIRST_CONNECTOR_INTERNAL_ID : connectorID - 1;
 		return connectorID;
 	}
 
-	public static long movementKey(int sourceRoadID, int targetRoadID) {
-		return ((long) sourceRoadID << 32) ^ (targetRoadID & 0xffffffffL);
+	private static final class ConnectorTopology {
+		final Map<Movement, ConnectorRoad> connectorsByMovement;
+		final Map<Integer, ConnectorRoad> connectorsByInternalID;
+		final Map<String, ConnectorRoad> connectorsByOrigID;
+		final Map<String, ConnectorRoad> connectorsByAlias;
+		final Map<Integer, Integer> intersectionByConnectorID;
+		final Map<Integer, Set<ConnectorRoad>> connectorsByIntersectionID;
+		final Map<Integer, IntersectionRuntime> intersectionRuntimes;
+
+		ConnectorTopology(Map<Movement, ConnectorRoad> connectorsByMovement,
+				Map<Integer, ConnectorRoad> connectorsByInternalID,
+				Map<String, ConnectorRoad> connectorsByOrigID,
+				Map<String, ConnectorRoad> connectorsByAlias,
+				Map<Integer, Integer> intersectionByConnectorID,
+				Map<Integer, Set<ConnectorRoad>> connectorsByIntersectionID,
+				Map<Integer, IntersectionRuntime> intersectionRuntimes) {
+			this.connectorsByMovement = Collections.unmodifiableMap(
+					new LinkedHashMap<>(connectorsByMovement));
+			this.connectorsByInternalID = Collections.unmodifiableMap(
+					new LinkedHashMap<Integer, ConnectorRoad>(connectorsByInternalID));
+			this.connectorsByOrigID = Collections.unmodifiableMap(
+					new LinkedHashMap<String, ConnectorRoad>(connectorsByOrigID));
+			this.connectorsByAlias = Collections.unmodifiableMap(
+					new LinkedHashMap<String, ConnectorRoad>(connectorsByAlias));
+			this.intersectionByConnectorID = Collections.unmodifiableMap(
+					new LinkedHashMap<Integer, Integer>(intersectionByConnectorID));
+			this.connectorsByIntersectionID = Collections.unmodifiableMap(
+					new LinkedHashMap<Integer, Set<ConnectorRoad>>(
+							connectorsByIntersectionID));
+			this.intersectionRuntimes = Collections.unmodifiableMap(
+					new LinkedHashMap<Integer, IntersectionRuntime>(
+							intersectionRuntimes));
+		}
+
+		static ConnectorTopology empty() {
+			return new ConnectorTopology(
+					Collections.<Movement, ConnectorRoad>emptyMap(),
+					Collections.<Integer, ConnectorRoad>emptyMap(),
+					Collections.<String, ConnectorRoad>emptyMap(),
+					Collections.<String, ConnectorRoad>emptyMap(),
+					Collections.<Integer, Integer>emptyMap(),
+					Collections.<Integer, Set<ConnectorRoad>>emptyMap(),
+					Collections.<Integer, IntersectionRuntime>emptyMap());
+		}
 	}
+
+	// --- Imported and inferred connector geometry ---
 
 	private ConnectorDefinition connectorDefinition(Road sourceRoad, Road targetRoad) {
 		String inferredID = ConnectorRoad.buildOrigID(
@@ -506,6 +689,8 @@ public class RoadContext extends FacilityContext<Road> {
 		}
 	}
 
+	// --- Conflicts between connector paths ---
+
 	private void initializeConnectorConflicts(List<ConnectorRoad> connectors,
 			Coordinate intersectionCoordinate) {
 		HashMap<Integer, LinkedHashSet<Integer>> conflictsByConnector =
@@ -559,119 +744,8 @@ public class RoadContext extends FacilityContext<Road> {
 		return false;
 	}
 
-	private void rebuildActiveIntersectionIndexes() {
-		this.connectorTopologyLock.writeLock().lock();
-		try {
-			this.activeIntersectionIDs.clear();
-			for (Map.Entry<Integer, IntersectionRuntime> entry
-					: this.connectorTopology.intersectionRuntimes.entrySet()) {
-				IntersectionRuntime runtime = entry.getValue();
-				if (runtime.hasWork()) {
-					this.activeIntersectionIDs.put(entry.getKey(), Boolean.TRUE);
-				}
-			}
-		} finally {
-			this.connectorTopologyLock.writeLock().unlock();
-		}
-	}
-
-	/** Clear vehicle-scoped connector state before a fast reset or snapshot load. */
-	public synchronized void resetConnectorRuntimeState() {
-		this.connectorTopologyLock.writeLock().lock();
-		try {
-		for (ConnectorRoad connector : this.connectorTopology.connectorsByMovement.values()) {
-			connector.clearRuntimeState();
-		}
-		for (IntersectionRuntime runtime : this.connectorTopology.intersectionRuntimes.values()) {
-			runtime.clearRuntimeState();
-		}
-		this.activeIntersectionIDs.clear();
-		this.dirtyConnectorTravelTimeVersions.clear();
-		} finally {
-			this.connectorTopologyLock.writeLock().unlock();
-		}
-	}
-
-	public ConnectorRoad getConnector(Road sourceRoad, Road targetRoad) {
-		if (sourceRoad == null || targetRoad == null) return null;
-		return getConnector(sourceRoad.getID(), targetRoad.getID());
-	}
-
-	public ConnectorRoad getConnector(int sourceRoadID, int targetRoadID) {
-		return this.connectorTopology.connectorsByMovement.get(
-				movementKey(sourceRoadID, targetRoadID));
-	}
-
-	public ConnectorRoad getConnector(int connectorInternalID) {
-		return this.connectorTopology.connectorsByInternalID.get(connectorInternalID);
-	}
-
-	public ConnectorRoad getConnector(String connectorOrigID) {
-		if (connectorOrigID == null) return null;
-		return this.connectorTopology.connectorsByAlias.get(connectorOrigID);
-	}
-
-	public Road getQueryableRoad(String origID) {
-		if (origID == null) return null;
-		ConnectorRoad connector = getConnector(origID);
-		if (connector != null) return connector;
-		if (ContextCreator.getCityContext() != null) {
-			Road indexedRoad = ContextCreator.getCityContext().findRoadWithOrigID(origID);
-			if (indexedRoad != null) return indexedRoad;
-		}
-		for (Road road : this.getAll()) {
-			if (road != null && origID.equals(road.getOrigID())) return road;
-		}
-		return null;
-	}
-
-	public List<String> getQueryableOrigIDList() {
-		ArrayList<String> result = new ArrayList<String>(getOrigIDList());
-		ArrayList<String> connectorIDs =
-				new ArrayList<String>(this.connectorTopology.connectorsByOrigID.keySet());
-		Collections.sort(connectorIDs);
-		result.addAll(connectorIDs);
-		return result;
-	}
-
-	public List<ConnectorRoad> getAllConnectors() {
-		ArrayList<ConnectorRoad> result =
-				new ArrayList<ConnectorRoad>(this.connectorTopology.connectorsByMovement.values());
-		result.sort(Comparator.comparing(ConnectorRoad::getOrigID));
-		return Collections.unmodifiableList(result);
-	}
-
-	public List<Road> getCoSimPhysicalRoadsSnapshot() {
-		ArrayList<Road> result = new ArrayList<Road>();
-		for (Road road : this.getAll()) {
-			if (road != null && road.getControlType() == Road.COSIM) result.add(road);
-		}
-		result.sort(Comparator.comparing(Road::getOrigID));
-		return Collections.unmodifiableList(result);
-	}
-
-	public List<ConnectorRoad> getCoSimConnectorsSnapshot() {
-		ArrayList<ConnectorRoad> result = new ArrayList<ConnectorRoad>();
-		for (ConnectorRoad connector : this.connectorTopology.connectorsByMovement.values()) {
-			if (connector != null && connector.getControlType() == Road.COSIM) result.add(connector);
-		}
-		result.sort(Comparator.comparing(ConnectorRoad::getOrigID));
-		return Collections.unmodifiableList(result);
-	}
-
-	public List<Road> getCoSimSegmentsSnapshot() {
-		ArrayList<Road> result = new ArrayList<Road>();
-		result.addAll(getCoSimPhysicalRoadsSnapshot());
-		result.addAll(getCoSimConnectorsSnapshot());
-		result.sort(Comparator.comparing(Road::getOrigID));
-		return Collections.unmodifiableList(result);
-	}
-
-	public Set<ConnectorRoad> getConnectorsForIntersection(int intersectionID) {
-		Set<ConnectorRoad> connectors =
-				this.connectorTopology.connectorsByIntersectionID.get(intersectionID);
-		return connectors == null ? Collections.<ConnectorRoad>emptySet() : connectors;
-	}
+	// --- Connector admission, movement and release ---
+	// The intersection owns admission. A connector tracks each admitted vehicle's pose.
 
 	/**
 	 * Register connector membership after the selected ConnectorPath's ordinary
@@ -696,62 +770,6 @@ public class RoadContext extends FacilityContext<Road> {
 		return true;
 		} finally {
 			this.connectorTopologyLock.readLock().unlock();
-		}
-	}
-
-	/** Restore a saved admission without applying new-traffic conflict gates. */
-	public void restoreConnectorVehicle(ConnectorRoad connector, Vehicle vehicle) {
-		this.connectorTopologyLock.readLock().lock();
-		try {
-			if (connector == null || vehicle == null) {
-				throw new IllegalArgumentException("Connector and vehicle are required");
-			}
-			IntersectionRuntime runtime = this.connectorTopology.intersectionRuntimes
-					.get(connector.getIntersectionID());
-			if (runtime == null) {
-				throw new IllegalStateException("Missing intersection runtime for connector "
-						+ connector.getOrigID());
-			}
-			runtime.restoreAdmission(connector, vehicle, ContextCreator.getCurrentTick());
-			this.activeIntersectionIDs.put(connector.getIntersectionID(), Boolean.TRUE);
-		} finally {
-			this.connectorTopologyLock.readLock().unlock();
-		}
-	}
-
-	/**
-	 * Mirror an externally authoritative connector observation without applying
-	 * native admission or conflict gates. CARLA already owns movement at this
-	 * boundary; the runtime state is bookkeeping for queries, visualization, and
-	 * collision diagnostics only.
-	 */
-	public void mirrorAuthoritativeConnectorVehicle(ConnectorRoad connector,
-			Vehicle vehicle) {
-		this.connectorTopologyLock.readLock().lock();
-		try {
-			if (connector == null || vehicle == null) {
-				throw new IllegalArgumentException("Connector and vehicle are required");
-			}
-			IntersectionRuntime runtime = this.connectorTopology.intersectionRuntimes
-					.get(connector.getIntersectionID());
-			if (runtime == null) {
-				throw new IllegalStateException("Missing intersection runtime for connector "
-						+ connector.getOrigID());
-			}
-			runtime.restoreAdmission(connector, vehicle, ContextCreator.getCurrentTick());
-			this.activeIntersectionIDs.put(connector.getIntersectionID(), Boolean.TRUE);
-		} finally {
-			this.connectorTopologyLock.readLock().unlock();
-		}
-	}
-
-	/** Rebuild derived counts and collision state after all saved vehicles return. */
-	public void finishConnectorStateRestore() {
-		rebuildActiveIntersectionIndexes();
-		if (GlobalVariables.ENABLE_INTERSECTION_SWEPT_COLLISION_CHECK) {
-			for (Integer intersectionID : getActiveIntersectionIDsSnapshot()) {
-				processIntersectionState(intersectionID.intValue());
-			}
 		}
 	}
 
@@ -793,16 +811,98 @@ public class RoadContext extends FacilityContext<Road> {
 		}
 	}
 
-	public int getQueryableVehicleCount(Road road) {
+	/**
+	 * Mirror an externally authoritative connector observation without applying
+	 * native admission or conflict gates. CARLA already owns movement at this
+	 * boundary; the runtime state is bookkeeping for queries, visualization, and
+	 * collision diagnostics only.
+	 */
+	public void mirrorAuthoritativeConnectorVehicle(ConnectorRoad connector,
+			Vehicle vehicle) {
 		this.connectorTopologyLock.readLock().lock();
 		try {
-			if (road == null) return 0;
-			if (road instanceof ConnectorRoad) return ((ConnectorRoad) road).getVehicleNum();
-			return road.getVehicleNum();
+			if (connector == null || vehicle == null) {
+				throw new IllegalArgumentException("Connector and vehicle are required");
+			}
+			IntersectionRuntime runtime = this.connectorTopology.intersectionRuntimes
+					.get(connector.getIntersectionID());
+			if (runtime == null) {
+				throw new IllegalStateException("Missing intersection runtime for connector "
+						+ connector.getOrigID());
+			}
+			runtime.restoreAdmission(connector, vehicle, ContextCreator.getCurrentTick());
+			this.activeIntersectionIDs.put(connector.getIntersectionID(), Boolean.TRUE);
 		} finally {
 			this.connectorTopologyLock.readLock().unlock();
 		}
 	}
+
+	// --- Restoring and clearing intersection state ---
+
+	/** Restore a saved admission without applying new-traffic conflict gates. */
+	public void restoreConnectorVehicle(ConnectorRoad connector, Vehicle vehicle) {
+		this.connectorTopologyLock.readLock().lock();
+		try {
+			if (connector == null || vehicle == null) {
+				throw new IllegalArgumentException("Connector and vehicle are required");
+			}
+			IntersectionRuntime runtime = this.connectorTopology.intersectionRuntimes
+					.get(connector.getIntersectionID());
+			if (runtime == null) {
+				throw new IllegalStateException("Missing intersection runtime for connector "
+						+ connector.getOrigID());
+			}
+			runtime.restoreAdmission(connector, vehicle, ContextCreator.getCurrentTick());
+			this.activeIntersectionIDs.put(connector.getIntersectionID(), Boolean.TRUE);
+		} finally {
+			this.connectorTopologyLock.readLock().unlock();
+		}
+	}
+
+	/** Rebuild derived counts and collision state after all saved vehicles return. */
+	public void finishConnectorStateRestore() {
+		rebuildActiveIntersectionIndexes();
+		if (GlobalVariables.ENABLE_INTERSECTION_SWEPT_COLLISION_CHECK) {
+			for (Integer intersectionID : getActiveIntersectionIDsSnapshot()) {
+				processIntersectionState(intersectionID.intValue());
+			}
+		}
+	}
+
+	private void rebuildActiveIntersectionIndexes() {
+		this.connectorTopologyLock.writeLock().lock();
+		try {
+			this.activeIntersectionIDs.clear();
+			for (Map.Entry<Integer, IntersectionRuntime> entry
+					: this.connectorTopology.intersectionRuntimes.entrySet()) {
+				IntersectionRuntime runtime = entry.getValue();
+				if (runtime.hasWork()) {
+					this.activeIntersectionIDs.put(entry.getKey(), Boolean.TRUE);
+				}
+			}
+		} finally {
+			this.connectorTopologyLock.writeLock().unlock();
+		}
+	}
+
+	/** Clear vehicle-scoped connector state before a fast reset or snapshot load. */
+	public synchronized void resetConnectorRuntimeState() {
+		this.connectorTopologyLock.writeLock().lock();
+		try {
+		for (ConnectorRoad connector : this.connectorTopology.connectorsByMovement.values()) {
+			connector.clearRuntimeState();
+		}
+		for (IntersectionRuntime runtime : this.connectorTopology.intersectionRuntimes.values()) {
+			runtime.clearRuntimeState();
+		}
+		this.activeIntersectionIDs.clear();
+		this.dirtyConnectorTravelTimeVersions.clear();
+		} finally {
+			this.connectorTopologyLock.writeLock().unlock();
+		}
+	}
+
+	// --- Active intersections and collision reporting ---
 
 	public List<Integer> getActiveIntersectionIDsSnapshot() {
 		ArrayList<Integer> result =
@@ -824,60 +924,6 @@ public class RoadContext extends FacilityContext<Road> {
 		return result;
 		} finally {
 			this.connectorTopologyLock.readLock().unlock();
-		}
-	}
-
-	/** Mark one connector for estimator refresh without scanning the full topology. */
-	void markConnectorTravelTimeDirty(ConnectorRoad connector) {
-		if (connector == null || this.connectorTopology.connectorsByInternalID
-				.get(connector.getID()) != connector) return;
-		long version = this.connectorTravelTimeDirtyVersion.incrementAndGet();
-		this.dirtyConnectorTravelTimeVersions.put(connector.getID(), Long.valueOf(version));
-	}
-
-	/**
-	 * Capture versioned dirty work. A newer observation replacing a captured version
-	 * cannot be removed by acknowledgement of the older refresh.
-	 */
-	List<ConnectorTravelTimeRefresh> getDirtyConnectorTravelTimeSnapshot() {
-		this.connectorTopologyLock.readLock().lock();
-		try {
-			ArrayList<ConnectorTravelTimeRefresh> result =
-					new ArrayList<ConnectorTravelTimeRefresh>();
-			for (Map.Entry<Integer, Long> entry
-					: this.dirtyConnectorTravelTimeVersions.entrySet()) {
-				ConnectorRoad connector = this.connectorTopology.connectorsByInternalID
-						.get(entry.getKey());
-				if (connector == null) {
-					this.dirtyConnectorTravelTimeVersions.remove(
-							entry.getKey(), entry.getValue());
-					continue;
-				}
-				result.add(new ConnectorTravelTimeRefresh(
-						connector, entry.getValue().longValue()));
-			}
-			result.sort(Comparator.comparing(
-					(ConnectorTravelTimeRefresh refresh) -> refresh.connector.getOrigID())
-					.thenComparingInt(refresh -> refresh.connector.getID()));
-			return result;
-		} finally {
-			this.connectorTopologyLock.readLock().unlock();
-		}
-	}
-
-	void acknowledgeConnectorTravelTimeRefresh(ConnectorTravelTimeRefresh refresh) {
-		if (refresh == null) return;
-		this.dirtyConnectorTravelTimeVersions.remove(refresh.connector.getID(),
-				Long.valueOf(refresh.version));
-	}
-
-	static final class ConnectorTravelTimeRefresh {
-		final ConnectorRoad connector;
-		final long version;
-
-		ConnectorTravelTimeRefresh(ConnectorRoad connector, long version) {
-			this.connector = connector;
-			this.version = version;
 		}
 	}
 
@@ -916,6 +962,14 @@ public class RoadContext extends FacilityContext<Road> {
 		}
 	}
 
+	/** Sequential scheduler hook; the threaded scheduler partitions this same work. */
+	public void stepIntersections() {
+		if (!GlobalVariables.ENABLE_INTERSECTION_SWEPT_COLLISION_CHECK) return;
+		for (Integer intersectionID : getActiveIntersectionIDsSnapshot()) {
+			processIntersectionState(intersectionID.intValue());
+		}
+	}
+
 	public void processIntersectionState(int intersectionID) {
 		this.connectorTopologyLock.readLock().lock();
 		try {
@@ -947,14 +1001,6 @@ public class RoadContext extends FacilityContext<Road> {
 		}
 	}
 
-	/** Sequential scheduler hook; the threaded scheduler partitions this same work. */
-	public void stepIntersections() {
-		if (!GlobalVariables.ENABLE_INTERSECTION_SWEPT_COLLISION_CHECK) return;
-		for (Integer intersectionID : getActiveIntersectionIDsSnapshot()) {
-			processIntersectionState(intersectionID.intValue());
-		}
-	}
-
 	public IntersectionSnapshot getIntersectionSnapshot(int intersectionID) {
 		IntersectionRuntime runtime =
 				this.connectorTopology.intersectionRuntimes.get(intersectionID);
@@ -970,6 +1016,43 @@ public class RoadContext extends FacilityContext<Road> {
 		return connector != null && intersectionHasCollision(connector.getIntersectionID());
 	}
 
+	/** Coherent, immutable result of one intersection collision pass. */
+	public static final class IntersectionSnapshot {
+		private final int intersectionID;
+		private final int tick;
+		private final long version;
+		private final int activeVehicleCount;
+		private final boolean collision;
+		private final Map<String, Integer> connectorVehicleCounts;
+		private final List<String> collisionVehiclePairs;
+
+		private IntersectionSnapshot(int intersectionID, int tick, long version,
+				int activeVehicleCount, boolean collision,
+				Map<String, Integer> connectorVehicleCounts,
+				List<String> collisionVehiclePairs) {
+			this.intersectionID = intersectionID;
+			this.tick = tick;
+			this.version = version;
+			this.activeVehicleCount = activeVehicleCount;
+			this.collision = collision;
+			this.connectorVehicleCounts = Collections.unmodifiableMap(
+					new LinkedHashMap<String, Integer>(connectorVehicleCounts));
+			this.collisionVehiclePairs = Collections.unmodifiableList(
+					new ArrayList<String>(collisionVehiclePairs));
+		}
+
+		static IntersectionSnapshot empty(int intersectionID) {
+			return new IntersectionSnapshot(intersectionID, -1, 0L, 0, false,
+					Collections.<String, Integer>emptyMap(),
+					Collections.<String>emptyList());
+		}
+
+		public long getVersion() { return this.version; }
+		public boolean hasCollision() { return this.collision; }
+	}
+
+	// --- Active roads and scheduler partitions ---
+
 	public void markRoadActive(Road road) {
 		if (road != null) {
 			markTravelTimeEstimatorRelevant(road);
@@ -983,112 +1066,84 @@ public class RoadContext extends FacilityContext<Road> {
 		}
 	}
 
-	public void markTravelTimeEstimatorRelevant(Road road) {
-		if (road != null && !(road instanceof ConnectorRoad)
-				&& road.claimTravelTimeEstimatorRegistration()) {
-			if (super.get(road.getID()) == road) {
-				this.travelTimeEstimatorRoads.put(road.getID(), road);
+	public List<Road> getActiveRoadsSnapshot() {
+		ArrayList<Road> activeRoads = new ArrayList<Road>(this.activeRoadIDs.size());
+		for (Integer roadID : this.activeRoadIDs.keySet()) {
+			Road road = this.get(roadID);
+			if (road != null) {
+				activeRoads.add(road);
 			} else {
-				road.clearTravelTimeEstimatorRegistration();
+				if (this.activeRoadIDs.remove(roadID) != null) {
+					this.activeRoadMarkVersion.incrementAndGet();
+				}
 			}
 		}
+		return activeRoads;
 	}
 
-	/**
-	 * Physical roads that have carried traffic or received observations. Roads stay
-	 * in this set so their historical estimator decay is applied on the same fixed
-	 * refresh schedule; never-used free-flow roads no longer need repeated work.
-	 */
-	public List<Road> getTravelTimeEstimatorRoadsSnapshot() {
-		return new ArrayList<Road>(this.travelTimeEstimatorRoads.values());
-	}
-
-	public long markRoutingMetricChanged(Road road) {
-		long version = this.routingMetricVersion.incrementAndGet();
-		if (!this.routingMetricTrackingEnabled) return version;
-		if (road == null || road instanceof ConnectorRoad
-				|| super.get(road.getID()) != road) return version;
-		this.routingMetricRoadVersions.put(road.getID(), Long.valueOf(version));
-		return version;
-	}
-
-	public void markRoutingMetricsChanged(Collection<? extends Road> roads) {
-		if (roads == null || roads.isEmpty()) return;
-		long version = this.routingMetricVersion.incrementAndGet();
-		if (!this.routingMetricTrackingEnabled) return;
+	public void refreshActiveRoads(Collection<Road> roads) {
+		if (roads == null) {
+			return;
+		}
 		for (Road road : roads) {
-			if (road != null && !(road instanceof ConnectorRoad)
-					&& super.get(road.getID()) == road) {
-				this.routingMetricRoadVersions.put(road.getID(), Long.valueOf(version));
+			if (road == null) {
+				continue;
+			}
+			if (road.hasActiveVehicles()) {
+				markRoadActive(road);
+			} else {
+				this.activeRoadIDs.computeIfPresent(road.getID(), (id, mark) -> {
+					if (road.hasActiveVehicles()) {
+						return mark;
+					}
+					this.activeRoadMarkVersion.incrementAndGet();
+					return null;
+				});
 			}
 		}
 	}
 
-	public boolean isRoutingMetricTrackingEnabled() {
-		return this.routingMetricTrackingEnabled;
-	}
-
-	/** Start retaining per-road versions only when an external delta client exists. */
-	public synchronized long enableRoutingMetricTracking() {
-		if (!this.routingMetricTrackingEnabled) {
-			this.routingMetricRoadVersions.clear();
-			this.routingMetricTrackingEnabled = true;
+	public void refreshActiveRoadPartitions(List<? extends Collection<Road>> partitions) {
+		if (partitions == null) return;
+		for (Collection<Road> partition : partitions) {
+			refreshActiveRoads(partition);
 		}
-		return this.routingMetricVersion.get();
 	}
 
-	public long getRoutingMetricVersion() {
-		return this.routingMetricVersion.get();
+	public long getActiveRoadVersion() {
+		return this.activeRoadMarkVersion.get();
 	}
 
-	public long getPhysicalTopologyVersion() {
-		return this.physicalTopologyVersion.get();
-	}
-
-	public void markPhysicalTopologyChanged(Road road) {
-		if (road == null || road instanceof ConnectorRoad
-				|| super.get(road.getID()) != road) return;
-		this.physicalTopologyVersion.incrementAndGet();
-		this.routingMetricVersion.incrementAndGet();
-	}
-
-	/**
-	 * Capture a version-consistent set of roads changed after a client's cursor.
-	 * Retaining only each road's latest version is sufficient for any cursor age;
-	 * a concurrent later update is deliberately left for the next query.
-	 */
-	public RoutingMetricRefreshSnapshot getRoutingMetricRefreshSnapshot(long afterVersion) {
-		enableRoutingMetricTracking();
-		long throughVersion = this.routingMetricVersion.get();
-		HashSet<Integer> changedRoadIDs = new HashSet<Integer>();
-		for (Map.Entry<Integer, Long> entry : this.routingMetricRoadVersions.entrySet()) {
-			Long version = entry.getValue();
-			if (version != null && version.longValue() > afterVersion
-					&& version.longValue() <= throughVersion) {
-				changedRoadIDs.add(entry.getKey());
+	public void rebuildActiveRoadsFromState() {
+		this.activeRoadIDs.clear();
+		this.enteringVehicleRoadIDs.clear();
+		this.travelTimeEstimatorRoads.clear();
+		this.activeRoadMarkVersion.incrementAndGet();
+		for (Road road : this.getAllSteppableRoads()) {
+			road.clearTravelTimeEstimatorRegistration();
+			if (!(road instanceof ConnectorRoad) && road.hasTravelTimeEstimatorEvidence()) {
+				markTravelTimeEstimatorRelevant(road);
+			}
+			if (road.hasActiveVehicles()) {
+				markRoadActive(road);
+			}
+			for (Vehicle vehicle : road.getEnteringVehicleQueueSnapshot()) {
+				registerEnteringVehicle(road, vehicle);
 			}
 		}
-		ArrayList<Road> roads = new ArrayList<Road>(changedRoadIDs.size());
-		for (Integer roadID : changedRoadIDs) {
-			Road road = super.get(roadID.intValue());
-			if (road != null) roads.add(road);
-		}
-		roads.sort(Comparator.comparingInt(Road::getID));
-		return new RoutingMetricRefreshSnapshot(throughVersion, roads, false);
+		rebuildActiveIntersectionIndexes();
 	}
 
-	public static final class RoutingMetricRefreshSnapshot {
-		public final long throughVersion;
-		public final List<Road> roads;
-		public final boolean snapshotRequired;
-
-		RoutingMetricRefreshSnapshot(long throughVersion, List<Road> roads,
-				boolean snapshotRequired) {
-			this.throughVersion = throughVersion;
-			this.roads = Collections.unmodifiableList(roads);
-			this.snapshotRequired = snapshotRequired;
-		}
+	public int getActiveRoadCount() {
+		return this.activeRoadIDs.size();
 	}
+
+	public boolean isRoadActive(int roadID) {
+		return this.activeRoadIDs.containsKey(roadID);
+	}
+
+	// --- Departure queue ownership ---
+	// The vehicle index identifies which roads to check when an entry is cancelled or transferred.
 
 	public void registerEnteringVehicle(Road road, Vehicle vehicle) {
 		if (road == null || vehicle == null) return;
@@ -1215,127 +1270,173 @@ public class RoadContext extends FacilityContext<Road> {
 		roads.add(road);
 	}
 
-	public List<Road> getActiveRoadsSnapshot() {
-		ArrayList<Road> activeRoads = new ArrayList<Road>(this.activeRoadIDs.size());
-		for (Integer roadID : this.activeRoadIDs.keySet()) {
-			Road road = this.get(roadID);
-			if (road != null) {
-				activeRoads.add(road);
+	// --- Travel time refresh ---
+	// Versioned acknowledgements keep a later observation pending if it arrives during refresh.
+
+	public void markTravelTimeEstimatorRelevant(Road road) {
+		if (road != null && !(road instanceof ConnectorRoad)
+				&& road.claimTravelTimeEstimatorRegistration()) {
+			if (super.get(road.getID()) == road) {
+				this.travelTimeEstimatorRoads.put(road.getID(), road);
 			} else {
-				if (this.activeRoadIDs.remove(roadID) != null) {
-					this.activeRoadMarkVersion.incrementAndGet();
+				road.clearTravelTimeEstimatorRegistration();
+			}
+		}
+	}
+
+	/**
+	 * Physical roads that have carried traffic or received observations. Roads stay
+	 * in this set so their historical estimator decay is applied on the same fixed
+	 * refresh schedule; never-used free-flow roads no longer need repeated work.
+	 */
+	public List<Road> getTravelTimeEstimatorRoadsSnapshot() {
+		return new ArrayList<Road>(this.travelTimeEstimatorRoads.values());
+	}
+
+	/** Mark one connector for estimator refresh without scanning the full topology. */
+	void markConnectorTravelTimeDirty(ConnectorRoad connector) {
+		if (connector == null || this.connectorTopology.connectorsByInternalID
+				.get(connector.getID()) != connector) return;
+		long version = this.connectorTravelTimeDirtyVersion.incrementAndGet();
+		this.dirtyConnectorTravelTimeVersions.put(connector.getID(), Long.valueOf(version));
+	}
+
+	/**
+	 * Capture versioned dirty work. A newer observation replacing a captured version
+	 * cannot be removed by acknowledgement of the older refresh.
+	 */
+	List<ConnectorTravelTimeRefresh> getDirtyConnectorTravelTimeSnapshot() {
+		this.connectorTopologyLock.readLock().lock();
+		try {
+			ArrayList<ConnectorTravelTimeRefresh> result =
+					new ArrayList<ConnectorTravelTimeRefresh>();
+			for (Map.Entry<Integer, Long> entry
+					: this.dirtyConnectorTravelTimeVersions.entrySet()) {
+				ConnectorRoad connector = this.connectorTopology.connectorsByInternalID
+						.get(entry.getKey());
+				if (connector == null) {
+					this.dirtyConnectorTravelTimeVersions.remove(
+							entry.getKey(), entry.getValue());
+					continue;
 				}
+				result.add(new ConnectorTravelTimeRefresh(
+						connector, entry.getValue().longValue()));
 			}
+			result.sort(Comparator.comparing(
+					(ConnectorTravelTimeRefresh refresh) -> refresh.connector.getOrigID())
+					.thenComparingInt(refresh -> refresh.connector.getID()));
+			return result;
+		} finally {
+			this.connectorTopologyLock.readLock().unlock();
 		}
-		return activeRoads;
 	}
 
-	public void refreshActiveRoads(Collection<Road> roads) {
-		if (roads == null) {
-			return;
+	void acknowledgeConnectorTravelTimeRefresh(ConnectorTravelTimeRefresh refresh) {
+		if (refresh == null) return;
+		this.dirtyConnectorTravelTimeVersions.remove(refresh.connector.getID(),
+				Long.valueOf(refresh.version));
+	}
+
+	static final class ConnectorTravelTimeRefresh {
+		final ConnectorRoad connector;
+		final long version;
+
+		ConnectorTravelTimeRefresh(ConnectorRoad connector, long version) {
+			this.connector = connector;
+			this.version = version;
 		}
+	}
+
+	// --- Routing metrics and topology versions ---
+
+	public long markRoutingMetricChanged(Road road) {
+		long version = this.routingMetricVersion.incrementAndGet();
+		if (!this.routingMetricTrackingEnabled) return version;
+		if (road == null || road instanceof ConnectorRoad
+				|| super.get(road.getID()) != road) return version;
+		this.routingMetricRoadVersions.put(road.getID(), Long.valueOf(version));
+		return version;
+	}
+
+	public void markRoutingMetricsChanged(Collection<? extends Road> roads) {
+		if (roads == null || roads.isEmpty()) return;
+		long version = this.routingMetricVersion.incrementAndGet();
+		if (!this.routingMetricTrackingEnabled) return;
 		for (Road road : roads) {
-			if (road == null) {
-				continue;
-			}
-			if (road.hasActiveVehicles()) {
-				markRoadActive(road);
-			} else {
-				this.activeRoadIDs.computeIfPresent(road.getID(), (id, mark) -> {
-					if (road.hasActiveVehicles()) {
-						return mark;
-					}
-					this.activeRoadMarkVersion.incrementAndGet();
-					return null;
-				});
+			if (road != null && !(road instanceof ConnectorRoad)
+					&& super.get(road.getID()) == road) {
+				this.routingMetricRoadVersions.put(road.getID(), Long.valueOf(version));
 			}
 		}
 	}
 
-	public void refreshActiveRoadPartitions(List<? extends Collection<Road>> partitions) {
-		if (partitions == null) return;
-		for (Collection<Road> partition : partitions) {
-			refreshActiveRoads(partition);
+	public boolean isRoutingMetricTrackingEnabled() {
+		return this.routingMetricTrackingEnabled;
+	}
+
+	/** Start retaining per-road versions only when an external delta client exists. */
+	public synchronized long enableRoutingMetricTracking() {
+		if (!this.routingMetricTrackingEnabled) {
+			this.routingMetricRoadVersions.clear();
+			this.routingMetricTrackingEnabled = true;
 		}
+		return this.routingMetricVersion.get();
 	}
 
-	public long getActiveRoadVersion() {
-		return this.activeRoadMarkVersion.get();
+	public long getRoutingMetricVersion() {
+		return this.routingMetricVersion.get();
 	}
 
-	public void rebuildActiveRoadsFromState() {
-		this.activeRoadIDs.clear();
-		this.enteringVehicleRoadIDs.clear();
-		this.travelTimeEstimatorRoads.clear();
-		this.activeRoadMarkVersion.incrementAndGet();
-		for (Road road : this.getAllSteppableRoads()) {
-			road.clearTravelTimeEstimatorRegistration();
-			if (!(road instanceof ConnectorRoad) && road.hasTravelTimeEstimatorEvidence()) {
-				markTravelTimeEstimatorRelevant(road);
+	public long getPhysicalTopologyVersion() {
+		return this.physicalTopologyVersion.get();
+	}
+
+	public void markPhysicalTopologyChanged(Road road) {
+		if (road == null || road instanceof ConnectorRoad
+				|| super.get(road.getID()) != road) return;
+		this.physicalTopologyVersion.incrementAndGet();
+		this.routingMetricVersion.incrementAndGet();
+	}
+
+	/**
+	 * Capture a version-consistent set of roads changed after a client's cursor.
+	 * Retaining only each road's latest version is sufficient for any cursor age;
+	 * a concurrent later update is deliberately left for the next query.
+	 */
+	public RoutingMetricRefreshSnapshot getRoutingMetricRefreshSnapshot(long afterVersion) {
+		enableRoutingMetricTracking();
+		long throughVersion = this.routingMetricVersion.get();
+		HashSet<Integer> changedRoadIDs = new HashSet<Integer>();
+		for (Map.Entry<Integer, Long> entry : this.routingMetricRoadVersions.entrySet()) {
+			Long version = entry.getValue();
+			if (version != null && version.longValue() > afterVersion
+					&& version.longValue() <= throughVersion) {
+				changedRoadIDs.add(entry.getKey());
 			}
-			if (road.hasActiveVehicles()) {
-				markRoadActive(road);
-			}
-			for (Vehicle vehicle : road.getEnteringVehicleQueueSnapshot()) {
-				registerEnteringVehicle(road, vehicle);
-			}
 		}
-		rebuildActiveIntersectionIndexes();
-	}
-
-	public int getActiveRoadCount() {
-		return this.activeRoadIDs.size();
-	}
-
-	public boolean isRoadActive(int roadID) {
-		return this.activeRoadIDs.containsKey(roadID);
-	}
-
-	private static final class ConnectorTopology {
-		final Map<Long, ConnectorRoad> connectorsByMovement;
-		final Map<Integer, ConnectorRoad> connectorsByInternalID;
-		final Map<String, ConnectorRoad> connectorsByOrigID;
-		final Map<String, ConnectorRoad> connectorsByAlias;
-		final Map<Integer, Integer> intersectionByConnectorID;
-		final Map<Integer, Set<ConnectorRoad>> connectorsByIntersectionID;
-		final Map<Integer, IntersectionRuntime> intersectionRuntimes;
-
-		ConnectorTopology(Map<Long, ConnectorRoad> connectorsByMovement,
-				Map<Integer, ConnectorRoad> connectorsByInternalID,
-				Map<String, ConnectorRoad> connectorsByOrigID,
-				Map<String, ConnectorRoad> connectorsByAlias,
-				Map<Integer, Integer> intersectionByConnectorID,
-				Map<Integer, Set<ConnectorRoad>> connectorsByIntersectionID,
-				Map<Integer, IntersectionRuntime> intersectionRuntimes) {
-			this.connectorsByMovement = Collections.unmodifiableMap(
-					new LinkedHashMap<Long, ConnectorRoad>(connectorsByMovement));
-			this.connectorsByInternalID = Collections.unmodifiableMap(
-					new LinkedHashMap<Integer, ConnectorRoad>(connectorsByInternalID));
-			this.connectorsByOrigID = Collections.unmodifiableMap(
-					new LinkedHashMap<String, ConnectorRoad>(connectorsByOrigID));
-			this.connectorsByAlias = Collections.unmodifiableMap(
-					new LinkedHashMap<String, ConnectorRoad>(connectorsByAlias));
-			this.intersectionByConnectorID = Collections.unmodifiableMap(
-					new LinkedHashMap<Integer, Integer>(intersectionByConnectorID));
-			this.connectorsByIntersectionID = Collections.unmodifiableMap(
-					new LinkedHashMap<Integer, Set<ConnectorRoad>>(
-							connectorsByIntersectionID));
-			this.intersectionRuntimes = Collections.unmodifiableMap(
-					new LinkedHashMap<Integer, IntersectionRuntime>(
-							intersectionRuntimes));
+		ArrayList<Road> roads = new ArrayList<Road>(changedRoadIDs.size());
+		for (Integer roadID : changedRoadIDs) {
+			Road road = super.get(roadID.intValue());
+			if (road != null) roads.add(road);
 		}
+		roads.sort(Comparator.comparingInt(Road::getID));
+		return new RoutingMetricRefreshSnapshot(throughVersion, roads, false);
+	}
 
-		static ConnectorTopology empty() {
-			return new ConnectorTopology(
-					Collections.<Long, ConnectorRoad>emptyMap(),
-					Collections.<Integer, ConnectorRoad>emptyMap(),
-					Collections.<String, ConnectorRoad>emptyMap(),
-					Collections.<String, ConnectorRoad>emptyMap(),
-					Collections.<Integer, Integer>emptyMap(),
-					Collections.<Integer, Set<ConnectorRoad>>emptyMap(),
-					Collections.<Integer, IntersectionRuntime>emptyMap());
+	public static final class RoutingMetricRefreshSnapshot {
+		public final long throughVersion;
+		public final List<Road> roads;
+		public final boolean snapshotRequired;
+
+		RoutingMetricRefreshSnapshot(long throughVersion, List<Road> roads,
+				boolean snapshotRequired) {
+			this.throughVersion = throughVersion;
+			this.roads = Collections.unmodifiableList(roads);
+			this.snapshotRequired = snapshotRequired;
 		}
 	}
+
+	// --- Per-intersection runtime ---
 
 	private static final class IntersectionRuntime {
 		static final int BLOCKED = 0;
@@ -1369,6 +1470,105 @@ public class RoadContext extends FacilityContext<Road> {
 					&& previous == null && !this.activeAdmissionByVehicle.isEmpty()) {
 				processCollisionCheck(ContextCreator.getCurrentTick());
 			}
+		}
+
+		// --- Admission and occupancy ---
+
+		synchronized int tryAdmit(ConnectorRoad connector,
+				ConnectorRoad.ConnectorPath connectorPath, Vehicle vehicle,
+				boolean requireClearPath, int tick) {
+			if (connector == null || connectorPath == null || vehicle == null
+					|| !this.connectors.contains(connector)
+					|| connector.getLane(connectorPath) == null) {
+				return BLOCKED;
+			}
+			Admission existing = this.activeAdmissionByVehicle.get(vehicle.getID());
+			if (existing != null) {
+				return existing.vehicle == vehicle && existing.connector == connector
+						&& existing.connectorPath == connectorPath
+						? ALREADY_ADMITTED : BLOCKED;
+			}
+			if (requireClearPath) {
+				for (Admission occupied : this.activeAdmissionByVehicle.values()) {
+					if (occupied.connector == connector
+							&& occupied.connectorPath == connectorPath) {
+						return BLOCKED;
+					}
+				}
+			}
+			if (GlobalVariables.ENABLE_INTERSECTION_SWEPT_COLLISION_CHECK) {
+				if (!this.activeCollisionVehicleIDs.isEmpty()) return BLOCKED;
+				for (Admission occupied : this.activeAdmissionByVehicle.values()) {
+					if (connector != occupied.connector
+							&& connector.conflictsWith(occupied.connector)) {
+						return BLOCKED;
+					}
+				}
+			}
+			connector.registerVehicle(vehicle, tick);
+			this.activeAdmissionByVehicle.put(vehicle.getID(),
+					new Admission(vehicle, connector, connectorPath,
+							++this.eventSequence, tick));
+			this.recentlyDepartedStates.remove(vehicle.getID());
+			return ADMITTED;
+		}
+
+		void update(ConnectorRoad connector, Vehicle vehicle, int tick) {
+			synchronized (this) {
+				if (!ownsAdmission(connector, vehicle)) return;
+			}
+			connector.updateVehicle(vehicle, tick);
+		}
+
+		synchronized boolean release(ConnectorRoad connector, Vehicle vehicle,
+				boolean retainFinalSweep) {
+			if (connector == null || vehicle == null) return false;
+			Admission admission = this.activeAdmissionByVehicle.get(vehicle.getID());
+			if (admission == null || admission.vehicle != vehicle
+					|| admission.connector != connector) return false;
+			ConnectorRoad.ConnectorVehicleState finalState = retainFinalSweep
+					&& GlobalVariables.ENABLE_INTERSECTION_SWEPT_COLLISION_CHECK
+					? connector.getVehicleState(vehicle) : null;
+			this.activeAdmissionByVehicle.remove(vehicle.getID());
+			this.activeCollisionVehicleIDs.remove(vehicle.getID());
+			connector.unregisterVehicle(vehicle);
+			if (finalState != null) {
+				this.recentlyDepartedStates.put(vehicle.getID(),
+						new DepartedVehicleState(finalState, admission.admissionSequence,
+								++this.eventSequence, admission.admissionTick));
+			}
+			return true;
+		}
+
+		private boolean ownsAdmission(ConnectorRoad connector, Vehicle vehicle) {
+			if (connector == null || vehicle == null) return false;
+			Admission admission = this.activeAdmissionByVehicle.get(vehicle.getID());
+			return admission != null && admission.vehicle == vehicle
+					&& admission.connector == connector;
+		}
+
+		synchronized boolean hasWork() {
+			return !this.activeAdmissionByVehicle.isEmpty()
+					|| !this.recentlyDepartedStates.isEmpty();
+		}
+
+		synchronized int getVehicleCount() {
+			return this.activeAdmissionByVehicle.size();
+		}
+
+		IntersectionSnapshot getSnapshot() {
+			return this.snapshot;
+		}
+
+		// --- Topology changes and state restoration ---
+
+		synchronized boolean matchesTopology(Coordinate anchor,
+				Set<ConnectorRoad> candidateConnectors) {
+			double longitude = anchor == null ? Double.NaN : anchor.x;
+			double latitude = anchor == null ? Double.NaN : anchor.y;
+			return this.connectors.equals(candidateConnectors)
+					&& Double.compare(this.anchorLongitude, longitude) == 0
+					&& Double.compare(this.anchorLatitude, latitude) == 0;
 		}
 
 		private void recoverActiveAdmissions(IntersectionRuntime previous) {
@@ -1417,61 +1617,6 @@ public class RoadContext extends FacilityContext<Road> {
 			}
 		}
 
-		synchronized boolean matchesTopology(Coordinate anchor,
-				Set<ConnectorRoad> candidateConnectors) {
-			double longitude = anchor == null ? Double.NaN : anchor.x;
-			double latitude = anchor == null ? Double.NaN : anchor.y;
-			return this.connectors.equals(candidateConnectors)
-					&& Double.compare(this.anchorLongitude, longitude) == 0
-					&& Double.compare(this.anchorLatitude, latitude) == 0;
-		}
-
-		synchronized int tryAdmit(ConnectorRoad connector,
-				ConnectorRoad.ConnectorPath connectorPath, Vehicle vehicle,
-				boolean requireClearPath, int tick) {
-			if (connector == null || connectorPath == null || vehicle == null
-					|| !this.connectors.contains(connector)
-					|| connector.getLane(connectorPath) == null) {
-				return BLOCKED;
-			}
-			Admission existing = this.activeAdmissionByVehicle.get(vehicle.getID());
-			if (existing != null) {
-				return existing.vehicle == vehicle && existing.connector == connector
-						&& existing.connectorPath == connectorPath
-						? ALREADY_ADMITTED : BLOCKED;
-			}
-			if (requireClearPath) {
-				for (Admission occupied : this.activeAdmissionByVehicle.values()) {
-					if (occupied.connector == connector
-							&& occupied.connectorPath == connectorPath) {
-						return BLOCKED;
-					}
-				}
-			}
-			if (GlobalVariables.ENABLE_INTERSECTION_SWEPT_COLLISION_CHECK) {
-				if (!this.activeCollisionVehicleIDs.isEmpty()) return BLOCKED;
-				for (Admission occupied : this.activeAdmissionByVehicle.values()) {
-					if (connector != occupied.connector
-							&& connector.conflictsWith(occupied.connector)) {
-						return BLOCKED;
-					}
-				}
-			}
-			connector.registerVehicle(vehicle, tick);
-			this.activeAdmissionByVehicle.put(vehicle.getID(),
-					new Admission(vehicle, connector, connectorPath,
-							++this.eventSequence, tick));
-			this.recentlyDepartedStates.remove(vehicle.getID());
-			return ADMITTED;
-		}
-
-		void update(ConnectorRoad connector, Vehicle vehicle, int tick) {
-			synchronized (this) {
-				if (!ownsAdmission(connector, vehicle)) return;
-			}
-			connector.updateVehicle(vehicle, tick);
-		}
-
 		synchronized boolean restoreAdmission(ConnectorRoad connector, Vehicle vehicle,
 				int tick) {
 			if (connector == null || vehicle == null || !this.connectors.contains(connector)) {
@@ -1497,46 +1642,6 @@ public class RoadContext extends FacilityContext<Road> {
 			return true;
 		}
 
-		synchronized boolean release(ConnectorRoad connector, Vehicle vehicle,
-				boolean retainFinalSweep) {
-			if (connector == null || vehicle == null) return false;
-			Admission admission = this.activeAdmissionByVehicle.get(vehicle.getID());
-			if (admission == null || admission.vehicle != vehicle
-					|| admission.connector != connector) return false;
-			ConnectorRoad.ConnectorVehicleState finalState = retainFinalSweep
-					&& GlobalVariables.ENABLE_INTERSECTION_SWEPT_COLLISION_CHECK
-					? connector.getVehicleState(vehicle) : null;
-			this.activeAdmissionByVehicle.remove(vehicle.getID());
-			this.activeCollisionVehicleIDs.remove(vehicle.getID());
-			connector.unregisterVehicle(vehicle);
-			if (finalState != null) {
-				this.recentlyDepartedStates.put(vehicle.getID(),
-						new DepartedVehicleState(finalState, admission.admissionSequence,
-								++this.eventSequence, admission.admissionTick));
-			}
-			return true;
-		}
-
-		private boolean ownsAdmission(ConnectorRoad connector, Vehicle vehicle) {
-			if (connector == null || vehicle == null) return false;
-			Admission admission = this.activeAdmissionByVehicle.get(vehicle.getID());
-			return admission != null && admission.vehicle == vehicle
-					&& admission.connector == connector;
-		}
-
-		synchronized boolean hasWork() {
-			return !this.activeAdmissionByVehicle.isEmpty()
-					|| !this.recentlyDepartedStates.isEmpty();
-		}
-
-		synchronized int getVehicleCount() {
-			return this.activeAdmissionByVehicle.size();
-		}
-
-		IntersectionSnapshot getSnapshot() {
-			return this.snapshot;
-		}
-
 		synchronized void clearRuntimeState() {
 			this.activeAdmissionByVehicle.clear();
 			this.recentlyDepartedStates.clear();
@@ -1545,6 +1650,8 @@ public class RoadContext extends FacilityContext<Road> {
 			this.snapshotVersion = 0L;
 			this.eventSequence = 0L;
 		}
+
+		// --- Collision checks in local coordinates ---
 
 		synchronized void processCollisionCheck(int tick) {
 			if (!GlobalVariables.ENABLE_INTERSECTION_SWEPT_COLLISION_CHECK) {
@@ -1658,6 +1765,27 @@ public class RoadContext extends FacilityContext<Road> {
 			return connectorCounts;
 		}
 
+		private boolean finiteState(ConnectorRoad.ConnectorVehicleState state) {
+			return state != null
+					&& Double.isFinite(state.getPreviousLongitude())
+					&& Double.isFinite(state.getPreviousLatitude())
+					&& Double.isFinite(state.getLongitude())
+					&& Double.isFinite(state.getLatitude())
+					&& Double.isFinite(state.getLength());
+		}
+
+		private double[] localMeters(double longitude, double latitude,
+				double anchorLongitude, double anchorLatitude) {
+			double anchorLatRadians = Math.toRadians(anchorLatitude);
+			double x = EARTH_RADIUS_METERS * Math.cos(anchorLatRadians)
+					* Math.toRadians(longitude - anchorLongitude);
+			double y = EARTH_RADIUS_METERS
+					* Math.toRadians(latitude - anchorLatitude);
+			return new double[] { x, y };
+		}
+
+		// --- Admission and collision records ---
+
 		private static final class Admission {
 			final Vehicle vehicle;
 			final ConnectorRoad connector;
@@ -1723,79 +1851,6 @@ public class RoadContext extends FacilityContext<Road> {
 				return this.releaseSequence >= other.admissionSequence
 						&& other.releaseSequence >= this.admissionSequence;
 			}
-		}
-
-		private boolean finiteState(ConnectorRoad.ConnectorVehicleState state) {
-			return state != null
-					&& Double.isFinite(state.getPreviousLongitude())
-					&& Double.isFinite(state.getPreviousLatitude())
-					&& Double.isFinite(state.getLongitude())
-					&& Double.isFinite(state.getLatitude())
-					&& Double.isFinite(state.getLength());
-		}
-
-		private double[] localMeters(double longitude, double latitude,
-				double anchorLongitude, double anchorLatitude) {
-			double anchorLatRadians = Math.toRadians(anchorLatitude);
-			double x = EARTH_RADIUS_METERS * Math.cos(anchorLatRadians)
-					* Math.toRadians(longitude - anchorLongitude);
-			double y = EARTH_RADIUS_METERS
-					* Math.toRadians(latitude - anchorLatitude);
-			return new double[] { x, y };
-		}
-	}
-
-	/** Coherent, immutable result of one intersection collision pass. */
-	public static final class IntersectionSnapshot {
-		private final int intersectionID;
-		private final int tick;
-		private final long version;
-		private final int activeVehicleCount;
-		private final boolean collision;
-		private final Map<String, Integer> connectorVehicleCounts;
-		private final List<String> collisionVehiclePairs;
-
-		private IntersectionSnapshot(int intersectionID, int tick, long version,
-				int activeVehicleCount, boolean collision,
-				Map<String, Integer> connectorVehicleCounts,
-				List<String> collisionVehiclePairs) {
-			this.intersectionID = intersectionID;
-			this.tick = tick;
-			this.version = version;
-			this.activeVehicleCount = activeVehicleCount;
-			this.collision = collision;
-			this.connectorVehicleCounts = Collections.unmodifiableMap(
-					new LinkedHashMap<String, Integer>(connectorVehicleCounts));
-			this.collisionVehiclePairs = Collections.unmodifiableList(
-					new ArrayList<String>(collisionVehiclePairs));
-		}
-
-		static IntersectionSnapshot empty(int intersectionID) {
-			return new IntersectionSnapshot(intersectionID, -1, 0L, 0, false,
-					Collections.<String, Integer>emptyMap(),
-					Collections.<String>emptyList());
-		}
-
-		public long getVersion() { return this.version; }
-		public boolean hasCollision() { return this.collision; }
-	}
-
-	@Override
-	public void remove(int ID) {
-		Road road = super.get(ID);
-		if (this.activeRoadIDs.remove(ID) != null) {
-			this.activeRoadMarkVersion.incrementAndGet();
-		}
-		for (ConcurrentHashMap<Integer, Boolean> roadIDs : this.enteringVehicleRoadIDs.values()) {
-			roadIDs.remove(ID);
-		}
-		this.travelTimeEstimatorRoads.remove(ID);
-		this.routingMetricRoadVersions.remove(ID);
-		if (road != null) road.clearTravelTimeEstimatorRegistration();
-		super.remove(ID);
-		if (road != null) {
-			this.physicalTopologyVersion.incrementAndGet();
-			this.routingMetricVersion.incrementAndGet();
 		}
 	}
 }

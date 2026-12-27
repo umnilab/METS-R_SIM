@@ -26,8 +26,6 @@ import mets_r.mobility.Vehicle;
  * as an output file saving code, a network connection code, or some other local
  * form of analysis) can use to easily gather the results of the model without
  * intrusively interrupting or impacting its operation.
- * 
- * @author Christopher Thompson
  **/
 
 public class DataCollector {
