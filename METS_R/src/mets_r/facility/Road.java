@@ -1774,8 +1774,7 @@ public class Road {
 		double prior = freeFlowTravelTime();
 		double previousEstimate = Math.max(prior,
 				finiteNonNegative(this.travelTime, prior));
-		double historyReliability = this.effectiveTravelTimeSampleCount
-				/ (this.effectiveTravelTimeSampleCount + TRAVEL_TIME_PRIOR_SAMPLE_STRENGTH);
+		double historyReliability = travelTimeHistoryWeight();
 		double completedMean = Math.max(prior,
 				finiteNonNegative(this.completedTravelTimeMean, prior));
 		double newTravelTime = prior + historyReliability * (completedMean - prior);
@@ -1800,7 +1799,7 @@ public class Road {
 			// increase their reliability continuously with the stopped share. Because
 			// liveSupport is strictly below one, liveWeight remains safe for the
 			// percentile odds conversion without an artificial upper cap.
-			liveWeight = liveSupport * (0.55 + 0.45 * stoppedFraction);
+			liveWeight = travelTimeLiveWeight(liveSupport, stoppedFraction);
 			newTravelTime = (1.0 - liveWeight) * newTravelTime + liveWeight * liveEstimate;
 		}
 
@@ -1982,6 +1981,23 @@ public class Road {
 
 	public synchronized double getTravelTimeEffectiveSampleCount() {
 		return this.effectiveTravelTimeSampleCount;
+	}
+
+	private double travelTimeHistoryWeight() {
+		return effectiveTravelTimeSampleCount
+				/ (effectiveTravelTimeSampleCount + TRAVEL_TIME_PRIOR_SAMPLE_STRENGTH);
+	}
+
+	private static double travelTimeLiveWeight(double support, double stoppedFraction) {
+		return support * (0.55 + 0.45 * stoppedFraction);
+	}
+
+	/** Share of the mean still based on free flow, before refresh bounds. */
+	public synchronized double getTravelTimePriorWeight() {
+		double support = liveTravelTimeVehicleCount
+				/ (liveTravelTimeVehicleCount + TRAVEL_TIME_LIVE_SUPPORT_STRENGTH);
+		return (1.0 - travelTimeHistoryWeight())
+				* (1.0 - travelTimeLiveWeight(support, getTravelTimeStoppedFraction()));
 	}
 
 	public synchronized double getTravelTimeSampleAgeSeconds() {

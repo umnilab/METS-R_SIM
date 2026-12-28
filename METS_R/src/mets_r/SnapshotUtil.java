@@ -2021,12 +2021,7 @@ public class SnapshotUtil {
 		if (sharableMap != null) {
 			for (Map.Entry<?, ?> entry : sharableMap.entrySet()) {
 				int destZone = toInt(entry.getKey());
-				Queue<Request> queue = z.getSharableRequestForTaxi().get(destZone);
-				if (queue == null) {
-					queue = new LinkedList<Request>();
-					z.getSharableRequestForTaxi().put(destZone, queue);
-				}
-				restoreRequestQueue(queue, (List<?>) entry.getValue());
+				restoreRequestQueue(z.getOrCreateSharableTaxiQueue(destZone), (List<?>) entry.getValue());
 			}
 		}
 

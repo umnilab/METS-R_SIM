@@ -106,6 +106,7 @@ public class Vehicle {
 	private static final double COINCIDENT_WAYPOINT_TOLERANCE_METERS = 0.001;
 	private static final double AUTHORITATIVE_LANE_ENDPOINT_TOLERANCE_METERS = 0.05;
 	private static final double MANDATORY_LANE_CHANGE_THRESHOLD_BUFFER_METERS = 0.1;
+	private static final double BLOCKED_LANE_CHANGE_WAIT_SECONDS = 30.0;
 	private static final int RECOVERY_LOOP_LOOKAHEAD_ROADS = 4;
 	private static final double STOP_LINE_WAIT_DISTANCE_METERS = 1.0;
 
@@ -3234,6 +3235,7 @@ public class Vehicle {
 				|| this.road == null || this.road.getNumberOfLanes() <= 1
 				|| !this.currentRoadHasLaneConnectingTo(this.getNextLane());
 		if (noUsableLaneChangingZone
+				|| this.canRecoverBlockedLaneChange()
 				|| this.isRoadTraversalPatienceDepletedAtLaneFront()) {
 			this.requestMissedLaneTransitionRecovery();
 			if (!this.hasIncompleteMandatoryLaneChange()) {
@@ -3249,6 +3251,18 @@ public class Vehicle {
 		}
 		double distanceUntilHold = Math.max(0.0, this.distance_ - holdDistance);
 		return Math.min(Math.max(0.0, requestedDx), distanceUntilHold);
+	}
+
+	// Two vehicles preparing opposite lane changes can hold each other indefinitely.
+	// Only request early recovery when the actual lane can serve the same route.
+	private boolean canRecoverBlockedLaneChange() {
+		if (this.stuckTime * GlobalVariables.SIMULATION_STEP_SIZE < BLOCKED_LANE_CHANGE_WAIT_SECONDS
+				|| this.getLane().firstVehicle() != this || this.road.getControlType() == Road.COSIM
+				|| !this.pathStartsWithCurrentAnd(this.nextRoad_)) return false;
+		for (Lane successor : this.nextRoad_.getLanes()) {
+			if (this.isFeasibleRecoveryTransition(successor)) return true;
+		}
+		return false;
 	}
 
 	private boolean hasIncompleteMandatoryLaneChange() {
@@ -4199,6 +4213,13 @@ public class Vehicle {
 		// No safe road exists from which to retry. Preserve the trip and last pose,
 		// but detach the quarantined vehicle so it cannot remain a permanent
 		// physical blocker. A later explicit departure can safely requeue it.
+		ContextCreator.logger.warn("STUCK_VEHICLE_QUARANTINED tick=" + ContextCreator.getCurrentTick()
+				+ " veh=" + this.getID()
+				+ " privateVehicleId=" + ContextCreator.getVehicleContext().getPrivateVID(this.getID())
+				+ " road=" + Road.label(this.road) + " lane=" + laneLabel(this.getLane())
+				+ " nextRoad=" + Road.label(this.nextRoad_) + " destRoad=" + Road.label(this.destRoad_)
+				+ " stuckSeconds=" + formatDebugDouble(this.stuckTime * GlobalVariables.SIMULATION_STEP_SIZE)
+				+ " reason=no_departurable_fallback");
 		this.missedLaneRecoveryQuarantined = true;
 		this.clearShadowImpact();
 		this.removeFromCurrentLane();

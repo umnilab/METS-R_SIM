@@ -37,6 +37,7 @@ import mets_r.behavior.charging.PrivateCharging;
 import mets_r.communication.BSMDataStream;
 import mets_r.facility.ChargingStation;
 import mets_r.facility.ChargingStationContext;
+import mets_r.facility.Signal;
 import mets_r.facility.SignalContext;
 import mets_r.data.input.BusSchedule;
 import mets_r.data.input.SumoXML;
@@ -504,15 +505,83 @@ class VehiclePositionTest {
 		assertSame(pair.straight(), car.getNextLane());
 	}
 
-	@Test
-	void completedLaneChangeKeepsAnEarlierTurnPreparation() {
-		ParallelLanes pair = parallelLanes();
+	private Road turnAfterStraightLane(ParallelLanes pair) {
 		Road next = pair.straight().getRoad();
 		Road turn = new Road(30, 100);
 		ContextCreator.getRoadContext().put(turn.getID(), turn);
 		Lane exit = addLane(turn, 301, 204, 0, 100);
 		next.addDownStreamRoad(turn.getID());
 		pair.straight().addDownStreamLane(exit.getID());
+		return turn;
+	}
+
+	@Test
+	void blockedTurnPreparationUsesAnAccessibleExitOnTheSameRouteAfterThirtySeconds() {
+		installVehicleContext();
+		ParallelLanes pair = parallelLanes();
+		Road next = pair.straight().getRoad();
+		Road turn = turnAfterStraightLane(pair);
+		double remaining = GlobalVariables.NO_LANECHANGING_LENGTH + 0.1;
+		Vehicle car = approaching(pair.adjacent(), next, remaining);
+		car.setRoadPath(new ArrayList<>(List.of(road, next, turn)));
+		car.assignNextLane();
+		assertSame(pair.straight(), car.getNextLane());
+		car.restoreStuckState(59, false, 0); // 29.5 seconds at 0.5 s/tick
+		car.move();
+		ContextCreator.getVehicleContext().executeGlobalTransfers();
+		assertSame(pair.straight(), car.getNextLane());
+		car.move();
+		ContextCreator.getVehicleContext().executeGlobalTransfers();
+		assertSame(pair.adjacent(), car.getLane());
+		assertSame(pair.otherStraight(), car.getNextLane());
+		assertTrue(car.isInCorrectLane());
+		assertEquals(List.of(road, next, turn), car.getRoadPath());
+		assertFalse(car.getStuckFlag());
+	}
+
+	@Test
+	void blockedTurnPreparationCannotUseARestrictedExit() {
+		installVehicleContext();
+		ParallelLanes pair = parallelLanes();
+		Road next = pair.straight().getRoad();
+		Road turn = turnAfterStraightLane(pair);
+		Vehicle car = approaching(pair.adjacent(), next, GlobalVariables.NO_LANECHANGING_LENGTH + 0.1);
+		car.setRoadPath(new ArrayList<>(List.of(road, next, turn)));
+		car.assignNextLane();
+		car.restoreStuckState(60, false, 0);
+		try {
+			LaneAccessControl.configure(pair.otherStraight().getID(), LaneAccessControl.BUS, List.of(), 0);
+			car.move();
+			ContextCreator.getVehicleContext().executeGlobalTransfers();
+			assertSame(pair.straight(), car.getNextLane());
+			assertEquals(List.of(road, next, turn), car.getRoadPath());
+		} finally {
+			LaneAccessControl.reset();
+		}
+	}
+
+	@Test
+	void exhaustedPatienceWithoutAFallbackDoesNotCreateAnArrival() {
+		installVehicleContext();
+		Road next = connectTo(100).getRoad();
+		Vehicle car = approaching(lane, next, 1.0);
+		ContextCreator.getVehicleContext().registerPrivateGV(42, car);
+		car.setDestRoad(next);
+		car.assignNextLane();
+		car.restoreStuckState(GlobalVariables.MAX_ROAD_TRAVERSAL_PATIENCE, true, 0);
+		car.move();
+		ContextCreator.getVehicleContext().executeGlobalTransfers();
+		assertFalse(car.isOnRoad());
+		assertFalse(car.isReachDest());
+		assertNull(lane.firstVehicle());
+		assertSame(car, ContextCreator.getVehicleContext().getPrivateVehicle(42));
+	}
+
+	@Test
+	void completedLaneChangeKeepsAnEarlierTurnPreparation() {
+		ParallelLanes pair = parallelLanes();
+		Road next = pair.straight().getRoad();
+		Road turn = turnAfterStraightLane(pair);
 		Vehicle car = approaching(lane, next, 60);
 		car.setRoadPath(new ArrayList<>(List.of(road, next, turn)));
 		car.assignNextLane();
@@ -1097,6 +1166,39 @@ class VehiclePositionTest {
 		}
 		assertEquals("INVALID_POSITION_REFERENCE", records.get(3).getAsJsonObject().get("errorCode").getAsString());
 		assertX(99, car.getFrontCoord());
+	}
+
+	private JsonObject vehicleRoute() {
+		return message(false, "vehicleRoute", "[{\"vehicleId\":42,\"isPrivate\":true}]")
+				.getAsJsonArray("data").get(0).getAsJsonObject();
+	}
+
+	@Test
+	void routeForecastBlendsRedWaitOnlyIntoTheUnobservedApproach() {
+		installVehicleContext();
+		Road next = connectTo(100).getRoad();
+		Vehicle car = approaching(lane, next, 100);
+		ContextCreator.getVehicleContext().registerPrivateGV(42, car);
+		Junction junction = ContextCreator.getJunctionContext().get(road.getDownStreamJunction());
+		junction.setControlType(Junction.StaticSignal);
+		JsonObject baseline = vehicleRoute();
+		double freeFlow = baseline.get("travelTime").getAsDouble();
+		double approach = road.getTravelTime();
+		// Half the arrivals see red. Their conditional wait is uniform on [0, 20] seconds.
+		Signal signal = new Signal(7, "test", List.of(15, 5, 20), 0);
+		junction.setSignal(road.getID(), next.getID(), signal);
+		JsonObject forecast = vehicleRoute();
+		assertEquals(freeFlow + 5.0, forecast.get("travelTime").getAsDouble(), EPS);
+		assertEquals(freeFlow + 5.0 + 1.2815515655446004 * Math.sqrt(200.0 / 3.0 - 25.0),
+				forecast.get("travelTimeP90").getAsDouble(), EPS);
+		assertEquals(baseline.get("connectorTravelTime"), forecast.get("connectorTravelTime"));
+		assertEquals(approach, road.getTravelTime(), EPS);
+		// Three completed observations carry as much weight as the prior.
+		road.restoreTravelTimeEstimatorState(approach, 0, 3, 0, 0, 0.5, 0, 0, 0, 0,
+				0, 0, 0, approach, null, null);
+		assertEquals(freeFlow + 2.5, vehicleRoute().get("travelTime").getAsDouble(), EPS);
+		junction.setControlType(Junction.NoControl);
+		assertEquals(freeFlow, vehicleRoute().get("travelTime").getAsDouble(), EPS);
 	}
 
 	@Test

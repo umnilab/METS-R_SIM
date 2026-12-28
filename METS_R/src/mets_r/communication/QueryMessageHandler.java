@@ -2702,24 +2702,22 @@ public class QueryMessageHandler extends MessageHandler {
 			}
 			result.interleavedIDs.add(road.getOrigID());
 			result.roadDistance += fraction * finiteDouble(road.getLength(), 0.0);
-			double roadTravelTime = fraction * finiteDouble(road.getTravelTime(), 0.0);
-			result.roadTravelTime += roadTravelTime;
-			result.addEvidence(road, roadTravelTime, fraction);
-			if (i + 1 >= roadList.size()) continue;
-			Road target = roadList.get(i + 1);
-			ConnectorRoad connector = target == null ? null
-					: ContextCreator.getRoadContext().getConnector(road, target);
+			Road target = i + 1 < roadList.size() ? roadList.get(i + 1) : null;
+			result.addRoad(road, target instanceof ConnectorRoad via ? via.getTargetRoad() : target, fraction);
+			if (target == null || target instanceof ConnectorRoad) continue;
+			ConnectorRoad connector = ContextCreator.getRoadContext().getConnector(road, target);
 			if (connector == null) continue;
 			result.interleavedIDs.add(connector.getOrigID());
 			result.connectorDistance += finiteDouble(connector.getLength(), 0.0);
 			double connectorTravelTime = finiteDouble(connector.getTravelTime(), 0.0);
 			result.connectorTravelTime += connectorTravelTime;
-			result.addEvidence(connector, connectorTravelTime);
+			result.addEvidence(connector, connectorTravelTime, 1.0);
 		}
 		return result;
 	}
 
 	private static final class RouteQueryMetrics {
+		private static final double P90_Z = 1.2815515655446004;
 		final ArrayList<String> interleavedIDs = new ArrayList<String>();
 		double roadDistance = 0.0;
 		double connectorDistance = 0.0;
@@ -2733,19 +2731,43 @@ public class QueryMessageHandler extends MessageHandler {
 		int liveEvidenceSegmentCount = 0;
 		int priorOnlySegmentCount = 0;
 
-		void addEvidence(Road road, double travelTime) {
-			addEvidence(road, travelTime, 1.0);
+		// Traversals include waiting on the approach. Only the free-flow prior
+		// omits it, and the appropriate signal depends on the chosen movement.
+		void addRoad(Road road, Road next, double fraction) {
+			double base = fraction * finiteStatic(road.getTravelTime(), 0.0);
+			double wait = 0.0;
+			double waitVariance = 0.0;
+			Junction junction = next == null || ContextCreator.getJunctionContext() == null ? null
+					: ContextCreator.getJunctionContext().get(road.getDownStreamJunction());
+			if (junction != null && (junction.getControlType() == Junction.StaticSignal
+					|| junction.getControlType() == Junction.DynamicSignal)) {
+				Signal signal = junction.getSignal(road.getID(), next.getID());
+				if (signal != null) {
+					Signal.RedWait red = signal.redWait();
+					double priorWeight = road.getTravelTimePriorWeight();
+					wait = fraction * priorWeight * red.meanSeconds();
+					waitVariance = fraction * fraction * priorWeight * red.varianceSecondsSquared();
+				}
+			}
+			this.roadTravelTime += base + wait;
+			addEvidence(road, base, fraction, wait, waitVariance);
 		}
 
 		void addEvidence(Road road, double travelTime, double fraction) {
+			addEvidence(road, travelTime, fraction, 0.0, 0.0);
+		}
+
+		void addEvidence(Road road, double travelTime, double fraction, double wait, double waitVariance) {
 			if (fraction <= 0.0) return;
 			double p90 = Math.max(travelTime,
 					fraction * finiteStatic(road.getTravelTimeP90(), travelTime / fraction));
-			double standardDeviationProxy = (p90 - travelTime) / 1.2815515655446004;
-			this.travelTimeVarianceProxy += standardDeviationProxy * standardDeviationProxy;
+			double standardDeviationProxy = (p90 - travelTime) / P90_Z;
+			// Observed spread may already include red waits. Use the prior's
+			// contribution as a floor instead of adding that spread twice.
+			this.travelTimeVarianceProxy += Math.max(waitVariance, standardDeviationProxy * standardDeviationProxy);
 			double confidence = Math.max(0.001,
 					Math.min(0.999, road.getTravelTimeConfidence()));
-			double weight = Math.max(0.001, travelTime);
+			double weight = Math.max(0.001, travelTime + wait);
 			this.confidenceLogWeight += weight * Math.log(confidence);
 			this.confidenceTimeWeight += weight;
 			this.minimumSegmentConfidence = Math.min(this.minimumSegmentConfidence, confidence);
@@ -2768,7 +2790,7 @@ public class QueryMessageHandler extends MessageHandler {
 
 		double travelTimeP90() {
 			double mean = this.roadTravelTime + this.connectorTravelTime;
-			return mean + 1.2815515655446004
+			return mean + P90_Z
 					* Math.sqrt(Math.max(0.0, this.travelTimeVarianceProxy));
 		}
 

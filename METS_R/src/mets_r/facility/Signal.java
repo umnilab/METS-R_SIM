@@ -106,6 +106,22 @@ public class Signal {
 		return (stop * stop) / (2 * total);
 	}
 
+	public record RedWait(double meanSeconds, double varianceSecondsSquared) {}
+
+	/**
+	 * Forecast the wait for an arrival uniformly distributed over the cycle.
+	 * Native vehicles can enter on yellow. During red the residual wait is
+	 * uniform on [0, red duration], and otherwise it is zero.
+	 */
+	public RedWait redWait() {
+		List<Integer> phases = this.phaseTick;
+		double red = phases.get(Red);
+		double probability = red / (red + phases.get(Green) + phases.get(Yellow));
+		double seconds = red * GlobalVariables.SIMULATION_STEP_SIZE;
+		double mean = probability * seconds / 2.0;
+		return new RedWait(mean, probability * seconds * seconds / 3.0 - mean * mean);
+	}
+
 	// Get phase durations in ticks
 	public ArrayList<Integer> getPhaseTick() {
 		return new ArrayList<Integer>(this.phaseTick);

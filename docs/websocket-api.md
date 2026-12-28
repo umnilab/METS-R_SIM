@@ -172,7 +172,50 @@ For one route, `segmentIds` replaces separate `roadIds` and `connectorIds`.
 For K alternatives, `segmentIdLists` replaces `roadIdLists` and `connectorIdLists`.
 Each list preserves the traversal order of roads and connectors. Count its entries
 instead of reading `routeSegmentCount` and filter by cached segment types when you
-need just physical roads. Distance and travel time calculations are unchanged.
+need just physical roads.
+
+If a newly generated private vehicle returns `ROUTE_NOT_AVAILABLE` while
+`queuedRoadId` equals its origin, request a departure forecast at the same
+simulation tick with `routesBwRoads`. Pass the vehicle ID so the query uses
+its entry point, access permissions and remaining entry wait.
+
+```json
+{
+  "messageType": "routesBwRoads",
+  "data": [
+    {"originRoadId": "r1", "destinationRoadId": "r2", "vehicleId": 42, "isPrivate": true}
+  ]
+}
+```
+
+This query calculates a shortest path without assigning it. The path can
+differ from the one the vehicle receives when it enters traffic. Record the
+forecast source and tick when comparing predictions with trip logs.
+
+For a signalized movement, route forecasts include expected red-light delay
+in `roadTravelTime` on the approaching road. The estimate assumes uniform
+arrivals over the signal cycle and allows entry on yellow. Only the share
+based on free flow receives this correction, since measured traversals can
+already include waiting. The same share of red-wait variance sets a lower
+bound on the segment variance used for `travelTimeP90`. Route P90 combines
+segment variances assuming independence. Correlated delays and future
+congestion can reduce coverage. These adjustments leave individual road
+queries, connector travel times and routing weights unchanged.
+
+### Passenger waiting time
+
+`addTaxiRequests`, `addTaxiReqBwRoads` and `addBusRequests` accept a positive
+`maxWaitTicks` for each party. The `request` and `pendingRequests` queries
+report `currentWaitingTime` in simulation ticks. Newly submitted requests
+are visible immediately. Waiting time advances by one zone refresh interval
+only while a request is in an active queue.
+
+Each party expires on the first refresh when its wait reaches or exceeds
+its own limit, regardless of queue position. With a 10-tick interval,
+a party with a 35-tick limit expires after 40 ticks of accumulated wait.
+Dispatch freezes the reported wait. If `cancelRequests` returns a taxi
+request to the queue with `rematch: true`, the simulator adds the ticks
+since matching once and preserves the original limit.
 
 ## Vehicle creation parameters
 

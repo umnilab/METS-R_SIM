@@ -6,7 +6,6 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
-import java.util.LinkedList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -3432,13 +3431,7 @@ public class ControlMessageHandler extends MessageHandler {
 		Zone z = ref.zone;
 		Request r = ref.request;
 		if ("sharable".equals(ref.source)) {
-			Map<Integer, Queue<Request>> map = z.getSharableRequestForTaxi();
-			Queue<Request> q = map.get(ref.sharableDestination);
-			if (q == null) {
-				q = new LinkedList<Request>();
-				map.put(ref.sharableDestination, q);
-			}
-			q.add(r);
+			z.getOrCreateSharableTaxiQueue(ref.sharableDestination).add(r);
 			z.setNRequestForTaxi(z.getTaxiRequestNum() + 1);
 			ContextCreator.getVehicleContext().registerPendingTaxiRequest(r, z.getID(), "sharable");
 		} else if ("toAdd".equals(ref.source)) {

@@ -2,7 +2,6 @@ package mets_r.facility;
 
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
@@ -25,6 +24,7 @@ import mets_r.communication.SimulationEventJournal;
 import mets_r.mobility.ElectricBus;
 import mets_r.mobility.ElectricTaxi;
 import mets_r.mobility.ElectricVehicle;
+import mets_r.mobility.PassengerQueue;
 import mets_r.mobility.Request;
 import mets_r.mobility.Vehicle;
 import mets_r.routing.RouteContext;
@@ -161,8 +161,8 @@ public class Zone {
 		this.capacity = capacity < 0 ? -1 : capacity;
 		this.cachedCapacity = this.capacity;
 		this.sharableRequestForTaxi = new TreeMap<Integer, Queue<Request>>();
-		this.requestInQueueForBus = new LinkedList<Request>();
-		this.requestInQueueForTaxi = new LinkedList<Request>();
+		this.requestInQueueForBus = new PassengerQueue();
+		this.requestInQueueForTaxi = new PassengerQueue();
 		this.nRequestForBus = 0;
 		this.nRequestForTaxi = 0;
 		this.modeSplitCache = new HashMap<Integer, ModeSplitChoice>();
@@ -764,8 +764,11 @@ public class Zone {
 	}
 
 	protected void addSharableTaxiPass(Request request, int destination) {
-		Queue<Request> queue = sharableRequestForTaxi.computeIfAbsent(destination, ignored -> new LinkedList<>());
-		enqueueTaxiRequest(request, queue, "sharable");
+		enqueueTaxiRequest(request, getOrCreateSharableTaxiQueue(destination), "sharable");
+	}
+
+	public Queue<Request> getOrCreateSharableTaxiQueue(int destination) {
+		return sharableRequestForTaxi.computeIfAbsent(destination, ignored -> new PassengerQueue());
 	}
 
 	private void enqueueTaxiRequest(Request request, Queue<Request> queue, String kind) {
@@ -892,10 +895,20 @@ public class Zone {
 		});
 	}
 
-	// Age every request, then drop expired ones from the head until one is still willing to wait.
 	private void ageRequests(Queue<Request> queue, Consumer<Request> onLeave) {
-		for (Request p : queue) p.waitNextTime(GlobalVariables.SIMULATION_ZONE_REFRESH_INTERVAL);
-		while (!queue.isEmpty() && queue.peek().check()) onLeave.accept(queue.poll());
+		if (queue instanceof PassengerQueue passengers) {
+			passengers.advance(GlobalVariables.SIMULATION_ZONE_REFRESH_INTERVAL, onLeave);
+			return;
+		}
+		// Extensions can supply ordinary queues through the mutable destination map.
+		for (var it = queue.iterator(); it.hasNext();) {
+			Request request = it.next();
+			request.waitNextTime(GlobalVariables.SIMULATION_ZONE_REFRESH_INTERVAL);
+			if (request.check()) {
+				it.remove();
+				onLeave.accept(request);
+			}
+		}
 	}
 
 	private void abandonTaxi(Request gone) {
@@ -1116,6 +1129,7 @@ public class Zone {
 		for (Request request : this.requestInQueueForTaxi) unregisterPendingTaxiRequest(request);
 		for (Queue<Request> requests : this.sharableRequestForTaxi.values()) {
 			for (Request request : requests) unregisterPendingTaxiRequest(request);
+			requests.clear();
 		}
 		for (Request request : this.toAddRequestForTaxi) unregisterPendingTaxiRequest(request);
 		this.nRequestForTaxi = 0;

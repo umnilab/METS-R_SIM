@@ -24,7 +24,9 @@ public class Request {
 
 	private int maxWaitingTime;
 	private boolean maxWaitingTimeExplicit;
-	private int currentWaitingTime;
+	// Accumulated wait when detached, relative to the queue clock while active.
+	private long waitingTimeOffset;
+	private PassengerQueue waitingQueue;
 
 	// --- Public fields ---
 
@@ -45,7 +47,6 @@ public class Request {
 		this.destRoad = destRoad;
 		this.maxWaitingTime = GlobalVariables.SIMULATION_STOP_TIME; // The passenger will not leave by default
 		this.maxWaitingTimeExplicit = false;
-		this.currentWaitingTime = 0;
 		this.numPeople = numPeople;
 		
 		this.generationTime = ContextCreator.getCurrentTick();
@@ -81,26 +82,42 @@ public class Request {
 
 	// --- Waiting time and abandonment ---
 
+	void startWaiting(PassengerQueue queue) {
+		if (waitingQueue != null) throw new IllegalStateException("Request already queued: " + ID);
+		waitingQueue = queue;
+		waitingTimeOffset -= queue.elapsedTicks();
+	}
+
+	void stopWaiting() {
+		waitingTimeOffset = getCurrentWaitingTime();
+		waitingQueue = null;
+	}
+
+	/** Queue clock value at which offset + elapsed ticks reaches the limit. */
+	long deadline() {
+		return maxWaitingTime - waitingTimeOffset;
+	}
+
 	public void waitNextTime(int waitingTime){
-		this.currentWaitingTime+=waitingTime;
+		setCurrentWaitingTime((int) Math.min(Integer.MAX_VALUE, (long) getCurrentWaitingTime() + waitingTime));
 	}
 
 	/** A party leaves the queue when its wait reaches the configured limit. */
 	public boolean check(){
-		if(this.currentWaitingTime >= this.maxWaitingTime){
-			return true;
-		}
-		else{
-			return false;
-		}
+		return getCurrentWaitingTime() >= maxWaitingTime;
 	}
 
 	public int getCurrentWaitingTime(){
-		return this.currentWaitingTime;
+		long wait = waitingTimeOffset + (waitingQueue == null ? 0 : waitingQueue.elapsedTicks());
+		return (int) Math.min(Integer.MAX_VALUE, wait);
 	}
 
 	public void setCurrentWaitingTime(int waiting_time) {
-		this.currentWaitingTime = waiting_time;
+		waitingTimeOffset = waiting_time;
+		if (waitingQueue != null) {
+			waitingTimeOffset -= waitingQueue.elapsedTicks();
+			waitingQueue.noteDeadline(this);
+		}
 	}
 
 	public int getMaxWaitingTime() {
@@ -108,13 +125,14 @@ public class Request {
 	}
 
 	public void setMaxWaitingTime(int waiting_time) {
-		this.maxWaitingTime = waiting_time;
+		setGeneratedMaxWaitingTime(waiting_time);
 		this.maxWaitingTimeExplicit = true;
 	}
 
 	/** Apply the generated limit without marking it as an explicit passenger override. */
 	public void setGeneratedMaxWaitingTime(int waiting_time) {
 		this.maxWaitingTime = waiting_time;
+		if (waitingQueue != null) waitingQueue.noteDeadline(this);
 	}
 
 	public boolean hasExplicitMaxWaitingTime() {
@@ -128,7 +146,7 @@ public class Request {
 	}
 
 	public void moveToNextActivity() {
-		this.currentWaitingTime = 0; // reset the waiting time
+		setCurrentWaitingTime(0);
 		Plan prevPlan = this.activityPlan.poll();
 		this.origin = prevPlan.getDestZoneID();
 		this.originRoad = prevPlan.getDestRoadID();
