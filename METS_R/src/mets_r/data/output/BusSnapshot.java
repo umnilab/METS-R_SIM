@@ -3,133 +3,49 @@ package mets_r.data.output;
 import java.util.ArrayList;
 import java.util.List;
 
-
-
-/**
- * This class is the simple data object for capturing the state of EV buses at a
- * particular point in time.
- * 
- * This object is immutable and composed of simple data variables. It should be
- * trivial to serialize and reconstruct this object. All values are available
- * directly as public members and through "get" methods.
- * 
- * Modified from Vehicle Snapshot from ARESCUE
- */
+/** Bus position, assigned route and cumulative service totals for one tick. Adapted from A-RESCUE. */
 public class BusSnapshot {
+	// --- Public fields ---
 
-	/** The number identifying this vehicle within the simulation. */
-	final public int id;
+	public final int id;
+	public final int routeID;
+	public final String routeName;
+	public final ArrayList<Integer> stopZones;
+	public final int roadID;
 
-	/** The number identifying this vehicle within the simulation. */
-	final public int routeID;
+	// Previous and current positions, motion and energy
+	public final double prev_x;
+	public final double prev_y;
+	public final double x;
+	public final double y;
+	public final double bearing;
+	public final double speed;
+	public final double acc;
+	public final double batteryLevel;
+	public final double totalConsumption;
 
-	/** The display name for the currently assigned route. */
-	final public String routeName;
+	// Cumulative request and passenger counts
+	public final int matchedRequests;
+	public final int matchedPassengers;
+	public final int pickupRequests;
+	public final int pickupPassengers;
+	public final int dropoffRequests;
+	public final int dropoffPassengers;
 
-	/** Stop zones for this specific bus route state at the snapshot tick. */
-	final public ArrayList<Integer> stopZones;
+	// --- Construction ---
 
-	/**
-	 * The X-axis (longitude) position of the vehicle in the previous epoch when
-	 * snapshot was recorded for visualization interpolation.
-	 */
-	final public double prev_x;
-
-	/**
-	 * The Y-axis (latitude) position of the vehicle in the previous epoch when
-	 * snapshot was recorded for visualization interpolation.
-	 */
-	final public double prev_y;
-
-	/** The X-axis (longitude) position within the simulation. */
-	final public double x;
-
-	/** The Y position of the vehicle within the simulation. */
-	final public double y;
-	
-	/** The bearing of the vehicle within the simulation. */
-	final public double bearing;
-
-	/** The current speed of the vehicle within the simulation. */
-	final public double speed;
-
-	/** The current acceleration of the vehicle with the simulation. */
-	final public double acc;
-
-	/** The current battery level of the bus. */
-	final public double batteryLevel;
-
-	/** The total energy consumption of the bus. */
-	final public double totalConsumption;
-
-	/** The road ID of the vehicle within the simulation. */
-	final public int roadID;
-
-	final public int matchedRequests;
-	final public int matchedPassengers;
-	final public int pickupRequests;
-	final public int pickupPassengers;
-	final public int dropoffRequests;
-	final public int dropoffPassengers;
-
-	/** The origin X-axis (longitude) position within the simulation. */
-//    final public double originX;
-//    
-//    /** The origin Y position of the vehicle within the simulation. */
-//    final public double originY;
-//    
-//    /** The destination X-axis (longitude) position within the simulation. */      
-//    final public double destX;
-//    
-//    /** The destination Y position of the vehicle within the simulation. */
-//    final public double destY;                                                             
-// 
-//    /** Vehicle is traveling on the last segment of its path, so close to destination. */
-//    final public int nearlyArrived;
-//    
-//    /** Vehicle routing class. */
-//    final public int vehicleClass;
-//    
-//    /** The road ID of the vehicle within the simulation. */
-//    final public int roadID;  
-
-	/** The Z position of the vehicle within the simulation. */
-	/** final public double z; */
-
-	/** The start time of the vehicle's current trip in the simulation. */
-	/** final public int departure; */
-
-	/** The end time of the vehicle's current trip in the simulation. */
-	/** final public int arrival; */
-
-	/** The total distance traveled by the vehicle in the simulation. */
-	/** final public double distance; */
-
-	/**
-	 * Construct the vehicle snapshot with the given ID and position.
-	 * 
-	 * @param id        the identifier of the vehicle within the simulation.
-	 * @param x         the x-axis position (longitude) within the simulation.
-	 * @param y         the y-axis position (latitude) within the simulation.
-	 * @param z         the z-axis position (altitude) within the simulation.
-	 * @param speed     the current vehicle speed within the simulation.
-	 * @param departure the time the vehicle started moving for current trip.
-	 * @param arrival   the expected time of arrival for vehicle's current trip.
-	 * @param distance  the distance traveled so far for the vehicle's trip.
-	 * @throws Throwable if one of the supplied values is invalid.
-	 */
+	/** Compatibility constructor for callers that supply only the number of matched passengers. */
 	public BusSnapshot(int id, int route_id, double prev_x, double prev_y, double x, double y, double bearing, double speed, double acc,
 			double batteryLevel, double energyConsumption, int roadID, int matchedPassengers) throws Throwable {
 		this(id, route_id, prev_x, prev_y, x, y, bearing, speed, acc, batteryLevel,
 				energyConsumption, roadID, 0, matchedPassengers, 0, 0, 0, 0, null, null);
 	}
 
+	/** Copy the stop sequence so later route edits cannot change this tick. */
 	public BusSnapshot(int id, int route_id, double prev_x, double prev_y, double x, double y, double bearing, double speed, double acc,
 			double batteryLevel, double energyConsumption, int roadID, int matchedRequests, int matchedPassengers,
 			int pickupRequests, int pickupPassengers, int dropoffRequests, int dropoffPassengers,
 			String routeName, List<Integer> stopZones) throws Throwable {
-		// all values are passed in as primitaves instead of objects,
-		// so the compiler won't allow any to be null, no need to check
 		if (id < 0) {
 			throw new Exception("Vehicle ID cannot be negative.");
 		}
@@ -170,64 +86,10 @@ public class BusSnapshot {
 		this.dropoffPassengers = dropoffPassengers;
 	}
 
-	/**
-	 * Returns the identity of the vehicle within the simulation.
-	 * 
-	 * @return the identity of the vehicle within the simulation.
-	 */
+	// --- Vehicle and route ---
+
 	public int getId() {
 		return this.id;
-	}
-
-	/**
-	 * Returns the previous X-axis (when the last epoch for visualization
-	 * interpolation happened) position within the simulation.
-	 * 
-	 * @return the previous X-axis position within the simulation.
-	 */
-	public double getPrevX() {
-		return this.prev_x;
-	}
-
-	/**
-	 * Returns the previous Y-axis (when the last epoch for visualization
-	 * interpolation happened) position within the simulation.
-	 * 
-	 * @return the previous Y-axis position within the simulation.
-	 */
-	public double getPrevY() {
-		return this.prev_y;
-	}
-
-	/**
-	 * Returns the X-axis (longitude?) position within the simulation.
-	 * 
-	 * @return the X-axis (longitude?) position within the simulation.
-	 */
-	public double getX() {
-		return this.x;
-	}
-
-	/**
-	 * Returns the Y-axis (latitude?) position within the simulation.
-	 * 
-	 * @return the Y-axis (latitude?) position within the simulation.
-	 */
-	public double getY() {
-		return this.y;
-	}
-	
-	public double getBearing() {
-		return this.bearing;
-	}
-
-	/**
-	 * Returns the current speed of the vehicle within the simulation.
-	 * 
-	 * @return the current speed of the vehicle within the simulation.
-	 */
-	public double getSpeed() {
-		return this.speed;
 	}
 
 	public String getRouteID() {
@@ -242,13 +104,45 @@ public class BusSnapshot {
 		return new ArrayList<Integer>(this.stopZones);
 	}
 
-	public double getTotalEnergyConsumption() {
-		return this.totalConsumption;
+	public int getRoadID() {
+		return this.roadID;
+	}
+
+	// --- Position, speed and energy ---
+
+	public double getPrevX() {
+		return this.prev_x;
+	}
+
+	public double getPrevY() {
+		return this.prev_y;
+	}
+
+	public double getX() {
+		return this.x;
+	}
+
+	public double getY() {
+		return this.y;
+	}
+
+	public double getBearing() {
+		return this.bearing;
+	}
+
+	public double getSpeed() {
+		return this.speed;
 	}
 
 	public double getBatteryLevel() {
 		return this.batteryLevel;
 	}
+
+	public double getTotalEnergyConsumption() {
+		return this.totalConsumption;
+	}
+
+	// --- Service totals ---
 
 	public int getMatchedRequests() {
 		return this.matchedRequests;
@@ -272,20 +166,5 @@ public class BusSnapshot {
 
 	public int getDropoffPassengers() {
 		return this.dropoffPassengers;
-	}
-
-	/**
-	 * Returns the origin X-axis (longitude?) position within the simulation.
-	 * 
-	 * @return the origin X-axis (longitude?) position within the simulation.
-	 */
-
-	/**
-	 * Returns the road ID of the vehicle within the simulation.
-	 * 
-	 * @return the road ID of the vehicle within the simulation.
-	 */
-	public int getRoadID() {
-		return this.roadID;
 	}
 }

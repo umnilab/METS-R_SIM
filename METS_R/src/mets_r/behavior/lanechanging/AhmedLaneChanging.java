@@ -11,6 +11,8 @@ import mets_r.mobility.Vehicle;
  * yields. Other changes happen only on the first half of the road.
  */
 public final class AhmedLaneChanging implements LaneChangingBehavior {
+	// --- Lane change and speed decisions ---
+
 	@Override
 	public String name() {
 		return "AHMED";
@@ -46,6 +48,8 @@ public final class AhmedLaneChanging implements LaneChangingBehavior {
 	public double acceleration(Vehicle ego) {
 		return ego.laneChange.nosing ? nosing(ego) : yielding(ego);
 	}
+
+	// --- Required and discretionary moves ---
 
 	private static void mandatoryChange(Vehicle ego, Lane target) {
 		if (ego.isWithinNoLaneChangingArea()) {
@@ -93,6 +97,8 @@ public final class AhmedLaneChanging implements LaneChangingBehavior {
 		return current.betterLane(neighbor);
 	}
 
+	// --- Nosing and yielding ---
+
 	/** Slows down for a gap in the target lane, and asks a close follower there to yield. */
 	private static double nosing(Vehicle ego) {
 		double acc = 0;
@@ -126,7 +132,7 @@ public final class AhmedLaneChanging implements LaneChangingBehavior {
 		return -3.05f;
 	}
 
-	/* Critical gaps (m): the smallest acceptable distance to the leader and follower. */
+	// --- Minimum lead and lag gaps in meters ---
 
 	private static double mandatoryLeadGap(Vehicle ego, Vehicle lead, Lane target) {
 		return Math.max(GlobalVariables.MIN_LEAD, GlobalVariables.MIN_LEAD

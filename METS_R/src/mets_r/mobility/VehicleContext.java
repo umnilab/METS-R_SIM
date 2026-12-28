@@ -22,40 +22,53 @@ import mets_r.facility.*;
 import mets_r.runtime.ModelContext;
 import mets_r.spatial.Geography;
 
+/** Registers vehicles, indexes requests and coordinates transfers between roads. */
 public class VehicleContext extends ModelContext<Vehicle> {
+	// --- Constants ---
+
 	private static final Comparator<ElectricTaxi> TAXI_ID_ORDER =
 			Comparator.comparingInt(ElectricTaxi::getID);
 	private static final Comparator<Vehicle> VEHICLE_ID_ORDER =
 			Comparator.comparingInt(Vehicle::getID);
 	private static final int RECOVERY_PATH_CACHE_MAX_ENTRIES = 16384;
 
-	// For taxi/ride-hailing operation
+	// --- Private fields ---
+
+	// Fleet registries keyed by agent ID
+	private Map<Integer, ElectricTaxi> taxiMap; 
+	private Map<Integer, ElectricBus> busMap;
+
+	// Private vehicle maps use the identifiers supplied by the demand files.
+	private Map<Integer, ElectricVehicle> privateEVMap;
+	private Map<Integer, Vehicle> privateGVMap;
+	private Map<Integer, Integer> privateVIDMap; // key is the agentID, value is the ID in the TravelDemand JSON
+	private Map<Integer, Integer> vidToAgentMap; // reverse of privateVIDMap: key is vid, value is agentID
+
+	// Taxi availability and assignment indexes
 	private Map<Integer, TreeSet<ElectricTaxi>> availableTaxiMap;
 	private Map<Integer, Integer> availableTaxiZoneByID;
 	private Map<Integer, Vehicle> pickupTaxiRequestMap;
 	private Map<Integer, Vehicle> occupiedTaxiRequestMap;
 	private Map<Integer, PendingTaxiRequestEntry> pendingTaxiRequestMap;
-	
-	// For data collection
-	private Map<Integer, ElectricTaxi> taxiMap; 
-	private Map<Integer, ElectricBus> busMap;
-	
-	// For tracking private vehicle trips, note the key is not the agentID but the one used in the TravelDemand JSON files
-	private Map<Integer, ElectricVehicle> privateEVMap;
-	private Map<Integer, Vehicle> privateGVMap;
-	private Map<Integer, Integer> privateVIDMap; // key is the agentID, value is the ID in the TravelDemand JSON
-	private Map<Integer, Integer> vidToAgentMap; // reverse of privateVIDMap: key is vid, value is agentID
-	
-	ConcurrentLinkedQueue<Vehicle> allTransferringVehicles;
-	ConcurrentLinkedQueue<Vehicle> allArrivingVehicles;
+
+	// Work deferred until road workers finish
 	private ConcurrentLinkedQueue<Vehicle> deferredRoadRecoveryVehicles;
 	private final TransferBatch<Vehicle> transfers = new TransferBatch<>(VehicleContext::transferPriority, VEHICLE_ID_ORDER);
 	private ArrayList<Vehicle> arrivingVehicleBuffer;
 	private ArrayList<Vehicle> deferredRoadRecoveryBuffer;
+
+	// Recovery searches share paths only while their routing and access assumptions match.
 	private Map<Long, List<Road>> recoveryPathCache;
 	private int recoveryPathCacheEpoch;
 	private int recoveryPathCacheCategory = Integer.MIN_VALUE;
 	private long recoveryAccessEpoch = Long.MIN_VALUE;
+
+	// --- Package-private fields ---
+
+	ConcurrentLinkedQueue<Vehicle> allTransferringVehicles;
+	ConcurrentLinkedQueue<Vehicle> allArrivingVehicles;
+
+	// --- Fleet creation ---
 
 	public VehicleContext() {
 		super("VehicleContext");
@@ -68,7 +81,7 @@ public class VehicleContext extends ModelContext<Vehicle> {
 		createTaxiContextFromZone(zoneGeography, GlobalVariables.NUM_OF_EV);
 		createBusContextFromZone(zoneGeography, GlobalVariables.NUM_OF_BUS);
 	}
-	
+
 	/**
 	 * Constructor for load mode: creates empty maps without auto-generating vehicles.
 	 * @param emptyMode ignored, just used to distinguish from the default constructor
@@ -78,7 +91,7 @@ public class VehicleContext extends ModelContext<Vehicle> {
 		ContextCreator.logger.info("VehicleContext creation (empty for load)");
 		initMaps();
 	}
-	
+
 	private void initMaps() {
 		this.availableTaxiMap = new HashMap<Integer, TreeSet<ElectricTaxi>>();
 		this.availableTaxiZoneByID = new HashMap<Integer, Integer>();
@@ -224,6 +237,17 @@ public class VehicleContext extends ModelContext<Vehicle> {
 		}
 	}
 
+	// --- Public fleet registration and lookup ---
+
+	public void registerTaxi(ElectricTaxi v) {
+		this.taxiMap.put(v.getID(), v);
+		registerTaxiRequests(v);
+	}
+
+	public void registerBus(ElectricBus v) {
+		this.busMap.put(v.getID(), v);
+	}
+
 	public Collection<ElectricTaxi> getTaxis() {
 		return this.taxiMap.values();
 	}
@@ -231,15 +255,15 @@ public class VehicleContext extends ModelContext<Vehicle> {
 	public Collection<ElectricBus> getBuses() {
 		return this.busMap.values();
 	}
-	
+
 	public ElectricTaxi getTaxi(int vid) {
 		return this.taxiMap.get(vid);
 	}
-	
+
 	public ElectricBus getBus(int vid) {
 		return this.busMap.get(vid);
 	}
-	
+
 	public Vehicle getPublicVehicle(int vid) {
 		Vehicle vehicle = (Vehicle) this.getTaxi(vid);
 		if(vehicle == null) {
@@ -247,7 +271,47 @@ public class VehicleContext extends ModelContext<Vehicle> {
 		}
 		return vehicle;
 	}
-	
+
+	public List<Integer> getTaxiIDList(){
+		List<Integer> vehicleIDList = new ArrayList<Integer>(this.taxiMap.keySet());
+	    return vehicleIDList;
+	}
+
+	public List<Integer> getBusIDList(){
+		List<Integer> vehicleIDList = new ArrayList<Integer>(this.busMap.keySet());
+	    return vehicleIDList;
+	}
+
+	public List<Integer> getPublicVehicleIDList(){
+		List<Integer> vehicleIDList = new ArrayList<Integer>(this.taxiMap.keySet());
+	    vehicleIDList.addAll(this.busMap.keySet());
+	    return vehicleIDList;
+	}
+
+	// --- Private vehicles and external demand IDs ---
+
+	public synchronized void registerPrivateEV(int vid, ElectricVehicle ev) {
+		if(!this.vidToAgentMap.containsKey(vid)) {
+			this.privateEVMap.put(vid, ev);
+			this.privateVIDMap.put(ev.getID(), vid);
+			this.vidToAgentMap.put(vid, ev.getID());
+		}
+		else {
+			ContextCreator.logger.warn("Vehicle with vid " + vid + " already exists");
+		}
+	}
+
+	public synchronized void registerPrivateGV(int vid, Vehicle gv) {
+		if(!this.vidToAgentMap.containsKey(vid)) {
+			this.privateGVMap.put(vid, gv);
+			this.privateVIDMap.put(gv.getID(), vid);
+			this.vidToAgentMap.put(vid, gv.getID());
+		}
+		else {
+			ContextCreator.logger.warn("Vehicle with vid " + vid + " already exists");
+		}
+	}
+
 	public synchronized Vehicle getPrivateVehicle(int vid){
 		Vehicle	vehicle = (Vehicle) this.getPrivateEV(vid);
 		if(vehicle == null) {
@@ -255,31 +319,95 @@ public class VehicleContext extends ModelContext<Vehicle> {
 		}
 		return vehicle;
 	}
-	
+
+	public synchronized ElectricVehicle getPrivateEV(int vid) {
+		return this.privateEVMap.get(vid);
+	}
+
+	public synchronized Vehicle getPrivateGV(int vid) {
+		return this.privateGVMap.get(vid);
+	}
+
+	public Collection<ElectricVehicle> getPrivateEVs() {
+		return this.privateEVMap.values();
+	}
+
+	public Collection<Vehicle> getPrivateGVs() {
+		return this.privateGVMap.values();
+	}
+
 	public synchronized List<Integer> getPrivateVehicleIDList(){
 		return new ArrayList<Integer>(this.vidToAgentMap.keySet());
 	}
-	
-	public List<Integer> getTaxiIDList(){
-		List<Integer> vehicleIDList = new ArrayList<Integer>(this.taxiMap.keySet());
-	    return vehicleIDList;
+
+	public synchronized int getPrivateVID(int agentID) {
+		Integer vid = privateVIDMap.get(agentID);
+		return vid == null ? -1 : vid.intValue();
 	}
-	
-	public List<Integer> getBusIDList(){
-		List<Integer> vehicleIDList = new ArrayList<Integer>(this.busMap.keySet());
-	    return vehicleIDList;
+
+	// --- Available taxis by zone ---
+
+	/**
+	 * Ensures the available-taxi map contains an entry for the given zone. Must be called before adding taxis to a newly created zone.
+	 */
+	public synchronized void initializeZoneMaps(int zoneID) {
+		if (!this.availableTaxiMap.containsKey(zoneID)) {
+			this.availableTaxiMap.put(zoneID, new TreeSet<ElectricTaxi>(TAXI_ID_ORDER));
+		}
 	}
-	
-	public List<Integer> getPublicVehicleIDList(){
-		List<Integer> vehicleIDList = new ArrayList<Integer>(this.taxiMap.keySet());
-	    vehicleIDList.addAll(this.busMap.keySet());
-	    return vehicleIDList;
+
+	public synchronized void removeZoneMaps(int zoneID) {
+		TreeSet<ElectricTaxi> available = this.availableTaxiMap.remove(zoneID);
+		if (available != null) {
+			for (ElectricTaxi taxi : available) {
+				this.availableTaxiZoneByID.remove(taxi.getID(), zoneID);
+			}
+		}
+	}
+
+	public synchronized void addAvailableTaxi(ElectricTaxi v, int z) {
+		if (v == null) return;
+		initializeZoneMaps(z);
+		Integer oldZone = this.availableTaxiZoneByID.put(v.getID(), z);
+		if (oldZone != null && oldZone.intValue() != z) {
+			TreeSet<ElectricTaxi> oldSet = this.availableTaxiMap.get(oldZone);
+			if (oldSet != null) oldSet.remove(v);
+		}
+		this.availableTaxiMap.get(z).add(v);
+	}
+
+	public synchronized void removeAvailableTaxi(ElectricTaxi v, int z) {
+		if (v == null) return;
+		TreeSet<ElectricTaxi> set = this.availableTaxiMap.get(z);
+		if (set != null) set.remove(v);
+		this.availableTaxiZoneByID.remove(v.getID(), z);
+	}
+
+	public synchronized void removeAvailableTaxiFromAllZones(ElectricTaxi v) {
+		if (v == null) return;
+		Integer zone = this.availableTaxiZoneByID.remove(v.getID());
+		if (zone != null) {
+			TreeSet<ElectricTaxi> set = this.availableTaxiMap.get(zone);
+			if (set != null && set.remove(v)) return;
+		}
+		for (Map.Entry<Integer, TreeSet<ElectricTaxi>> entry : this.availableTaxiMap.entrySet()) {
+			if (entry.getValue().remove(v)) break;
+		}
+	}
+
+	private synchronized void rebuildTaxiPoolIndexes() {
+		this.availableTaxiZoneByID.clear();
+		for (Map.Entry<Integer, TreeSet<ElectricTaxi>> entry : this.availableTaxiMap.entrySet()) {
+			for (ElectricTaxi taxi : entry.getValue()) {
+				this.availableTaxiZoneByID.put(taxi.getID(), entry.getKey());
+			}
+		}
 	}
 
 	public synchronized List<ElectricTaxi> getAvailableTaxisSorted(int zoneID) {
 		TreeSet<ElectricTaxi> set = this.availableTaxiMap.get(zoneID);
 		if (set == null || set.isEmpty()) return new ArrayList<>();
-		
+
 		return new ArrayList<>(set);
 	}
 
@@ -300,44 +428,7 @@ public class VehicleContext extends ModelContext<Vehicle> {
 		return this.availableTaxiZoneByID.get(taxiID);
 	}
 
-	public synchronized void addAvailableTaxi(ElectricTaxi v, int z) {
-		if (v == null) return;
-		initializeZoneMaps(z);
-		Integer oldZone = this.availableTaxiZoneByID.put(v.getID(), z);
-		if (oldZone != null && oldZone.intValue() != z) {
-			TreeSet<ElectricTaxi> oldSet = this.availableTaxiMap.get(oldZone);
-			if (oldSet != null) oldSet.remove(v);
-		}
-		this.availableTaxiMap.get(z).add(v);
-	}
-	
-	public synchronized void removeAvailableTaxi(ElectricTaxi v, int z) {
-		if (v == null) return;
-		TreeSet<ElectricTaxi> set = this.availableTaxiMap.get(z);
-		if (set != null) set.remove(v);
-		this.availableTaxiZoneByID.remove(v.getID(), z);
-	}
-
-	public synchronized void removeAvailableTaxiFromAllZones(ElectricTaxi v) {
-		if (v == null) return;
-		Integer zone = this.availableTaxiZoneByID.remove(v.getID());
-		if (zone != null) {
-			TreeSet<ElectricTaxi> set = this.availableTaxiMap.get(zone);
-			if (set != null && set.remove(v)) return;
-		}
-		for (Map.Entry<Integer, TreeSet<ElectricTaxi>> entry : this.availableTaxiMap.entrySet()) {
-			if (entry.getValue().remove(v)) break;
-		}
-	}
-	
-	private synchronized void rebuildTaxiPoolIndexes() {
-		this.availableTaxiZoneByID.clear();
-		for (Map.Entry<Integer, TreeSet<ElectricTaxi>> entry : this.availableTaxiMap.entrySet()) {
-			for (ElectricTaxi taxi : entry.getValue()) {
-				this.availableTaxiZoneByID.put(taxi.getID(), entry.getKey());
-			}
-		}
-	}
+	// --- Pending requests by ID ---
 
 	public static class PendingTaxiRequestEntry {
 		public final Request request;
@@ -379,7 +470,9 @@ public class VehicleContext extends ModelContext<Vehicle> {
 			}
 		}
 	}
-	
+
+	// --- Assigned and occupied taxi requests ---
+
 	public synchronized void registerPickupTaxiRequest(Request request, Vehicle taxi) {
 		if (request != null && taxi != null) {
 			this.pickupTaxiRequestMap.put(request.getID(), taxi);
@@ -448,75 +541,27 @@ public class VehicleContext extends ModelContext<Vehicle> {
 			registerOccupiedTaxiRequest(request, taxi);
 		}
 	}
-	
-	public synchronized ElectricVehicle getPrivateEV(int vid) {
-		return this.privateEVMap.get(vid);
-	}
-	
-	public synchronized Vehicle getPrivateGV(int vid) {
-		return this.privateGVMap.get(vid);
-	}
 
-	public Collection<ElectricVehicle> getPrivateEVs() {
-		return this.privateEVMap.values();
-	}
+	// --- End-of-tick queues ---
+	// Resolve deferred recovery before transferring vehicles, then process arrivals in ID order.
 
-	public Collection<Vehicle> getPrivateGVs() {
-		return this.privateGVMap.values();
-	}
-	
-	public synchronized void registerPrivateEV(int vid, ElectricVehicle ev) {
-		if(!this.vidToAgentMap.containsKey(vid)) {
-			this.privateEVMap.put(vid, ev);
-			this.privateVIDMap.put(ev.getID(), vid);
-			this.vidToAgentMap.put(vid, ev.getID());
-		}
-		else {
-			ContextCreator.logger.warn("Vehicle with vid " + vid + " already exists");
-		}
-	}
-	
-	public synchronized void registerPrivateGV(int vid, Vehicle gv) {
-		if(!this.vidToAgentMap.containsKey(vid)) {
-			this.privateGVMap.put(vid, gv);
-			this.privateVIDMap.put(gv.getID(), vid);
-			this.vidToAgentMap.put(vid, gv.getID());
-		}
-		else {
-			ContextCreator.logger.warn("Vehicle with vid " + vid + " already exists");
-		}
-	}
-	
-	public synchronized int getPrivateVID(int agentID) {
-		Integer vid = privateVIDMap.get(agentID);
-		return vid == null ? -1 : vid.intValue();
-	}
-	
-	public void registerTaxi(ElectricTaxi v) {
-		this.taxiMap.put(v.getID(), v);
-		registerTaxiRequests(v);
-	}
-	
-	public void registerBus(ElectricBus v) {
-		this.busMap.put(v.getID(), v);
-	}
-
-	/**
-	 * Ensures the available-taxi map contains an entry for the given zone. Must be called before adding taxis to a newly created zone.
-	 */
-	public synchronized void initializeZoneMaps(int zoneID) {
-		if (!this.availableTaxiMap.containsKey(zoneID)) {
-			this.availableTaxiMap.put(zoneID, new TreeSet<ElectricTaxi>(TAXI_ID_ORDER));
+	public void addArrivalVehicles(Vehicle v) {
+		if (v != null && v.claimArrivalQueueForTick(ContextCreator.getCurrentTick())) {
+			this.allArrivingVehicles.add(v);
 		}
 	}
 
-	public synchronized void removeZoneMaps(int zoneID) {
-		TreeSet<ElectricTaxi> available = this.availableTaxiMap.remove(zoneID);
-		if (available != null) {
-			for (ElectricTaxi taxi : available) {
-				this.availableTaxiZoneByID.remove(taxi.getID(), zoneID);
-			}
+	public void addTransferringVehicles(Vehicle v) {
+		if (v != null && v.isDormantOnRoad()) {
+			return;
 		}
+		if (v != null && v.claimTransferringQueueForTick(ContextCreator.getCurrentTick())) {
+			this.allTransferringVehicles.add(v);
+		}
+	}
+
+	public void addDeferredRoadRecovery(Vehicle vehicle) {
+		if (vehicle != null) this.deferredRoadRecoveryVehicles.add(vehicle);
 	}
 
 	public void executeGlobalTransfers() {
@@ -544,6 +589,16 @@ public class VehicleContext extends ModelContext<Vehicle> {
 			sortedArrivals.clear();
 		}
 	}
+
+	private void drainVehicleQueue(ConcurrentLinkedQueue<Vehicle> queue,
+			ArrayList<Vehicle> vehicles) {
+		vehicles.clear();
+		for (Vehicle v = queue.poll(); v != null; v = queue.poll()) {
+			vehicles.add(v);
+		}
+	}
+
+	// --- Transfer priority and recovery path caching ---
 
 	/** Resolve connector priority once per vehicle, before the first vehicle moves.
 	 * Stable ID sorts within the four ranks preserve priority, ID and queue order. */
@@ -624,32 +679,5 @@ public class VehicleContext extends ModelContext<Vehicle> {
 			this.recoveryPathCache.clear();
 			this.recoveryPathCacheEpoch = epoch;
 		}
-	}
-
-	private void drainVehicleQueue(ConcurrentLinkedQueue<Vehicle> queue,
-			ArrayList<Vehicle> vehicles) {
-		vehicles.clear();
-		for (Vehicle v = queue.poll(); v != null; v = queue.poll()) {
-			vehicles.add(v);
-		}
-	}
-	
-	public void addArrivalVehicles(Vehicle v) {
-		if (v != null && v.claimArrivalQueueForTick(ContextCreator.getCurrentTick())) {
-			this.allArrivingVehicles.add(v);
-		}
-	}
-	
-	public void addTransferringVehicles(Vehicle v) {
-		if (v != null && v.isDormantOnRoad()) {
-			return;
-		}
-		if (v != null && v.claimTransferringQueueForTick(ContextCreator.getCurrentTick())) {
-			this.allTransferringVehicles.add(v);
-		}
-	}
-
-	public void addDeferredRoadRecovery(Vehicle vehicle) {
-		if (vehicle != null) this.deferredRoadRecoveryVehicles.add(vehicle);
 	}
 }

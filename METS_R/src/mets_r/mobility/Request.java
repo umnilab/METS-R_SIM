@@ -6,32 +6,36 @@ import java.util.Queue;
 import mets_r.ContextCreator;
 import mets_r.GlobalVariables;
 
-/**
- * Trip request
- **/
-
+/** Represents one party traveling together through one or more activities. */
 public class Request {
+	// --- Private fields ---
+
 	private int ID;
 	private int origin;
 	private int destination;
 	private int originRoad;
 	private int destRoad;
+	private int numPeople;
+
+	private Boolean willingToShare = false; 
+	private int busRouteID = -1; // transit route ID, default value: -1 not using transit
+
+	private Queue<Plan> activityPlan;
+
 	private int maxWaitingTime;
 	private boolean maxWaitingTimeExplicit;
 	private int currentWaitingTime;
-	private int numPeople;
-	
-	private Boolean willingToShare = false; 
-	private int busRouteID = -1; // transit route ID, default value: -1 not using transit
-	
-	private Queue<Plan> activityPlan;
-	
-	// public variables for data collection
+
+	// --- Public fields ---
+
+	// Simulation ticks recorded at each service milestone.
 	public int generationTime;
 	public int matchedTime;
 	public int pickupTime;
 	public int arriveTIme;
-	
+
+	// --- Identity, party size and endpoints ---
+
 	public Request(int origin, int destination, int originRoad, int destRoad, int numPeople){
 		this.ID = ContextCreator.generateAgentID();
 		this.activityPlan = new LinkedList<Plan>();
@@ -46,12 +50,42 @@ public class Request {
 		
 		this.generationTime = ContextCreator.getCurrentTick();
 	}
-	
+
+	public int getID() {
+		return ID;
+	}
+
+	public void setID(int id) {
+		this.ID = id;
+	}
+
+	public int getNumPeople() {
+		return numPeople;
+	}
+
+	public int getOriginZone(){
+		return this.origin;
+	}
+
+	public int getDestZone(){
+		return this.destination;
+	}
+
+	public int getOriginRoad(){
+		return this.originRoad;
+	}
+
+	public int getDestRoad(){
+		return this.destRoad;
+	}
+
+	// --- Waiting time and abandonment ---
+
 	public void waitNextTime(int waitingTime){
 		this.currentWaitingTime+=waitingTime;
 	}
-	
-	// Condition for passenger to left the service
+
+	/** A party leaves the queue when its wait reaches the configured limit. */
 	public boolean check(){
 		if(this.currentWaitingTime >= this.maxWaitingTime){
 			return true;
@@ -60,7 +94,7 @@ public class Request {
 			return false;
 		}
 	}
-	
+
 	public int getCurrentWaitingTime(){
 		return this.currentWaitingTime;
 	}
@@ -68,16 +102,17 @@ public class Request {
 	public void setCurrentWaitingTime(int waiting_time) {
 		this.currentWaitingTime = waiting_time;
 	}
-	
+
 	public int getMaxWaitingTime() {
 		return this.maxWaitingTime;
 	}
-	
+
 	public void setMaxWaitingTime(int waiting_time) {
 		this.maxWaitingTime = waiting_time;
 		this.maxWaitingTimeExplicit = true;
 	}
 
+	/** Apply the generated limit without marking it as an explicit passenger override. */
 	public void setGeneratedMaxWaitingTime(int waiting_time) {
 		this.maxWaitingTime = waiting_time;
 	}
@@ -85,26 +120,13 @@ public class Request {
 	public boolean hasExplicitMaxWaitingTime() {
 		return this.maxWaitingTimeExplicit;
 	}
-	
-	public int getOriginZone(){
-		return this.origin;
-	}
-	
-	public int getDestZone(){
-		return this.destination;
-	}
-	
-	public int getOriginRoad(){
-		return this.originRoad;
-	}
-	
-	public int getDestRoad(){
-		return this.destRoad;
-	}
+
+	// --- Activity plan, sharing and bus assignment ---
+
 	public Queue<Plan> getActivityPlan(){
 		return this.activityPlan;
 	}
-	
+
 	public void moveToNextActivity() {
 		this.currentWaitingTime = 0; // reset the waiting time
 		Plan prevPlan = this.activityPlan.poll();
@@ -114,7 +136,7 @@ public class Request {
 		this.destination = currPlan.getDestZoneID();
 		this.destRoad = currPlan.getDestRoadID();
 	}
-	
+
 	public int lenOfActivity(){
 		if(this.activityPlan!=null){
 			return this.activityPlan.size();
@@ -123,36 +145,24 @@ public class Request {
 			return 0;
 		}
 	}
-	
-	public void setWillingToShare(boolean wts) {
-		this.willingToShare = wts;
-	}
-	
-	public boolean isShareable(){
-		return this.willingToShare;
-	}
-	
-	public void setBusRoute(int routeID) {
-		this.busRouteID = routeID;
-	}
-	
-	public int getBusRoute() {
-		return this.busRouteID;
-	}
-	
+
 	public void clearActivityPlan() {
 		this.activityPlan.clear();
 	}
 
-	public int getID() {
-		return ID;
+	public void setWillingToShare(boolean wts) {
+		this.willingToShare = wts;
 	}
 
-	public void setID(int id) {
-		this.ID = id;
+	public boolean isShareable(){
+		return this.willingToShare;
 	}
-	
-	public int getNumPeople() {
-		return numPeople;
+
+	public void setBusRoute(int routeID) {
+		this.busRouteID = routeID;
+	}
+
+	public int getBusRoute() {
+		return this.busRouteID;
 	}
 }

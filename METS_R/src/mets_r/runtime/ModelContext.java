@@ -51,6 +51,7 @@ public class ModelContext<T> {
         }
     }
 
+    /** Rebuild the lookup index after a child is added or removed. */
     private void rebuildIndex() {
         Map<String, ModelContext<?>> updated = new LinkedHashMap<>();
         updated.put(id, this);

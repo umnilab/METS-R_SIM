@@ -6,8 +6,9 @@ import org.eclipse.jetty.websocket.api.Session;
 import org.eclipse.jetty.websocket.api.Callback;
 import java.util.concurrent.CompletionException;
 
+/** Serializes WebSocket writes by session so replies and tick notifications can share a connection. */
 public abstract class MessageSender {
-	protected int count; // Number of received messages
+	protected int count; // Number of completed writes
 	
 	public void sendMessage(Session session, String message) throws IOException {
 		if (message == null || message.trim().length() < 1) {

@@ -10,7 +10,7 @@ public interface PassengerBehavior extends Behavior {
 	/** Whether one traveler shares a taxi, given the share (0 to 1) who would. */
 	boolean sharesRide(double sharableRate, Random random);
 
-	/** Longest wait (ticks) for a taxi requested in the given hour of demand. */
+	/** Maximum taxi wait in simulation ticks for requests generated in the given demand hour. */
 	int maxTaxiWait(int hour);
 
 	/** Longest wait (ticks) for a bus. */

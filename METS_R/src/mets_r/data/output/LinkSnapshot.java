@@ -1,5 +1,6 @@
 package mets_r.data.output;
 
+/** Traffic, energy and parking observations for one physical road or connector. */
 class LinkSnapshot {
 	final int segmentId; // Internal ID also distinguishes connectors with no dictionary entry.
 	final String id;

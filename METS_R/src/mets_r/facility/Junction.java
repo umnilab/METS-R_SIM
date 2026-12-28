@@ -7,34 +7,34 @@ import org.locationtech.jts.geom.Coordinate;
 
 import mets_r.ContextCreator;
 
-
+/** Connects roads and stores the delay, stop requirement and signal for each movement. */
 public class Junction {
-	/* Constants */
-	public final static int NoControl = 0;
-	public final static int Yield = 1;
-	public final static int StopSign = 2;
-	public final static int StaticSignal = 3;
-	public final static int DynamicSignal = 4; // Placeholder for intelligent signal control 
-	public final static int Priority = 5;
-	
-	/* Private variables */
+	// --- Constants ---
+
+	public static final int NoControl = 0;
+	public static final int Yield = 1;
+	public static final int StopSign = 2;
+	public static final int StaticSignal = 3;
+	public static final int DynamicSignal = 4; // Placeholder for intelligent signal control
+	public static final int Priority = 5;
+
+	// --- Private fields ---
+
 	private int ID;
 	private Coordinate coord;
 	private ArrayList<Integer> upStreamRoads;
 	private ArrayList<Integer> downStreamRoads;
-	
-	// Key1: Map<Road1_ID, Key 2: Road2_ID>;
-	// Value: estimated routing delay in simulation ticks. This is deliberately
-	// separate from mandatoryStopDelay: routing costs must not force a vehicle to
-	// stop at a yield or priority movement.
-	private Map<Integer, Map<Integer, Integer>> delay;
-	// Value: minimum stationary time in simulation ticks required before the
-	// movement may enter the junction (for example, a stop sign).
-	private Map<Integer, Map<Integer, Integer>> mandatoryStopDelay;
-	// Value: Signal
-	private Map<Integer, Map<Integer, Signal>> signals;
 	private int controlType;
-	
+
+	// A routing cost can penalize a turn without requiring the vehicle to stop.
+	private Map<Integer, Map<Integer, Integer>> delay;
+
+	// Minimum stationary time in ticks before entry, indexed by incoming and outgoing road ID.
+	private Map<Integer, Map<Integer, Integer>> mandatoryStopDelay;
+	private Map<Integer, Map<Integer, Signal>> signals;
+
+	// --- Identity, location and control type ---
+
 	public Junction(int id) {
 		this.ID = id;
 		this.upStreamRoads = new ArrayList<Integer>();
@@ -54,6 +54,14 @@ public class Junction {
 		return ID;
 	}
 
+	public Coordinate getCoord() {
+		return this.coord;
+	}
+
+	public void setCoord(Coordinate coord) {
+		this.coord = coord;
+	}
+
 	public int getControlType() {
 		return this.controlType;
 	}
@@ -62,18 +70,12 @@ public class Junction {
 		this.controlType = control;
 	}
 
-	public Coordinate getCoord() {
-		return this.coord;
-	}
-	
-	public void setCoord(Coordinate coord) {
-		this.coord = coord;
-	}
+	// --- Approaching and departing roads ---
 
 	public ArrayList<Integer> getUpStreamRoads() {
 		return this.upStreamRoads;
 	}
-	
+
 	public ArrayList<Integer> getDownStreamRoads() {
 		return this.downStreamRoads;
 	}
@@ -84,14 +86,16 @@ public class Junction {
 			this.upStreamRoads.add(road);
 		}
 	}
-	
+
 	public void addDownStreamRoad(int road) {
 		if(!ContextCreator.getRoadContext().contains(road)) ContextCreator.logger.error("The to-add downstream road does not exist.");
 		if(!this.downStreamRoads.contains(road)) {
 			this.downStreamRoads.add(road);
 		}
 	}
-	
+
+	// --- Routing delay and required dwell time ---
+
 	public int getDelay(int upStreamRoadID, int downStreamRoadID) {
 		Map<Integer, Integer> downstreamDelays = this.delay.get(upStreamRoadID);
 		Integer delayValue = downstreamDelays == null
@@ -101,11 +105,11 @@ public class Junction {
 //    			" between road: "+ upStreamRoadID + "," + downStreamRoadID);
     	return 0;
 	}
-	
+
 	public Map<Integer, Map<Integer, Integer>> getDelay(){
 		return this.delay;
 	}
-	
+
 	public void setDelay(int upStreamRoadID, int downStreamRoadID, int delay) {
 		Map<Integer, Integer> downstreamDelays = this.delay.get(upStreamRoadID);
 		if (downstreamDelays == null) {
@@ -135,18 +139,20 @@ public class Junction {
 			this.mandatoryStopDelay.put(upStreamRoadID, downstreamDelays);
 		}
 	}
-	
+
+	// --- Signals by road pair ---
+
 	public int getSignalState(int upStreamRoadID, int downStreamRoadID) {
 		Signal signal = getSignal(upStreamRoadID, downStreamRoadID);
 		return signal == null ? 0 : signal.getState();
 	}
-	
+
 	public Signal getSignal(int upStreamRoadID, int downStreamRoadID) {
 		Map<Integer, Signal> downstreamSignals = this.signals.get(upStreamRoadID);
 		return downstreamSignals == null ? null
 				: downstreamSignals.get(downStreamRoadID);
 	}
-	
+
 	public void setSignal(int upStreamRoadID, int downStreamRoadID, Signal signal) {
 		if(this.signals.containsKey(upStreamRoadID)) {
 	    	this.signals.get(upStreamRoadID).put(downStreamRoadID, signal);

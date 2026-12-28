@@ -4,6 +4,7 @@ import java.util.Random;
 
 import mets_r.behavior.RouteChoiceBehavior;
 
+/** Always select the first path in travel-time order without drawing a random number. */
 public final class ShortestPathChoice implements RouteChoiceBehavior {
 	@Override
 	public String name() {

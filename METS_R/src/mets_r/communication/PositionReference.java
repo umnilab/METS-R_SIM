@@ -13,8 +13,8 @@ import mets_r.mobility.Vehicle;
 enum PositionReference {
 	FRONT("frontBumper", 0.0), CENTER("center", 0.5), REAR("rearBumper", 1.0);
 
-	final String name;
 	private final double fraction;
+	final String name;
 
 	PositionReference(String name, double fraction) {
 		this.name = name;
@@ -51,6 +51,7 @@ enum PositionReference {
 		return refs;
 	}
 
+	/** Distance in meters from the front bumper to this reference point. */
 	double offset(Vehicle vehicle) {
 		return fraction * vehicle.length();
 	}

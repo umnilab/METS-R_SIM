@@ -21,7 +21,10 @@ import mets_r.mobility.ElectricTaxi;
 import mets_r.mobility.ElectricVehicle;
 import mets_r.mobility.Vehicle;
 
+/** Owns the CSV writers for aggregate reports and trips still active at shutdown. */
 public class AggregatedLogger {
+	// --- Public fields ---
+
 	public BufferedWriter ev_logger; // EV Trip logger
 	public BufferedWriter bus_logger; // EV Bus Trip logger
 	public BufferedWriter link_logger; // Link energy logger
@@ -30,7 +33,9 @@ public class AggregatedLogger {
 	public BufferedWriter charger_logger; // Charger logger
 	public BufferedWriter request_logger; // Request logger
 	public BufferedWriter unfinished_trip_logger; // Trips still active at simulation shutdown
-	
+
+	// --- CSV writer lifecycle ---
+
 	public AggregatedLogger() {
 		String outDir = GlobalVariables.AGG_DEFAULT_PATH;
 		String timestamp = new SimpleDateFormat("YYYY-MM-dd-hh-mm-ss").format(new Date()); 
@@ -137,7 +142,7 @@ public class AggregatedLogger {
 			e.printStackTrace();
 		}
 	}
-	
+
 	public void flush() {
 		try {
 			ev_logger.flush();
@@ -153,6 +158,33 @@ public class AggregatedLogger {
 			e.printStackTrace();
 		}
 	}
+
+	public void close() {
+		try {
+			ev_logger.flush();
+			bus_logger.flush();
+			link_logger.flush();
+			network_logger.flush();
+			zone_logger.flush();
+			charger_logger.flush();
+			request_logger.flush();
+			unfinished_trip_logger.flush();
+			ev_logger.close();
+			bus_logger.close();
+			link_logger.close();
+			network_logger.close();
+			zone_logger.close();
+			charger_logger.close();
+			request_logger.close();
+			unfinished_trip_logger.close();
+		}
+		catch (IOException e) {
+			e.printStackTrace();
+		}
+
+	}
+
+	// --- Unfinished trips at shutdown ---
 
 	/**
 	 * Record trips that are still in progress, queued, or otherwise active when the
@@ -251,6 +283,24 @@ public class AggregatedLogger {
 		return "OFF_ROAD_ACTIVE";
 	}
 
+	private int safeOriginRoad(Vehicle v) {
+		try {
+			return v.getOriginRoad();
+		} catch (RuntimeException e) {
+			return -1;
+		}
+	}
+
+	private int safeDestRoad(Vehicle v) {
+		try {
+			return v.getDestRoad();
+		} catch (RuntimeException e) {
+			return -1;
+		}
+	}
+
+	// --- Passenger counts by vehicle type ---
+
 	private int passengerCount(Vehicle v) {
 		if (v instanceof ElectricTaxi) {
 			return ((ElectricTaxi) v).getPassNum();
@@ -319,46 +369,5 @@ public class AggregatedLogger {
 			return ((ElectricBus) v).getDropoffPassengers();
 		}
 		return 0;
-	}
-
-	private int safeOriginRoad(Vehicle v) {
-		try {
-			return v.getOriginRoad();
-		} catch (RuntimeException e) {
-			return -1;
-		}
-	}
-
-	private int safeDestRoad(Vehicle v) {
-		try {
-			return v.getDestRoad();
-		} catch (RuntimeException e) {
-			return -1;
-		}
-	}
-	
-	public void close() {
-		try {
-			ev_logger.flush();
-			bus_logger.flush();
-			link_logger.flush();
-			network_logger.flush();
-			zone_logger.flush();
-			charger_logger.flush();
-			request_logger.flush();
-			unfinished_trip_logger.flush();
-			ev_logger.close();
-			bus_logger.close();
-			link_logger.close();
-			network_logger.close();
-			zone_logger.close();
-			charger_logger.close();
-			request_logger.close();
-			unfinished_trip_logger.close();
-		}
-		catch (IOException e) {
-			e.printStackTrace();
-		}
-		
 	}
 }

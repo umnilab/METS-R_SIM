@@ -17,6 +17,7 @@ import org.locationtech.jts.index.quadtree.Quadtree;
 /** WGS84 (longitude, latitude) geometries, updated only at simulation boundaries. */
 public final class Geography<T> {
     private static final GeometryFactory FACTORY = new GeometryFactory();
+
     private final Map<T, Geometry> geometries = new LinkedHashMap<>();
     private final Quadtree index = new Quadtree();
 
@@ -32,6 +33,19 @@ public final class Geography<T> {
         return Collections.unmodifiableSet(geometries.keySet());
     }
 
+    /** Preserve exact-class and strict within semantics, including points on the boundary. */
+    public <R> List<R> getObjectsWithin(Envelope bounds, Class<R> type) {
+        Geometry window = FACTORY.toGeometry(bounds);
+        List<R> matches = new ArrayList<>();
+        index.query(bounds, candidate -> {
+            if (candidate.getClass() == type && geometries.get(candidate).within(window)) {
+                matches.add(type.cast(candidate));
+            }
+        });
+        return matches;
+    }
+
+    /** Replace the old index entry, removing the object entirely for a missing or empty geometry. */
     public void move(T object, Geometry geometry) {
         Objects.requireNonNull(object);
         if (geometry == null || geometry.isEmpty()) {
@@ -46,17 +60,5 @@ public final class Geography<T> {
     public void remove(T object) {
         Geometry old = geometries.remove(object);
         if (old != null) index.remove(old.getEnvelopeInternal(), object);
-    }
-
-    /** Preserve exact-class and strict within semantics, including points on the boundary. */
-    public <R> List<R> getObjectsWithin(Envelope bounds, Class<R> type) {
-        Geometry window = FACTORY.toGeometry(bounds);
-        List<R> matches = new ArrayList<>();
-        index.query(bounds, candidate -> {
-            if (candidate.getClass() == type && geometries.get(candidate).within(window)) {
-                matches.add(type.cast(candidate));
-            }
-        });
-        return matches;
     }
 }

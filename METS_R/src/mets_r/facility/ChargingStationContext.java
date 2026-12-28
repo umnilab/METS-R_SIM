@@ -6,9 +6,7 @@ import mets_r.ContextCreator;
 import mets_r.GlobalVariables;
 import mets_r.spatial.ShapefileRows;
 
-/**
- * Initializing charging facilities
- */
+/** Loads station geometry, charger counts and optional prices from matching shape and CSV rows. */
 public class ChargingStationContext extends FacilityContext<ChargingStation> {
 
 	public ChargingStationContext() {

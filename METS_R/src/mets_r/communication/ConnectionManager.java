@@ -21,6 +21,7 @@ public final class ConnectionManager {
 			sockets.addMapping("/*", (request, response, callback) -> new Connection());
 		}));
 		try {
+			// Publish the server only after Jetty has bound the listening port.
 			candidate.start();
 			server = candidate;
 			ContextCreator.logger.info("WebSocket listening on port {}", GlobalVariables.NETWORK_LISTEN_PORT);

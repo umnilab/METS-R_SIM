@@ -1,10 +1,6 @@
 package mets_r.mobility;
 
-
-/**
- * Trip plan 
- **/
-
+/** One scheduled trip with a destination zone, destination road and departure time. */
 public class Plan { 
 	private Integer destZoneID; // ID of the destination zone
 	private int destRoadID; // ID of the destination road
@@ -15,16 +11,16 @@ public class Plan {
 		this.destRoadID = road_id;
 		this.departure_time = d;
 	}
-	
-	public double getDepartureTime() {
-		return departure_time;
-	}
 
 	public int getDestZoneID() {
 		return destZoneID;
 	}
-	
+
 	public int getDestRoadID() {
 		return destRoadID;
+	}
+
+	public double getDepartureTime() {
+		return departure_time;
 	}
 }

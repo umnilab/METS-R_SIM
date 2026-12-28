@@ -27,12 +27,16 @@ import mets_r.mobility.Vehicle;
  * segments and geometry determines the best membership.</p>
  */
 final class CoSimMapMatcher {
+	// --- Constants ---
+
 	private static final double EARTH_RADIUS_METERS = 6371008.8;
 	private static final double MIN_LATERAL_TOLERANCE_METERS = 2.5;
 	private static final double MAP_SLACK_METERS = 0.75;
 	private static final double MAX_HEADING_ERROR_DEGREES = 100.0;
 	private static final double ENDPOINT_TOLERANCE_METERS = 5.0;
 	private static final double SCORE_EPSILON = 1.0e-9;
+
+	// --- Matching by segment, route or coordinate ---
 
 	private CoSimMapMatcher() {
 	}
@@ -211,6 +215,8 @@ final class CoSimMapMatcher {
 				pose, Double.NaN, false, false, vehicle);
 	}
 
+	// --- Candidate generation and continuity ---
+
 	private static List<Match> collectCandidates(Collection<Road> eligibleSegments,
 			Road exactSegment, Integer laneIndex,
 			ConnectorRoad.ConnectorPath connectorPath, Coordinate pose, double bearing,
@@ -306,19 +312,7 @@ final class CoSimMapMatcher {
 		return 0.0;
 	}
 
-	private static boolean usableProjection(Projection projection, double observedBearing,
-			boolean useHeading) {
-		if (projection == null) return false;
-		return projection.lateralDistanceMeters <= lateralToleranceMeters()
-				&& projection.endpointOvershootMeters <= ENDPOINT_TOLERANCE_METERS
-				&& (!useHeading || headingError(observedBearing, projection.bearing)
-						<= MAX_HEADING_ERROR_DEGREES);
-	}
-
-	private static double lateralToleranceMeters() {
-		return Math.max(MIN_LATERAL_TOLERANCE_METERS,
-				Math.max(0.0, GlobalVariables.LANE_WIDTH) * 0.5 + MAP_SLACK_METERS);
-	}
+	// --- Projection and pose tolerances ---
 
 	private static Projection project(Coordinate pose, List<Coordinate> line) {
 		if (!finitePose(pose) || line == null || line.size() < 2) return null;
@@ -375,6 +369,20 @@ final class CoSimMapMatcher {
 				: null;
 	}
 
+	private static boolean usableProjection(Projection projection, double observedBearing,
+			boolean useHeading) {
+		if (projection == null) return false;
+		return projection.lateralDistanceMeters <= lateralToleranceMeters()
+				&& projection.endpointOvershootMeters <= ENDPOINT_TOLERANCE_METERS
+				&& (!useHeading || headingError(observedBearing, projection.bearing)
+						<= MAX_HEADING_ERROR_DEGREES);
+	}
+
+	private static double lateralToleranceMeters() {
+		return Math.max(MIN_LATERAL_TOLERANCE_METERS,
+				Math.max(0.0, GlobalVariables.LANE_WIDTH) * 0.5 + MAP_SLACK_METERS);
+	}
+
 	private static double[] local(Coordinate coordinate, Coordinate anchor,
 			double longitudeScale, double latitudeScale) {
 		return new double[] {
@@ -382,6 +390,23 @@ final class CoSimMapMatcher {
 				Math.toRadians(coordinate.y - anchor.y) * latitudeScale
 		};
 	}
+
+	private static boolean finitePose(Coordinate pose) {
+		return pose != null && Double.isFinite(pose.x) && Double.isFinite(pose.y)
+				&& Double.isFinite(pose.z);
+	}
+
+	private static double headingError(double first, double second) {
+		double difference = Math.abs(normalizeBearing(first) - normalizeBearing(second));
+		return difference > 180.0 ? 360.0 - difference : difference;
+	}
+
+	private static double normalizeBearing(double bearing) {
+		double result = bearing % 360.0;
+		return result < 0.0 ? result + 360.0 : result;
+	}
+
+	// --- Overlap with existing and planned vehicle poses ---
 
 	static boolean overlapsAnyVehicle(Vehicle subject, Coordinate pose, double bearing,
 			List<PlannedPose> alreadyAccepted) {
@@ -427,20 +452,7 @@ final class CoSimMapMatcher {
 				second.length(), width);
 	}
 
-	private static boolean finitePose(Coordinate pose) {
-		return pose != null && Double.isFinite(pose.x) && Double.isFinite(pose.y)
-				&& Double.isFinite(pose.z);
-	}
-
-	private static double headingError(double first, double second) {
-		double difference = Math.abs(normalizeBearing(first) - normalizeBearing(second));
-		return difference > 180.0 ? 360.0 - difference : difference;
-	}
-
-	private static double normalizeBearing(double bearing) {
-		double result = bearing % 360.0;
-		return result < 0.0 ? result + 360.0 : result;
-	}
+	// --- Match results and intermediate geometry ---
 
 	static final class Match {
 		final Road segment;

@@ -19,6 +19,7 @@ import mets_r.facility.Road;
 import mets_r.facility.Zone;
 import mets_r.mobility.ElectricBus;
 
+/** Departures at a terminal are ordered by the time at the first stop. */
 class The_Comparator implements Comparator<OneBusSchedule> {
 	public int compare(OneBusSchedule s1, OneBusSchedule s2) {
 		Integer d1 = s1.departureTime.get(0);
@@ -27,29 +28,32 @@ class The_Comparator implements Comparator<OneBusSchedule> {
 	}
 }
 
+/** Stores route definitions separately from the departures waiting at each terminal. */
 public class BusSchedule {
-	// Required
+	// --- Private fields ---
+
 	private ArrayList<Integer> routeIDs;
 	private HashMap<Integer, String> routeID2RouteName;
 	private HashMap<String, Integer> routeName2RouteID;
 	private HashMap<Integer, ArrayList<Integer>> toVisitZones; 
-	
-	// Optional
 	private HashMap<Integer, ArrayList<Road>> toVisitRoads; 
 	private HashMap<Integer, ArrayList<List<Road>>> scheduledPaths;
-	
+
 	private ArrayList<Double> busGap; // Time gap between two-consecutive runs
 	private ArrayList<Double> busNum; // Number of runs in total
-	
-	// For mapping between zone ID in json files to simulation zone ID
+
+	// Translate input zone IDs to simulation zone IDs.
 	private Map<Long, Integer> locationIDMap; 
-	
-	// For assign schedule to vehicles, key: depart zone
+
+	// Pending departures and ongoing runs
 	private ConcurrentHashMap<Integer, PriorityBlockingQueue<OneBusSchedule>> pendingSchedules;
 	private ConcurrentHashMap<Integer, Integer> ongoingSchedules;
-	
-	// For generating bus routes
+
+	// --- Public fields ---
+
 	public static int route_num = 0;
+
+	// --- Route loading and timetable generation ---
 
 	public BusSchedule() {
 		// Reserve the same route seed on every build, independent of class loading.
@@ -65,8 +69,7 @@ public class BusSchedule {
 		
 		readEventFile();
 	}
- 
-	// Read and parse the JSON files
+
 	@SuppressWarnings("unchecked")
 	public void readEventFile() {
 		JSONParser parser = new JSONParser();
@@ -136,7 +139,7 @@ public class BusSchedule {
 					"Failed to load bus schedule from " + GlobalVariables.BUS_SCHEDULE, e);
 		}	
 	}
-	
+
 	public void postProcessing() {
 		for(int rID: this.routeIDs) {
 			ArrayList<Integer> oneRoute = toVisitZones.get(rID);
@@ -190,7 +193,8 @@ public class BusSchedule {
 		}
 	}
 
-	// For adding bus routes
+	// --- Route creation by zone or road ---
+
 	public boolean insertNewRoute(String routeName, ArrayList<Integer> stopZones) {
 		// sanity check, whether the routeName has been taken
 		if(routeName2RouteID.containsKey(routeName)){
@@ -214,11 +218,11 @@ public class BusSchedule {
 		}
 		return insertNewRoute(routeName, stopZones, stopRoads, null);
 	}
-	
+
 	public boolean insertNewRoute(String routeName, ArrayList<Integer> stopZones, ArrayList<Road> stopRoads) {
 		return insertNewRoute(routeName, stopZones, stopRoads, null);
 	}
-	
+
 	public boolean insertNewRoute(String routeName, ArrayList<Integer> stopZones, ArrayList<Road> stopRoads, ArrayList<List<Road>> roadsBetweenStops) {
 		// sanity check, whether the routeName has been taken
 		if(routeName2RouteID.containsKey(routeName)){
@@ -245,7 +249,7 @@ public class BusSchedule {
 		this.scheduledPaths.put(rID, roadsBetweenStops);
 		return true;
 	}
-	
+
 	public boolean insertNewRouteByRoadNames(String routeName, ArrayList<Integer> stopZones, ArrayList<String> stopRoadNames) {
 		if(routeName2RouteID.containsKey(routeName)){
 			ContextCreator.logger.error("Fail to insert bus route: " + routeName + " since a route with the same name exists.");
@@ -322,8 +326,13 @@ public class BusSchedule {
 		
 		return insertNewRoute(routeName, stopZones, stopRoads, roadsBetweenStops);
 	}
-	
-	// For insert a bus run
+
+	public static int genRouteID() {
+		return route_num++;
+	}
+
+	// --- Run scheduling and dispatch ---
+
 	public boolean insertBusRun(int rID, ArrayList<Integer> departTime) {
 		if(!routeIDs.contains(rID)) {
 			return false;
@@ -344,15 +353,14 @@ public class BusSchedule {
 		}
 		return true;
 	}
-	
+
 	public boolean insertBusRun(String routeName, ArrayList<Integer> departTime) {
 		if(!routeName2RouteID.containsKey(routeName)) {
 			return false;
 		}
 		return insertBusRun(routeName2RouteID.get(routeName), departTime);
 	}
-	
-	
+
 	public void popSchedule(int startZone, ElectricBus b) {
 		if (this.pendingSchedules != null && this.pendingSchedules.containsKey(startZone)) {
 			// Update bus schedule
@@ -376,37 +384,7 @@ public class BusSchedule {
 				this.pendingSchedules.get(stopZone);
 		return schedules != null && !schedules.isEmpty();
 	}
-	
-	public int getRouteID(String routeName) {
-		if (this.routeName2RouteID.containsKey(routeName)) {
-			return this.routeName2RouteID.get(routeName);
-		}
-		return -1;
-	}
-	
-	public String getRouteName(int rID) {
-		if (this.routeID2RouteName.containsKey(rID)) {
-			return this.routeID2RouteName.get(rID);
-		}
-		return null;
-	}
-	
-	public ArrayList<Integer> getRouteIDs() {
-		ArrayList<Integer> res = new ArrayList<Integer>();
-		for(int r: this.routeIDs) {
-			res.add(r);
-		}
-		return res;
-	}
-	
-	public ArrayList<String> getRouteNames() {
-		ArrayList<String> res = new ArrayList<String>();
-		for(int r: this.routeIDs) {
-			res.add(this.routeID2RouteName.get(r));
-		}
-		return res;
-	}
-	
+
 	public int getNextDepartTime(int routeID) {
 		ArrayList<Integer> stopZones = this.toVisitZones.get(routeID);
 		if (stopZones == null || stopZones.isEmpty()) return -1;
@@ -422,16 +400,84 @@ public class BusSchedule {
 		}
 		return nextDeparture == Integer.MAX_VALUE ? -1 : nextDeparture;
 	}
-	
+
 	public boolean isOngoing(int rID) {
 		Integer count = ongoingSchedules.get(rID);
 		return count != null && count > 0;
 	}
-	
+
+	public void finishSchedule(int rID) {
+		ongoingSchedules.computeIfPresent(rID,
+				(key, count) -> Math.max(0, count - 1));
+	}
+
+	// --- Route names and stops ---
+
+	public int getRouteID(String routeName) {
+		if (this.routeName2RouteID.containsKey(routeName)) {
+			return this.routeName2RouteID.get(routeName);
+		}
+		return -1;
+	}
+
+	public String getRouteName(int rID) {
+		if (this.routeID2RouteName.containsKey(rID)) {
+			return this.routeID2RouteName.get(rID);
+		}
+		return null;
+	}
+
+	public ArrayList<Integer> getRouteIDs() {
+		ArrayList<Integer> res = new ArrayList<Integer>();
+		for(int r: this.routeIDs) {
+			res.add(r);
+		}
+		return res;
+	}
+
+	public ArrayList<String> getRouteNames() {
+		ArrayList<String> res = new ArrayList<String>();
+		for(int r: this.routeIDs) {
+			res.add(this.routeID2RouteName.get(r));
+		}
+		return res;
+	}
+
 	public boolean isValid(int rID) {
 		if(getNextDepartTime(rID) >= 0 || isOngoing(rID)) return true;
 		else return false;
 	}
+
+	public ArrayList<Integer> getStopZones(int rID) {
+		if(toVisitZones.containsKey(rID)) {
+			ArrayList<Integer> res = new ArrayList<Integer>();
+			for(int zoneID: this.toVisitZones.get(rID)) {
+				res.add(zoneID);
+			}
+			return res;
+		}
+		return null;
+	}
+
+	public ArrayList<String> getStopRoadNames(int rID){
+		if(toVisitRoads.containsKey(rID)) {
+			ArrayList<String> res = new ArrayList<String>();
+			for(Road r: this.toVisitRoads.get(rID)) {
+				res.add(r.getOrigID());
+			}
+			return res;
+		}
+		return null;
+	}
+
+	public Road getStopRoad(int rID, int stopInd){
+		if(toVisitRoads.containsKey(rID) && this.toVisitRoads.get(rID).size() > stopInd) {
+			return this.toVisitRoads.get(rID).get(stopInd);
+		}
+		return null;
+	}
+
+	// --- References checked before facility removal ---
 
 	public boolean referencesZone(int zoneID) {
 		for (ArrayList<Integer> stopZones : this.toVisitZones.values()) {
@@ -459,44 +505,5 @@ public class BusSchedule {
 			}
 		}
 		return false;
-	}
-	
-	public void finishSchedule(int rID) {
-		ongoingSchedules.computeIfPresent(rID,
-				(key, count) -> Math.max(0, count - 1));
-	}
-	
-	public ArrayList<Integer> getStopZones(int rID) {
-		if(toVisitZones.containsKey(rID)) {
-			ArrayList<Integer> res = new ArrayList<Integer>();
-			for(int zoneID: this.toVisitZones.get(rID)) {
-				res.add(zoneID);
-			}
-			return res;
-		}
-		return null;
-	}
-	
-	public ArrayList<String> getStopRoadNames(int rID){
-		if(toVisitRoads.containsKey(rID)) {
-			ArrayList<String> res = new ArrayList<String>();
-			for(Road r: this.toVisitRoads.get(rID)) {
-				res.add(r.getOrigID());
-			}
-			return res;
-		}
-		return null;
-	}
-	
-	public Road getStopRoad(int rID, int stopInd){
-		if(toVisitRoads.containsKey(rID) && this.toVisitRoads.get(rID).size() > stopInd) {
-			return this.toVisitRoads.get(rID).get(stopInd);
-		}
-		return null;
-	}
-	
-	
-	public static int genRouteID() {
-		return route_num++;
 	}
 }

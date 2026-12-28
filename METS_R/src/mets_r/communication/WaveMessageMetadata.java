@@ -7,7 +7,10 @@ import java.util.Objects;
 
 import mets_r.mobility.Vehicle;
 
+/** Builds the simulation metadata shared by safety messages and road probes. */
 final class WaveMessageMetadata {
+	// --- Constants ---
+
 	private static final int BSM_CHANNEL = 172;
 	private static final int CONTROL_CHANNEL = 178;
 	private static final int PROBE_SERVICE_CHANNEL = 174;
@@ -18,6 +21,8 @@ final class WaveMessageMetadata {
 	private static final double NOISE_FIGURE_DB = 9.0;
 	private static final double BSM_RANGE_M = 300.0;
 	private static final double PROBE_RANGE_M = 200.0;
+
+	// --- Channels and ranges ---
 
 	private WaveMessageMetadata() {
 	}
@@ -37,6 +42,8 @@ final class WaveMessageMetadata {
 	static double probeRangeMeters() {
 		return PROBE_RANGE_M;
 	}
+
+	// --- Communication, security and quality metadata ---
 
 	static HashMap<String, Object> buildCommunicationLayer(int sensorType, String messageFamily, String psid,
 			int serviceChannel, int payloadBytes, int userPriority, double rangeMeters) {
@@ -132,6 +139,8 @@ final class WaveMessageMetadata {
 		return quality;
 	}
 
+	// --- J2735 time, position and motion fields ---
+
 	static int j2735MessageCount(double utcTime) {
 		return Math.floorMod((int) Math.round(utcTime), 128);
 	}
@@ -173,13 +182,7 @@ final class WaveMessageMetadata {
 		return heading;
 	}
 
-	static double round3(double value) {
-		return Math.round(value * 1000.0) / 1000.0;
-	}
-
-	static double clamp(double value, double min, double max) {
-		return Math.max(min, Math.min(max, value));
-	}
+	// --- Radio estimates, identifiers and numeric helpers ---
 
 	private static String radioAccessName(int sensorType) {
 		if (sensorType == Vehicle.DSRC) {
@@ -213,5 +216,13 @@ final class WaveMessageMetadata {
 
 	private static double randomDouble() {
 		return BSMDataStream.RANDOM.nextDouble();
+	}
+
+	static double round3(double value) {
+		return Math.round(value * 1000.0) / 1000.0;
+	}
+
+	static double clamp(double value, double min, double max) {
+		return Math.max(min, Math.min(max, value));
 	}
 }

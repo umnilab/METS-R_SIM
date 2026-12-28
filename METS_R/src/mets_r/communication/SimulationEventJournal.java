@@ -11,9 +11,31 @@ import mets_r.mobility.Request;
 
 /** Run-scoped event journal read only at quiescent tick boundaries. */
 public final class SimulationEventJournal {
+	// --- Shared journal and event ordering ---
+
 	private static final Object LOCK = new Object();
 	private static final ArrayList<Event> EVENTS = new ArrayList<Event>();
+
+	// Order equal-tick events by kind and identifiers so worker timing cannot break ties.
+	private static final Comparator<Event> EVENT_ORDER = new Comparator<Event>() {
+		public int compare(Event left, Event right) {
+			int result = Integer.compare(left.tick, right.tick);
+			if (result != 0) return result;
+			result = Integer.compare(typeRank(left.type), typeRank(right.type));
+			if (result != 0) return result;
+			result = Integer.compare(left.requestID, right.requestID);
+			if (result != 0) return result;
+			result = Integer.compare(left.taxiID, right.taxiID);
+			if (result != 0) return result;
+			return Integer.compare(left.zoneID, right.zoneID);
+		}
+	};
+
+	// --- Private fields ---
+
 	private static long runEpoch = 0L;
+
+	// --- Run lifecycle and event capture ---
 
 	private SimulationEventJournal() {}
 
@@ -33,6 +55,9 @@ public final class SimulationEventJournal {
 					requestID, zoneID, originZoneID, destinationZoneID));
 		}
 	}
+
+	// --- Ordered snapshots ---
+	// Cursors count records in the sorted view for the current run.
 
 	public static Snapshot snapshotAfter(long cursor) {
 		ArrayList<Event> ordered;
@@ -60,6 +85,15 @@ public final class SimulationEventJournal {
 		return new Snapshot(epoch, ordered.size(), records);
 	}
 
+	private static int typeRank(String type) {
+		if ("match".equals(type)) return 0;
+		if ("pickup".equals(type)) return 1;
+		if ("dropoff".equals(type)) return 2;
+		if ("cancellation".equals(type)) return 3;
+		if ("relocationCompletion".equals(type)) return 4;
+		return 5;
+	}
+
 	public static class Snapshot {
 		public final long runEpoch;
 		public final long nextCursor;
@@ -69,29 +103,6 @@ public final class SimulationEventJournal {
 			this.nextCursor = nextCursor;
 			this.events = events;
 		}
-	}
-
-	private static final Comparator<Event> EVENT_ORDER = new Comparator<Event>() {
-		public int compare(Event left, Event right) {
-			int result = Integer.compare(left.tick, right.tick);
-			if (result != 0) return result;
-			result = Integer.compare(typeRank(left.type), typeRank(right.type));
-			if (result != 0) return result;
-			result = Integer.compare(left.requestID, right.requestID);
-			if (result != 0) return result;
-			result = Integer.compare(left.taxiID, right.taxiID);
-			if (result != 0) return result;
-			return Integer.compare(left.zoneID, right.zoneID);
-		}
-	};
-
-	private static int typeRank(String type) {
-		if ("match".equals(type)) return 0;
-		if ("pickup".equals(type)) return 1;
-		if ("dropoff".equals(type)) return 2;
-		if ("cancellation".equals(type)) return 3;
-		if ("relocationCompletion".equals(type)) return 4;
-		return 5;
 	}
 
 	private static class Event {

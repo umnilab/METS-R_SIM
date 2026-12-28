@@ -8,22 +8,108 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import mets_r.ContextCreator;
 import mets_r.GlobalVariables;
 
+/** Cycles through green, yellow and red using absolute tick deadlines. */
 public class Signal {
-	public final static int Green = 0;
-	public final static int Yellow = 1;
-	public final static int Red = 2;
-	
+	// --- Constants ---
+
+	public static final int Green = 0;
+	public static final int Yellow = 1;
+	public static final int Red = 2;
+
+	// --- Private fields ---
+
 	private int ID;
 	private String groupID; // ID of the signal group
-	
+
 	private volatile int state; // state of the signal light
-	private volatile List<Integer> phaseTick;  // GreenYellowRed, the unit is tick
-	// e.g., 21s of green, 3s of yellow, 20s of red
-	// will be 21, 3, 20
-    private volatile int nextUpdateTick;
+	private volatile List<Integer> phaseTick;  // Phase durations in ticks, ordered green, yellow, red.
+
+	// Absolute simulation tick at which the current phase ends.
+	private volatile int nextUpdateTick;
+
 	// Only external edits invalidate the owner's schedule. A regular step
 	// immediately returns to the calendar for reinsertion at its new deadline.
 	private volatile AtomicBoolean calendarDirty;
+
+	// --- Construction and identity ---
+
+	public Signal(int id, String groupID, List<Integer> phaseTime, int offsetTime) {
+		this.ID = id;
+		this.groupID = groupID;
+		this.phaseTick = Collections.emptyList();
+		this.state = -1;
+		this.initialization(phaseTime, offsetTime);
+	}
+
+	private synchronized void initialization(List<Integer> phaseTime, int offsetTime) {
+		List<Integer> validated = phaseSecondsToTicks(phaseTime, true);
+		if (validated == null) {
+			throw new IllegalArgumentException("Invalid phase plan for signal " + this.ID);
+		}
+		this.phaseTick = validated;
+		int cycle = validated.get(0) + validated.get(1) + validated.get(2);
+		int offsetTick = (int) Math.floor(Math.max(0, offsetTime)
+				/ GlobalVariables.SIMULATION_STEP_SIZE);
+		offsetTick = Math.floorMod(offsetTick, cycle);
+		int cumulative = 0;
+		for (int index = 0; index < validated.size(); index++) {
+			cumulative += validated.get(index);
+			if (offsetTick < cumulative) {
+				this.state = index;
+				this.nextUpdateTick = ContextCreator.getCurrentTick()
+						+ cumulative - offsetTick;
+				return;
+			}
+		}
+		throw new IllegalStateException("Could not initialize signal " + this.ID);
+	}
+
+	public int getID() {
+		return ID;
+	}
+
+	public String getGroupID() {
+		return groupID;
+	}
+
+	public int getState() {
+		return state;
+	}
+
+	// --- Phase progression and scheduling ---
+
+	/** Catch up through every phase whose deadline has passed. */
+	public synchronized void step() {
+		while(ContextCreator.getCurrentTick() >= this.nextUpdateTick) {
+			this.goNextPhase();
+			this.nextUpdateTick += this.phaseTick.get(this.state);
+		}
+	}
+
+	public synchronized void goNextPhase() {
+		this.state = (this.state + 1) % 3;
+	}
+
+	public int getNextUpdateTick() {
+		return this.nextUpdateTick;
+	}
+
+	public int getNextState() {
+		return (this.state + 1) % 3;
+	}
+
+	// Delay estimation assuming uniform arrival
+	public int getDelay() {
+		List<Integer> phases = this.phaseTick;
+		int stop = phases.get(1) + phases.get(2);
+		int total = phases.get(0) + stop;
+		return (stop * stop) / (2 * total);
+	}
+
+	// Get phase durations in ticks
+	public ArrayList<Integer> getPhaseTick() {
+		return new ArrayList<Integer>(this.phaseTick);
+	}
 
 	void trackDeadlines(AtomicBoolean dirty) {
 		this.calendarDirty = dirty;
@@ -33,61 +119,9 @@ public class Signal {
 		AtomicBoolean dirty = calendarDirty;
 		if (dirty != null) dirty.set(true);
 	}
-    
-    public Signal(int id, String groupID, List<Integer> phaseTime, int offsetTime) {
-    	this.ID = id;
-    	this.groupID = groupID;
-		this.phaseTick = Collections.emptyList();
-		this.state = -1;
-		this.initialization(phaseTime, offsetTime);
-    }
-    
-    // Step function
-    public synchronized void step() {
-    	while(ContextCreator.getCurrentTick() >= this.nextUpdateTick) {
-            this.goNextPhase();
-            this.nextUpdateTick += this.phaseTick.get(this.state);
-    	}
-    }
-    
-    // API for update the phase
-    public synchronized void goNextPhase() {
-    	this.state = (this.state + 1) % 3;
-    }
-    
-	public int getID() {
-		return ID;
-	}
-	
-	public String getGroupID() {
-		return groupID;
-	}
 
-	public int getState() {
-		return state;
-	}
-    
-	public int getNextUpdateTick() {
-		return this.nextUpdateTick;
-	}
+	// --- Controller updates and snapshot restoration ---
 
-	public int getNextState() {
-		return (this.state + 1) % 3;
-	}
-	
-	// Delay estimation assuming uniform arrival
-	public int getDelay() {
-		List<Integer> phases = this.phaseTick;
-		int stop = phases.get(1) + phases.get(2);
-		int total = phases.get(0) + stop;
-		return (stop * stop) / (2 * total);
-	}
-	
-	// Get phase durations in ticks
-	public ArrayList<Integer> getPhaseTick() {
-		return new ArrayList<Integer>(this.phaseTick);
-	}
-	
 	// Set the signal to a specific phase
 	// phaseTime: time offset in seconds from the start of the phase (0 means start of the phase)
 	public synchronized boolean setPhase(int targetPhase, int phaseTime) {
@@ -106,7 +140,7 @@ public class Signal {
 		deadlineEdited();
 		return true;
 	}
-	
+
 	// Update phase timing (green, yellow, red durations in seconds)
 	public synchronized boolean updatePhaseTiming(List<Integer> phaseTime) {
 		List<Integer> validated = phaseSecondsToTicks(phaseTime);
@@ -118,7 +152,7 @@ public class Signal {
 		deadlineEdited();
 		return true;
 	}
-	
+
 	// Set a complete new phase plan
 	// phaseTime: list of [greenTime, yellowTime, redTime] in seconds
 	// startPhase: the phase to start from (0=Green, 1=Yellow, 2=Red)
@@ -144,7 +178,7 @@ public class Signal {
 		deadlineEdited();
 		return true;
 	}
-	
+
 	// Set phase plan with phase durations in ticks directly (for more precise control)
 	// phaseTickDurations: list of [greenTicks, yellowTicks, redTicks] in simulation ticks
 	// startPhase: the phase to start from (0=Green, 1=Yellow, 2=Red)
@@ -168,8 +202,8 @@ public class Signal {
 		deadlineEdited();
 		return true;
 	}
-	
-	/* Setters for save/load support */
+
+	/** Restore the saved phase and deadline, then invalidate the scheduled transition. */
 	public synchronized void restoreState(int state, int nextUpdateTick, ArrayList<Integer> phaseTick) {
 		List<Integer> validated = validatePhaseTicks(phaseTick, true);
 		if (state < 0 || state > 2 || validated == null) {
@@ -180,29 +214,8 @@ public class Signal {
 		this.phaseTick = validated;
 		deadlineEdited();
 	}
-	
-	private synchronized void initialization(List<Integer> phaseTime, int offsetTime) {
-		List<Integer> validated = phaseSecondsToTicks(phaseTime, true);
-		if (validated == null) {
-			throw new IllegalArgumentException("Invalid phase plan for signal " + this.ID);
-		}
-		this.phaseTick = validated;
-		int cycle = validated.get(0) + validated.get(1) + validated.get(2);
-		int offsetTick = (int) Math.floor(Math.max(0, offsetTime)
-				/ GlobalVariables.SIMULATION_STEP_SIZE);
-		offsetTick = Math.floorMod(offsetTick, cycle);
-		int cumulative = 0;
-		for (int index = 0; index < validated.size(); index++) {
-			cumulative += validated.get(index);
-			if (offsetTick < cumulative) {
-				this.state = index;
-				this.nextUpdateTick = ContextCreator.getCurrentTick()
-						+ cumulative - offsetTick;
-				return;
-			}
-		}
-		throw new IllegalStateException("Could not initialize signal " + this.ID);
-	}
+
+	// --- Duration conversion and validation ---
 
 	private static List<Integer> phaseSecondsToTicks(List<Integer> phaseTime) {
 		return phaseSecondsToTicks(phaseTime, false);
@@ -241,5 +254,4 @@ public class Signal {
 		if (cycle <= 0) return null;
 		return Collections.unmodifiableList(validated);
 	}
-
 }

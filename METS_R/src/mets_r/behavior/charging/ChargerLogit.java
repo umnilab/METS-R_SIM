@@ -21,6 +21,7 @@ final class ChargerLogit {
 		return Math.exp(utilityL2) / (Math.exp(utilityL2) + Math.exp(utilityL3));
 	}
 
+	/** Estimate hours to the target at rated power for the charger choice calculation. */
 	private static double hoursToTarget(ElectricVehicle ev, double powerKW) {
 		return Math.max(0.0, (ev.getBatteryCapacity() * GlobalVariables.CHARGING_TARGET_SOC
 				- ev.getBatteryLevel()) / powerKW);

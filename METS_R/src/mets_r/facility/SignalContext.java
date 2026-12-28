@@ -9,19 +9,22 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 import mets_r.ContextCreator;
 
-/**
- * 
- * Context which holds signal objects
- */
-
+/** Indexes signals by group and schedules transitions at their next phase deadlines. */
 public class SignalContext extends FacilityContext<Signal> {
+	// --- Constants ---
+
 	public static final boolean USE_CALENDAR =
 			Boolean.parseBoolean(System.getProperty("metsr.signalCalendar", "true"));
+
+	// --- Private fields ---
+
 	private final TreeMap<Integer, List<Signal>> deadlines = new TreeMap<>();
 	private final AtomicBoolean calendarDirty = new AtomicBoolean(true);
-	
+
 	private Map<String, List<Integer>> signalGroup;
-	
+
+	// --- Signal registration ---
+
 	public SignalContext() {
 		super("SignalContext");
 		signalGroup = new LinkedHashMap<String, List<Integer>>();
@@ -46,9 +49,7 @@ public class SignalContext extends FacilityContext<Signal> {
 		calendarDirty.set(true);
 	}
 
-	private void schedule(Signal signal) {
-		deadlines.computeIfAbsent(signal.getNextUpdateTick(), ignored -> new ArrayList<>()).add(signal);
-	}
+	// --- Transition calendar ---
 
 	/**
 	 * Called by the simulation thread at the original signal refresh interval.
@@ -73,7 +74,13 @@ public class SignalContext extends FacilityContext<Signal> {
 			}
 		}
 	}
-	
+
+	private void schedule(Signal signal) {
+		deadlines.computeIfAbsent(signal.getNextUpdateTick(), ignored -> new ArrayList<>()).add(signal);
+	}
+
+	// --- Signal groups ---
+
 	public void registerSignal(String origID, Signal signal) {
 		if(!signalGroup.containsKey(origID)) {
 			ArrayList<Integer> oneGroup = new ArrayList<Integer>();
@@ -81,7 +88,7 @@ public class SignalContext extends FacilityContext<Signal> {
 		}
 		signalGroup.get(origID).add(signal.getID());
 	}
-	
+
 	public List<Integer> getOneGroup(String origID) {
 		if(signalGroup.containsKey(origID)) {
 			return signalGroup.get(origID);
@@ -90,7 +97,7 @@ public class SignalContext extends FacilityContext<Signal> {
 			return null;
 		}
 	}
-	
+
 	public List<String> getAllGroupIDs(){
 		List<String> res = new ArrayList<String>();
 		for(String groupID: signalGroup.keySet()) {

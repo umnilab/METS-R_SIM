@@ -1,33 +1,25 @@
 package mets_r.data.output;
 
-
 import mets_r.mobility.Vehicle;
 
-/**
- * Inherent from A-RESCUE
- * 
- * This class is the simple data object for capturing the state of a
- * vehicle at a particular point in time.
- * 
- * This object is immutable and composed of simple data variables. It should be
- * trivial to serialize and reconstruct this object. All values are available
- * directly as public members and through "get" methods.
- */
+/** Vehicle pose and trip endpoints for trajectory playback. Adapted from A-RESCUE. */
 public class VehicleSnapshot {
-	final public int id;
-	final public double prev_x; //The X-axis (longitude) position of the vehicle in the previous epoch
-	final public double prev_y; //The Y-axis (latitude) position of the vehicle in the previous epoch
-	final public double x;
-	final public double y;
-	final public double bearing;
-	final public double speed;
-	final public double originX;
-	final public double originY;
-	final public double destX;
-	final public double destY;
-	final public int vehicleClass;
-	final public int roadID;
-	
+	// --- Public fields ---
+
+	public final int id;
+	public final double prev_x; //The X-axis (longitude) position of the vehicle in the previous epoch
+	public final double prev_y; //The Y-axis (latitude) position of the vehicle in the previous epoch
+	public final double x;
+	public final double y;
+	public final double bearing;
+	public final double speed;
+	public final double originX;
+	public final double originY;
+	public final double destX;
+	public final double destY;
+	public final int vehicleClass;
+	public final int roadID;
+
 	public VehicleSnapshot(int id, double prev_x, double prev_y, double x, double y, double bearing, double speed, double originX,
 			double originY, double destX, double destY, int vehicleClass, int roadID)
 			throws Throwable {
@@ -55,9 +47,21 @@ public class VehicleSnapshot {
 		this.roadID = roadID;
 	}
 
+	// --- Vehicle and road identifiers ---
+
 	public int getId() {
 		return this.id;
 	}
+
+	public int getvehicleClass() {
+		return this.vehicleClass;
+	}
+
+	public int getRoadID() {
+		return this.roadID;
+	}
+
+	// --- Previous and current pose ---
 
 	public double getPrevX() {
 		return this.prev_x;
@@ -74,7 +78,7 @@ public class VehicleSnapshot {
 	public double getY() {
 		return this.y;
 	}
-	
+
 	public double getBearing() {
 		return this.bearing;
 	}
@@ -82,6 +86,8 @@ public class VehicleSnapshot {
 	public double getSpeed() {
 		return this.speed;
 	}
+
+	// --- Trip endpoints ---
 
 	public double getOriginX() {
 		return this.originX;
@@ -97,13 +103,5 @@ public class VehicleSnapshot {
 
 	public double getDestY() {
 		return this.destY;
-	}
-
-	public int getvehicleClass() {
-		return this.vehicleClass;
-	}
-
-	public int getRoadID() {
-		return this.roadID;
 	}
 }

@@ -9,21 +9,27 @@ import org.json.simple.JSONObject;
 import mets_r.ContextCreator;
 import mets_r.mobility.Vehicle;
 
+/** Reports the energy a vehicle used on one road segment. */
 public class LinkEnergyDataStream {
+	// --- Private fields ---
+
+	private HashMap<String, Object> messagingLayer;
+	private HashMap<String, Object> communicationLayer;
+	private HashMap<String, Object> securityLayer;
+	private HashMap<String, Object> qualityLayer;
+
+	// --- Public fields ---
+
 	public int vid;
 	public int vehType;
 	public int roadID;
 	public double linkEnergy;
 	public double utc_time;
-	private HashMap<String, Object> messagingLayer;
-	private HashMap<String, Object> communicationLayer;
-	private HashMap<String, Object> securityLayer;
-	private HashMap<String, Object> qualityLayer;
-	
+
 	public LinkEnergyDataStream(int vid, int vehType, int roadID, double linkEnergy) {
 		this(vid, vehType, roadID, linkEnergy, ContextCreator.getCurrentTick());
 	}
-	
+
 	public LinkEnergyDataStream(int vid, int vehType, int roadID, double linkEnergy, double utc_time) {
 		this.vid = vid;
 		this.vehType = vehType;
@@ -32,6 +38,8 @@ public class LinkEnergyDataStream {
 		this.utc_time = utc_time;
 		this.initializeMetadata();
 	}
+
+	// --- Probe metadata and latency ---
 
 	private void initializeMetadata() {
 		int payloadBytes = 76;
@@ -85,7 +93,9 @@ public class LinkEnergyDataStream {
 		}
 		return latency;
 	}
-	
+
+	// --- JSON output and message key ---
+
 	@Override
 	public String toString() {
 		// to json string
@@ -101,7 +111,7 @@ public class LinkEnergyDataStream {
 		jsonObj.put("quality_layer", qualityLayer);
 		return JSONObject.toJSONString(jsonObj);
 	}
-	
+
 	public int hashCode(){
         return Objects.hash(super.hashCode(), vid, roadID, linkEnergy, utc_time);
 	}

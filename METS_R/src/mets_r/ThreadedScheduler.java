@@ -19,12 +19,16 @@ import mets_r.routing.RouteContext;
 
 /** Parallel scheduler with a barrier between the two road phases. */
 public class ThreadedScheduler {
+	// --- Private fields ---
+
 	private final ExecutorService executor;
 	private final int nPartitions;
 	private final int workerCount;
 	private final boolean profilingEnabled;
 	private final Phaser workerBarrier;
 	private final Throwable[] workerFailures;
+
+	// Partition tasks reused across ticks
 	private final RoadPartitionTask[] roadPart1Tasks;
 	private final RoadPartitionTask[] roadPart2Tasks;
 	private final IntersectionPartitionTask[] intersectionTasks;
@@ -35,6 +39,7 @@ public class ThreadedScheduler {
 	private volatile Runnable[] activeTasks;
 	private volatile boolean workersShutdown;
 
+	// Current and most recently completed stage
 	private volatile String activeStage = "idle";
 	private volatile int activeStageTick = -1;
 	private volatile long activeStageStartMs = 0;
@@ -42,12 +47,14 @@ public class ThreadedScheduler {
 	private volatile int lastFinishedStageTick = -1;
 	private volatile long lastFinishedStageMs = 0;
 
+	// Guards against scheduling the same work twice
 	private int lastRoadStepTick = -1;
 	private int lastZoneStepTick = -1;
 	private int lastModeSplitPrecomputeHour = Integer.MIN_VALUE;
 	private int lastChargingStationStepTick = -1;
 	private int lastSignalStepTick = -1;
 
+	// Elapsed times, invocation counts and the last published metrics
 	private volatile long roadPart1Nanos;
 	private volatile long roadPart2Nanos;
 	private volatile long intersectionNanos;
@@ -62,6 +69,8 @@ public class ThreadedScheduler {
 	private volatile long signalStepCount;
 	private volatile long chargingStepCount;
 	private volatile RoadMetricsSnapshot latestRoadMetricsSnapshot;
+
+	// --- Scheduler lifecycle ---
 
 	public ThreadedScheduler(int nThreads) {
 		this.nPartitions = Math.max(1, GlobalVariables.N_Partition);
@@ -117,105 +126,17 @@ public class ThreadedScheduler {
 		this.latestRoadMetricsSnapshot = null;
 	}
 
-	private boolean claimRoadTick() {
-		synchronized (this) {
-			int tick = ContextCreator.getCurrentTick();
-			if (this.lastRoadStepTick == tick) return false;
-			this.lastRoadStepTick = tick;
-			return true;
-		}
+	public synchronized void shutdownScheduler() {
+		if (this.workersShutdown) return;
+		this.workersShutdown = true;
+		this.activeTasks = null;
+		this.workerBarrier.arriveAndAwaitAdvance();
+		this.workerBarrier.arriveAndAwaitAdvance();
+		this.executor.shutdown();
 	}
 
-	private boolean claimZoneTick() {
-		synchronized (this) {
-			int tick = ContextCreator.getCurrentTick();
-			if (this.lastZoneStepTick == tick) return false;
-			this.lastZoneStepTick = tick;
-			return true;
-		}
-	}
-
-	private boolean claimChargingTick() {
-		synchronized (this) {
-			int tick = ContextCreator.getCurrentTick();
-			if (this.lastChargingStationStepTick == tick) return false;
-			this.lastChargingStationStepTick = tick;
-			return true;
-		}
-	}
-
-	private boolean claimSignalTick() {
-		synchronized (this) {
-			int tick = ContextCreator.getCurrentTick();
-			if (this.lastSignalStepTick == tick) return false;
-			this.lastSignalStepTick = tick;
-			return true;
-		}
-	}
-
-	private void beginStage(String stage) {
-		this.activeStage = stage;
-		this.activeStageTick = ContextCreator.getCurrentTick();
-		this.activeStageStartMs = System.currentTimeMillis();
-	}
-
-	private void endStage(String stage) {
-		long now = System.currentTimeMillis();
-		long duration = this.activeStageStartMs == 0 ? -1 : now - this.activeStageStartMs;
-		if (duration > 30000) {
-			ContextCreator.logger.warn("ThreadedScheduler slow stage " + stage
-					+ " tick=" + this.activeStageTick + " durationMs=" + duration);
-		}
-		this.lastFinishedStage = stage;
-		this.lastFinishedStageTick = this.activeStageTick;
-		this.lastFinishedStageMs = now;
-		this.activeStage = "idle";
-		this.activeStageStartMs = 0;
-	}
-
-	private long profileStart() {
-		return this.profilingEnabled ? System.nanoTime() : 0L;
-	}
-
-	private long elapsed(long start) {
-		return this.profilingEnabled ? System.nanoTime() - start : 0L;
-	}
-
-	public LinkedHashMap<String, Object> getStatus() {
-		LinkedHashMap<String, Object> status = new LinkedHashMap<String, Object>();
-		long now = System.currentTimeMillis();
-		status.put("activeStage", this.activeStage);
-		status.put("activeStageTick", this.activeStageTick);
-		status.put("activeStageAgeMs", this.activeStageStartMs == 0 ? -1 : now - this.activeStageStartMs);
-		status.put("lastFinishedStage", this.lastFinishedStage);
-		status.put("lastFinishedStageTick", this.lastFinishedStageTick);
-		status.put("lastFinishedStageAgeMs", this.lastFinishedStageMs == 0 ? -1 : now - this.lastFinishedStageMs);
-		status.put("activeRoadStepping", GlobalVariables.ACTIVE_ROAD_STEPPING);
-		status.put("profilingEnabled", this.profilingEnabled);
-		if (GlobalVariables.ACTIVE_ROAD_STEPPING && ContextCreator.getRoadContext() != null) {
-			status.put("activeRoadCount", ContextCreator.getRoadContext().getActiveRoadCount());
-		}
-		if (this.profilingEnabled) {
-			LinkedHashMap<String, Object> nanos = new LinkedHashMap<String, Object>();
-			nanos.put("roadPart1", this.roadPart1Nanos);
-			nanos.put("roadPart2", this.roadPart2Nanos);
-			nanos.put("intersections", this.intersectionNanos);
-			nanos.put("activeRoadPartitioning", this.activeRoadPartitionNanos);
-			nanos.put("activeRoadRefresh", this.activeRoadRefreshNanos);
-			nanos.put("globalTransfers", this.globalTransferNanos);
-			nanos.put("zones", this.zoneNanos);
-			nanos.put("signals", this.signalNanos);
-			nanos.put("charging", this.chargingNanos);
-			status.put("cumulativeNanos", nanos);
-			LinkedHashMap<String, Object> counts = new LinkedHashMap<String, Object>();
-			counts.put("road", this.roadStepCount);
-			counts.put("zone", this.zoneStepCount);
-			counts.put("signal", this.signalStepCount);
-			counts.put("charging", this.chargingStepCount);
-			status.put("profiledCalls", counts);
-		}
-		return status;
-	}
+	// --- Simulation stages ---
+	// All road partitions finish part 1 before any partition starts part 2.
 
 	public void paraRoadStep() {
 		if (!claimRoadTick()) return;
@@ -295,66 +216,6 @@ public class ThreadedScheduler {
 			this.activeRoadRefreshNanos += elapsed(refreshStart);
 		}
 		if (this.profilingEnabled) this.roadStepCount++;
-	}
-
-	/** Return the active-road metrics accumulated by the partition workers. */
-	public RoadMetricsSnapshot getRoadMetricsSnapshot(int currentTick) {
-		RoadMetricsSnapshot snapshot = this.latestRoadMetricsSnapshot;
-		if (snapshot != null && snapshot.tick == currentTick) return snapshot;
-		return collectRoadMetricsForTick(currentTick);
-	}
-
-	private RoadMetricsSnapshot collectRoadMetricsForTick(int currentTick) {
-		ArrayList<ArrayList<Road>> partitions = ContextCreator.partitioner
-				.getActiveRoadPartitions(ContextCreator.getRoadContext(), currentTick);
-		for (int i = 0; i < this.nPartitions; i++) {
-			List<Road> roads = i < partitions.size() ? partitions.get(i)
-					: Collections.<Road>emptyList();
-			this.roadPart1Tasks[i].setRoads(roads);
-			this.roadPart1Tasks[i].setMetricCollection(ContextCreator.agg_logger != null);
-		}
-		return collectRoadMetricsNow(currentTick);
-	}
-
-	private RoadMetricsSnapshot collectRoadMetricsNow(int currentTick) {
-		try {
-			submitAndAwait(this.roadPart1Tasks);
-			this.latestRoadMetricsSnapshot = mergeRoadMetrics(currentTick, this.roadPart1Tasks);
-			return this.latestRoadMetricsSnapshot;
-		} catch (Exception ex) {
-			throw stageFailure("road.metrics", ex);
-		} finally {
-			for (RoadPartitionTask task : this.roadPart1Tasks) {
-				task.clearMetricCollection();
-			}
-		}
-	}
-
-	/** Fallback for explicitly single-threaded runs; still scans active roads only. */
-	public static RoadMetricsSnapshot collectActiveRoadMetricsSequential(int currentTick) {
-		RoadMetricsAccumulator metrics = new RoadMetricsAccumulator();
-		RoadContext roadContext = ContextCreator.getRoadContext();
-		if (roadContext != null) {
-			for (Road road : roadContext.getActiveRoadsSnapshot()) {
-				metrics.add(road, roadContext, ContextCreator.agg_logger != null);
-			}
-		}
-		return RoadMetricsSnapshot.from(currentTick, metrics);
-	}
-
-	private static boolean isRoadMetricsTick(int currentTick) {
-		int interval = GlobalVariables.METRICS_DISPLAY_INTERVAL;
-		return (GlobalVariables.ENABLE_AGGREGATE_WRITE || GlobalVariables.ENABLE_METRICS_DISPLAY)
-				&& interval > 0 && currentTick >= 0 && currentTick % interval == 0;
-	}
-
-	private static RoadMetricsSnapshot mergeRoadMetrics(int currentTick,
-			RoadPartitionTask[] tasks) {
-		RoadMetricsAccumulator merged = new RoadMetricsAccumulator();
-		for (RoadPartitionTask task : tasks) {
-			merged.merge(task.getMetrics());
-		}
-		return RoadMetricsSnapshot.from(currentTick, merged);
 	}
 
 	private ArrayList<ArrayList<Road>> getRoadStepPartitions() {
@@ -481,12 +342,45 @@ public class ThreadedScheduler {
 		if (this.profilingEnabled) this.signalStepCount++;
 	}
 
-	private static RuntimeException stageFailure(String stage, Throwable failure) {
-		ContextCreator.logger.error("ThreadedScheduler " + stage + " failed", failure);
-		if (failure instanceof Error) throw (Error) failure;
-		if (failure instanceof RuntimeException) return (RuntimeException) failure;
-		return new IllegalStateException("ThreadedScheduler " + stage + " failed", failure);
+	// --- Tick guards ---
+
+	private boolean claimRoadTick() {
+		synchronized (this) {
+			int tick = ContextCreator.getCurrentTick();
+			if (this.lastRoadStepTick == tick) return false;
+			this.lastRoadStepTick = tick;
+			return true;
+		}
 	}
+
+	private boolean claimZoneTick() {
+		synchronized (this) {
+			int tick = ContextCreator.getCurrentTick();
+			if (this.lastZoneStepTick == tick) return false;
+			this.lastZoneStepTick = tick;
+			return true;
+		}
+	}
+
+	private boolean claimChargingTick() {
+		synchronized (this) {
+			int tick = ContextCreator.getCurrentTick();
+			if (this.lastChargingStationStepTick == tick) return false;
+			this.lastChargingStationStepTick = tick;
+			return true;
+		}
+	}
+
+	private boolean claimSignalTick() {
+		synchronized (this) {
+			int tick = ContextCreator.getCurrentTick();
+			if (this.lastSignalStepTick == tick) return false;
+			this.lastSignalStepTick = tick;
+			return true;
+		}
+	}
+
+	// --- Worker barrier and failure propagation ---
 
 	private synchronized void submitAndAwait(Runnable[] tasks) throws Exception {
 		if (this.workersShutdown) throw new IllegalStateException();
@@ -505,24 +399,6 @@ public class ThreadedScheduler {
 			throw new InterruptedException();
 		}
 		throwWorkerFailure();
-	}
-
-	private void throwWorkerFailure() throws Exception {
-		for (int i = 0; i < this.workerCount; i++) {
-			Throwable failure = this.workerFailures[i];
-			if (failure instanceof Exception) throw (Exception) failure;
-			if (failure instanceof Error) throw (Error) failure;
-			if (failure != null) throw new RuntimeException(failure);
-		}
-	}
-
-	public synchronized void shutdownScheduler() {
-		if (this.workersShutdown) return;
-		this.workersShutdown = true;
-		this.activeTasks = null;
-		this.workerBarrier.arriveAndAwaitAdvance();
-		this.workerBarrier.arriveAndAwaitAdvance();
-		this.executor.shutdown();
 	}
 
 	private final class PersistentPartitionWorker implements Runnable {
@@ -554,11 +430,157 @@ public class ThreadedScheduler {
 		}
 	}
 
+	private static RuntimeException stageFailure(String stage, Throwable failure) {
+		ContextCreator.logger.error("ThreadedScheduler " + stage + " failed", failure);
+		if (failure instanceof Error) throw (Error) failure;
+		if (failure instanceof RuntimeException) return (RuntimeException) failure;
+		return new IllegalStateException("ThreadedScheduler " + stage + " failed", failure);
+	}
+
+	private void throwWorkerFailure() throws Exception {
+		for (int i = 0; i < this.workerCount; i++) {
+			Throwable failure = this.workerFailures[i];
+			if (failure instanceof Exception) throw (Exception) failure;
+			if (failure instanceof Error) throw (Error) failure;
+			if (failure != null) throw new RuntimeException(failure);
+		}
+	}
+
+	// --- Stage status and profiling ---
+
+	private void beginStage(String stage) {
+		this.activeStage = stage;
+		this.activeStageTick = ContextCreator.getCurrentTick();
+		this.activeStageStartMs = System.currentTimeMillis();
+	}
+
+	private void endStage(String stage) {
+		long now = System.currentTimeMillis();
+		long duration = this.activeStageStartMs == 0 ? -1 : now - this.activeStageStartMs;
+		if (duration > 30000) {
+			ContextCreator.logger.warn("ThreadedScheduler slow stage " + stage
+					+ " tick=" + this.activeStageTick + " durationMs=" + duration);
+		}
+		this.lastFinishedStage = stage;
+		this.lastFinishedStageTick = this.activeStageTick;
+		this.lastFinishedStageMs = now;
+		this.activeStage = "idle";
+		this.activeStageStartMs = 0;
+	}
+
+	private long profileStart() {
+		return this.profilingEnabled ? System.nanoTime() : 0L;
+	}
+
+	private long elapsed(long start) {
+		return this.profilingEnabled ? System.nanoTime() - start : 0L;
+	}
+
+	public LinkedHashMap<String, Object> getStatus() {
+		LinkedHashMap<String, Object> status = new LinkedHashMap<String, Object>();
+		long now = System.currentTimeMillis();
+		status.put("activeStage", this.activeStage);
+		status.put("activeStageTick", this.activeStageTick);
+		status.put("activeStageAgeMs", this.activeStageStartMs == 0 ? -1 : now - this.activeStageStartMs);
+		status.put("lastFinishedStage", this.lastFinishedStage);
+		status.put("lastFinishedStageTick", this.lastFinishedStageTick);
+		status.put("lastFinishedStageAgeMs", this.lastFinishedStageMs == 0 ? -1 : now - this.lastFinishedStageMs);
+		status.put("activeRoadStepping", GlobalVariables.ACTIVE_ROAD_STEPPING);
+		status.put("profilingEnabled", this.profilingEnabled);
+		if (GlobalVariables.ACTIVE_ROAD_STEPPING && ContextCreator.getRoadContext() != null) {
+			status.put("activeRoadCount", ContextCreator.getRoadContext().getActiveRoadCount());
+		}
+		if (this.profilingEnabled) {
+			LinkedHashMap<String, Object> nanos = new LinkedHashMap<String, Object>();
+			nanos.put("roadPart1", this.roadPart1Nanos);
+			nanos.put("roadPart2", this.roadPart2Nanos);
+			nanos.put("intersections", this.intersectionNanos);
+			nanos.put("activeRoadPartitioning", this.activeRoadPartitionNanos);
+			nanos.put("activeRoadRefresh", this.activeRoadRefreshNanos);
+			nanos.put("globalTransfers", this.globalTransferNanos);
+			nanos.put("zones", this.zoneNanos);
+			nanos.put("signals", this.signalNanos);
+			nanos.put("charging", this.chargingNanos);
+			status.put("cumulativeNanos", nanos);
+			LinkedHashMap<String, Object> counts = new LinkedHashMap<String, Object>();
+			counts.put("road", this.roadStepCount);
+			counts.put("zone", this.zoneStepCount);
+			counts.put("signal", this.signalStepCount);
+			counts.put("charging", this.chargingStepCount);
+			status.put("profiledCalls", counts);
+		}
+		return status;
+	}
+
 	public void reportTime() {
 		if (this.profilingEnabled) {
 			ContextCreator.logger.info("ThreadedScheduler cumulative profile: " + getStatus().get("cumulativeNanos"));
 		}
 	}
+
+	// --- Road metrics and reduction ---
+
+	/** Return the active-road metrics accumulated by the partition workers. */
+	public RoadMetricsSnapshot getRoadMetricsSnapshot(int currentTick) {
+		RoadMetricsSnapshot snapshot = this.latestRoadMetricsSnapshot;
+		if (snapshot != null && snapshot.tick == currentTick) return snapshot;
+		return collectRoadMetricsForTick(currentTick);
+	}
+
+	private RoadMetricsSnapshot collectRoadMetricsForTick(int currentTick) {
+		ArrayList<ArrayList<Road>> partitions = ContextCreator.partitioner
+				.getActiveRoadPartitions(ContextCreator.getRoadContext(), currentTick);
+		for (int i = 0; i < this.nPartitions; i++) {
+			List<Road> roads = i < partitions.size() ? partitions.get(i)
+					: Collections.<Road>emptyList();
+			this.roadPart1Tasks[i].setRoads(roads);
+			this.roadPart1Tasks[i].setMetricCollection(ContextCreator.agg_logger != null);
+		}
+		return collectRoadMetricsNow(currentTick);
+	}
+
+	private RoadMetricsSnapshot collectRoadMetricsNow(int currentTick) {
+		try {
+			submitAndAwait(this.roadPart1Tasks);
+			this.latestRoadMetricsSnapshot = mergeRoadMetrics(currentTick, this.roadPart1Tasks);
+			return this.latestRoadMetricsSnapshot;
+		} catch (Exception ex) {
+			throw stageFailure("road.metrics", ex);
+		} finally {
+			for (RoadPartitionTask task : this.roadPart1Tasks) {
+				task.clearMetricCollection();
+			}
+		}
+	}
+
+	/** Fallback for explicitly single-threaded runs; still scans active roads only. */
+	public static RoadMetricsSnapshot collectActiveRoadMetricsSequential(int currentTick) {
+		RoadMetricsAccumulator metrics = new RoadMetricsAccumulator();
+		RoadContext roadContext = ContextCreator.getRoadContext();
+		if (roadContext != null) {
+			for (Road road : roadContext.getActiveRoadsSnapshot()) {
+				metrics.add(road, roadContext, ContextCreator.agg_logger != null);
+			}
+		}
+		return RoadMetricsSnapshot.from(currentTick, metrics);
+	}
+
+	private static boolean isRoadMetricsTick(int currentTick) {
+		int interval = GlobalVariables.METRICS_DISPLAY_INTERVAL;
+		return (GlobalVariables.ENABLE_AGGREGATE_WRITE || GlobalVariables.ENABLE_METRICS_DISPLAY)
+				&& interval > 0 && currentTick >= 0 && currentTick % interval == 0;
+	}
+
+	private static RoadMetricsSnapshot mergeRoadMetrics(int currentTick,
+			RoadPartitionTask[] tasks) {
+		RoadMetricsAccumulator merged = new RoadMetricsAccumulator();
+		for (RoadPartitionTask task : tasks) {
+			merged.merge(task.getMetrics());
+		}
+		return RoadMetricsSnapshot.from(currentTick, merged);
+	}
+
+	// --- Road and intersection tasks ---
 
 	private static class RoadPartitionTask implements Runnable {
 		private final int partitionID;
@@ -619,63 +641,6 @@ public class ThreadedScheduler {
 		}
 	}
 
-	private static final class RoadMetricsAccumulator {
-		int vehicleOnRoad;
-		final ArrayList<RoadMetricRecord> roadRecords = new ArrayList<RoadMetricRecord>();
-
-		void add(Road road, RoadContext roadContext, boolean collectLinkMetrics) {
-			if (road == null || roadContext == null) return;
-			if (collectLinkMetrics) {
-				int currentFlow = road.getAndResetCurrentFlow();
-				if (currentFlow > 0) {
-					this.roadRecords.add(new RoadMetricRecord(road.getID(), currentFlow,
-							road.calcSpeed(), road.getAndResetCurrentEnergy()));
-				}
-			}
-			if (!road.hasActiveVehicles()) return;
-			this.vehicleOnRoad += roadContext.getQueryableVehicleCount(road);
-		}
-
-		void merge(RoadMetricsAccumulator other) {
-			if (other == null) return;
-			this.vehicleOnRoad += other.vehicleOnRoad;
-			this.roadRecords.addAll(other.roadRecords);
-		}
-	}
-
-	public static final class RoadMetricRecord {
-		public final int roadID;
-		public final int currentFlow;
-		public final double speed;
-		public final double currentEnergy;
-
-		private RoadMetricRecord(int roadID, int currentFlow, double speed,
-				double currentEnergy) {
-			this.roadID = roadID;
-			this.currentFlow = currentFlow;
-			this.speed = speed;
-			this.currentEnergy = currentEnergy;
-		}
-	}
-
-	public static final class RoadMetricsSnapshot {
-		public final int tick;
-		public final int vehicleOnRoad;
-		public final List<RoadMetricRecord> roadRecords;
-
-		private RoadMetricsSnapshot(int tick, RoadMetricsAccumulator metrics) {
-			this.tick = tick;
-			this.vehicleOnRoad = metrics.vehicleOnRoad;
-			metrics.roadRecords.sort((a, b) -> Integer.compare(a.roadID, b.roadID));
-			this.roadRecords = Collections.unmodifiableList(
-					new ArrayList<RoadMetricRecord>(metrics.roadRecords));
-		}
-
-		private static RoadMetricsSnapshot from(int tick, RoadMetricsAccumulator metrics) {
-			return new RoadMetricsSnapshot(tick, metrics);
-		}
-	}
-
 	private static class IntersectionPartitionTask implements Runnable {
 		private final int partitionID;
 		private List<Integer> intersectionIDs = Collections.emptyList();
@@ -705,6 +670,8 @@ public class ThreadedScheduler {
 			}
 		}
 	}
+
+	// --- Zone, charging and signal tasks ---
 
 	private static class ZoneModeSplitPartitionTask implements Runnable {
 		private int hour;
@@ -791,6 +758,65 @@ public class ThreadedScheduler {
 							+ (signal == null ? -1 : signal.getID()), ex);
 				}
 			}
+		}
+	}
+
+	// --- Road metrics by partition and tick ---
+
+	private static final class RoadMetricsAccumulator {
+		int vehicleOnRoad;
+		final ArrayList<RoadMetricRecord> roadRecords = new ArrayList<RoadMetricRecord>();
+
+		void add(Road road, RoadContext roadContext, boolean collectLinkMetrics) {
+			if (road == null || roadContext == null) return;
+			if (collectLinkMetrics) {
+				int currentFlow = road.getAndResetCurrentFlow();
+				if (currentFlow > 0) {
+					this.roadRecords.add(new RoadMetricRecord(road.getID(), currentFlow,
+							road.calcSpeed(), road.getAndResetCurrentEnergy()));
+				}
+			}
+			if (!road.hasActiveVehicles()) return;
+			this.vehicleOnRoad += roadContext.getQueryableVehicleCount(road);
+		}
+
+		void merge(RoadMetricsAccumulator other) {
+			if (other == null) return;
+			this.vehicleOnRoad += other.vehicleOnRoad;
+			this.roadRecords.addAll(other.roadRecords);
+		}
+	}
+
+	public static final class RoadMetricRecord {
+		public final int roadID;
+		public final int currentFlow;
+		public final double speed;
+		public final double currentEnergy;
+
+		private RoadMetricRecord(int roadID, int currentFlow, double speed,
+				double currentEnergy) {
+			this.roadID = roadID;
+			this.currentFlow = currentFlow;
+			this.speed = speed;
+			this.currentEnergy = currentEnergy;
+		}
+	}
+
+	public static final class RoadMetricsSnapshot {
+		public final int tick;
+		public final int vehicleOnRoad;
+		public final List<RoadMetricRecord> roadRecords;
+
+		private RoadMetricsSnapshot(int tick, RoadMetricsAccumulator metrics) {
+			this.tick = tick;
+			this.vehicleOnRoad = metrics.vehicleOnRoad;
+			metrics.roadRecords.sort((a, b) -> Integer.compare(a.roadID, b.roadID));
+			this.roadRecords = Collections.unmodifiableList(
+					new ArrayList<RoadMetricRecord>(metrics.roadRecords));
+		}
+
+		private static RoadMetricsSnapshot from(int tick, RoadMetricsAccumulator metrics) {
+			return new RoadMetricsSnapshot(tick, metrics);
 		}
 	}
 }

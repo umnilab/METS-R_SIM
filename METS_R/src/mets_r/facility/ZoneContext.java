@@ -9,6 +9,7 @@ import mets_r.ContextCreator;
 import mets_r.GlobalVariables;
 import mets_r.spatial.ShapefileRows;
 
+/** Loads demand zones and keeps hub IDs available for trip generation. */
 public class ZoneContext extends FacilityContext<Zone> {
 	public List<Integer> HUB_INDEXES = new ArrayList<>();
 	// Zone 0 is reserved for scenarios without explicit zones.

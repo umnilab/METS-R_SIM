@@ -9,7 +9,7 @@ public interface LaneChangingBehavior extends Behavior {
 	default void prepare(Road road) {
 	}
 
-	/** Starts a maneuver with ego.changeLane(...) if a change is wanted and safe. */
+	/** Start a safe maneuver or record advice for the acceleration phase. */
 	void decide(Vehicle ego);
 
 	/** Whether acceleration(ego) replaces car following in this tick. */

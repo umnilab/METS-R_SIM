@@ -7,6 +7,7 @@ import org.json.simple.JSONObject;
 import mets_r.ContextCreator;
 import mets_r.ContextCreator.StepCommandResult;
 
+/** Accepts a step only when the requested tick matches the simulation clock. */
 public class StepMessageHandler extends MessageHandler {
 	public String handleMessage(String msgType, JSONObject jsonMsg) {
 		int requestTick = ((Number) jsonMsg.get("tick")).intValue();

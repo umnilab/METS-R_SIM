@@ -26,13 +26,12 @@ import mets_r.mobility.Vehicle;
  **/
 
 public class TickSnapshot {
+	// --- Private fields ---
 
 	/** The number of the time step of this snapshot of the simulation. */
 	private final int tickNumber;
-	BinaryTrajectoryOutputWriter.FacilityDelta facilities;
 
-	/** The collection of vehicle data gathered during this time tick. */
-	/** Consider two classes of vehicles: EV and Bus */
+	// Each map iterates in vehicle ID order.
 	private TreeMap<Integer, VehicleSnapshot> vehicles;
 	private TreeMap<Integer, EVSnapshot> evs_private;
 	private TreeMap<Integer, ETaxiSnapshot> evs_occupied;
@@ -40,6 +39,9 @@ public class TickSnapshot {
 	private TreeMap<Integer, ETaxiSnapshot> evs_charging;
 	private TreeMap<Integer, ETaxiSnapshot> evs_attack;
 	private TreeMap<Integer, BusSnapshot> buses;
+	private ArrayList<LinkSnapshot> links;
+
+	// Frame totals recorded after worker updates
 	private volatile VehicleSummary vehicleSummary;
 	private int matchedRequests;
 	private int matchedPassengers;
@@ -51,26 +53,15 @@ public class TickSnapshot {
 	private int leftPassengers;
 	private int vehicleCount;
 	private int roadVehicleCount;
-	private ArrayList<LinkSnapshot> links;
 
-	// Link energy consumptions for UCB
-//	private Map<Integer, ArrayList<Double>> link_UCB; // the link energy consumption for taxis
-//	private Map<Integer, ArrayList<Double>> link_UCB_BUS; // the link energy consumption for bus.
-//	private Map<Integer, ArrayList<Double>> speed_vehicle; // used for shadow bus construction.
+	// --- Package-private fields ---
 
-	// Placeholders for future operation algorithms that may use data
-	// from zones and charging stations
-	// private HashMap<Integer, ZoneSnapshot> zones;
-	// private HashMap<Integer, ChargingStationSnapshot> chargers;
+	// The writer consumes the facility sample captured with this tick.
+	BinaryTrajectoryOutputWriter.FacilityDelta facilities;
 
-	/**
-	 * Creates the tick snapshot with the given simulation tick number and
-	 * initializes all the data structures for holding the data gathered during the
-	 * tick.
-	 * 
-	 * @param tickNumber the tick number within the simulation.
-	 * @throws IllegalArgumentException if the tick number given is invalid.
-	 */
+	// --- Tick identity and contents ---
+
+	/** Create an empty snapshot for a nonnegative simulation tick. */
 	public TickSnapshot(int tickNumber) {
 		// Verify the given tick number is valid and set it
 		if (tickNumber < 0) {
@@ -93,123 +84,22 @@ public class TickSnapshot {
 		// linkid: link of passed vehicles, we store this for each tick
 	}
 
-	public void logFrameSummary(int matchedRequests, int matchedPassengers,
-			int pickupRequests, int pickupPassengers, int dropoffRequests,
-			int dropoffPassengers, int leftRequests, int leftPassengers,
-			float privateEVEnergy, float eTaxiEnergy, float eBusEnergy,
-			int vehicleCount, float meanSpeed, ArrayList<LinkSnapshot> links) {
-		this.matchedRequests = matchedRequests;
-		this.matchedPassengers = matchedPassengers;
-		this.pickupRequests = pickupRequests;
-		this.pickupPassengers = pickupPassengers;
-		this.dropoffRequests = dropoffRequests;
-		this.dropoffPassengers = dropoffPassengers;
-		this.leftRequests = leftRequests;
-		this.leftPassengers = leftPassengers;
+	public int getTickNumber() {
+		return this.tickNumber;
+	}
+
+	public boolean isEmpty() {
+		boolean linksEmpty;
 		synchronized (this.links) {
-			this.vehicleCount = vehicleCount > 0 ? vehicleCount : this.roadVehicleCount;
-			if (links != null) {
-				this.links.clear();
-				this.links.addAll(links);
-			}
+			linksEmpty = this.links.isEmpty();
 		}
-		this.vehicleSummary = summarizeVehicles(meanSpeed, privateEVEnergy, eTaxiEnergy, eBusEnergy);
+		return (this.vehicles.isEmpty() && this.evs_occupied.isEmpty() && this.evs_relocation.isEmpty()
+				&& this.evs_charging.isEmpty() && this.evs_attack.isEmpty()
+				&& this.evs_private.isEmpty() && this.buses.isEmpty()
+				&& linksEmpty);
 	}
 
-	// The tick barrier has joined all workers. Fold the final records in fixed
-	// group and vehicle-ID order so overwrites and worker timing cannot affect
-	// the totals. Round only once when storing the output fields.
-	private record VehicleSummary(float meanSpeed, float privateEV, float taxi, float bus, float total) {}
-
-	private VehicleSummary summarizeVehicles(float fallbackSpeed, float privateOverride,
-			float taxiOverride, float busOverride) {
-		double speedSum = 0, privateEnergy = 0, taxiEnergy = 0, busEnergy = 0;
-		int speedCount = 0;
-		synchronized (this.vehicles) {
-			for (VehicleSnapshot snapshot : this.vehicles.values()) {
-				speedSum += snapshot.getSpeed();
-				speedCount++;
-			}
-		}
-		synchronized (this.evs_private) {
-			for (EVSnapshot snapshot : this.evs_private.values()) {
-				speedSum += snapshot.getSpeed();
-				speedCount++;
-				privateEnergy += snapshot.getTotalEnergyConsumption();
-			}
-		}
-		for (var group : List.of(evs_occupied, evs_relocation, evs_charging, evs_attack)) {
-			synchronized (group) {
-				for (ETaxiSnapshot snapshot : group.values()) {
-					speedSum += snapshot.getSpeed();
-					speedCount++;
-					// Charging private EVs share a record group with taxis.
-					if (snapshot.getVehicleClass() == Vehicle.EV) {
-						privateEnergy += snapshot.getTotalEnergyConsumption();
-					} else {
-						taxiEnergy += snapshot.getTotalEnergyConsumption();
-					}
-				}
-			}
-		}
-		synchronized (this.buses) {
-			for (BusSnapshot snapshot : this.buses.values()) {
-				speedSum += snapshot.getSpeed();
-				speedCount++;
-				busEnergy += snapshot.getTotalEnergyConsumption();
-			}
-		}
-		// DataCollector passes three zeros to request derived energy values.
-		if (privateOverride != 0 || taxiOverride != 0 || busOverride != 0) {
-			privateEnergy = privateOverride;
-			taxiEnergy = taxiOverride;
-			busEnergy = busOverride;
-		}
-		return new VehicleSummary(speedCount == 0 ? fallbackSpeed : (float) (speedSum / speedCount),
-				(float) privateEnergy, (float) taxiEnergy, (float) busEnergy,
-				(float) (privateEnergy + taxiEnergy + busEnergy));
-	}
-
-	private VehicleSummary energySummary() {
-		// Preserve reads during collection without caching a partial summary.
-		VehicleSummary summary = vehicleSummary;
-		return summary != null ? summary : summarizeVehicles(0, 0, 0, 0);
-	}
-
-	public void logRoadSummary(int nVehicles, double speed) {
-		if (nVehicles <= 0) {
-			return;
-		}
-		synchronized (this.links) {
-			this.roadVehicleCount += nVehicles;
-		}
-	}
-
-	public void logLinkSnapshot(LinkSnapshot link) {
-		if (link != null) {
-			synchronized (this.links) {
-				this.links.add(link);
-			}
-		}
-	}
-
-	private static <V> V lockedGet(Map<Integer, V> map, int id) {
-		synchronized (map) {
-			return map.get(id);
-		}
-	}
-
-	private void removeETaxiSnapshot(Map<Integer, ETaxiSnapshot> snapshots, int id) {
-		synchronized (snapshots) {
-			snapshots.remove(id);
-		}
-	}
-
-	private ETaxiSnapshot getAnyETaxiSnapshot(int id, int vehState) {
-		ETaxiSnapshot snapshot = this.getAttackVehicleSnapshot(id);
-		return snapshot != null ? snapshot : this.getETaxiSnapshot(id, vehState);
-	}
-
+	// --- Vehicle observations ---
 
 	/**
 	 * Stores the current state of the given vehicle to the tick snapshot. If this
@@ -256,7 +146,7 @@ public class TickSnapshot {
 			this.vehicles.put(id, snapshot);
 		}
 	}
-	
+
 	// Store the current state of the given EV to the tick snapshot.
 	public void logPrivateEV(ElectricVehicle vehicle, Coordinate coordinate, int vehState) throws Throwable {
 		if (vehicle == null) {
@@ -420,6 +310,137 @@ public class TickSnapshot {
 		}
 	}
 
+	// --- Lookup and replacement across taxi states ---
+
+	private void removeETaxiSnapshot(Map<Integer, ETaxiSnapshot> snapshots, int id) {
+		synchronized (snapshots) {
+			snapshots.remove(id);
+		}
+	}
+
+	private ETaxiSnapshot getAnyETaxiSnapshot(int id, int vehState) {
+		ETaxiSnapshot snapshot = this.getAttackVehicleSnapshot(id);
+		return snapshot != null ? snapshot : this.getETaxiSnapshot(id, vehState);
+	}
+
+	private static <V> V lockedGet(Map<Integer, V> map, int id) {
+		synchronized (map) {
+			return map.get(id);
+		}
+	}
+
+	// --- Road observations and totals ---
+
+	public void logLinkSnapshot(LinkSnapshot link) {
+		if (link != null) {
+			synchronized (this.links) {
+				this.links.add(link);
+			}
+		}
+	}
+
+	public ArrayList<LinkSnapshot> getLinkSnapshots() {
+		synchronized (this.links) {
+			return new ArrayList<LinkSnapshot>(this.links);
+		}
+	}
+
+	public void logRoadSummary(int nVehicles, double speed) {
+		if (nVehicles <= 0) {
+			return;
+		}
+		synchronized (this.links) {
+			this.roadVehicleCount += nVehicles;
+		}
+	}
+
+	// --- Frame summary and energy reduction ---
+
+	public void logFrameSummary(int matchedRequests, int matchedPassengers,
+			int pickupRequests, int pickupPassengers, int dropoffRequests,
+			int dropoffPassengers, int leftRequests, int leftPassengers,
+			float privateEVEnergy, float eTaxiEnergy, float eBusEnergy,
+			int vehicleCount, float meanSpeed, ArrayList<LinkSnapshot> links) {
+		this.matchedRequests = matchedRequests;
+		this.matchedPassengers = matchedPassengers;
+		this.pickupRequests = pickupRequests;
+		this.pickupPassengers = pickupPassengers;
+		this.dropoffRequests = dropoffRequests;
+		this.dropoffPassengers = dropoffPassengers;
+		this.leftRequests = leftRequests;
+		this.leftPassengers = leftPassengers;
+		synchronized (this.links) {
+			this.vehicleCount = vehicleCount > 0 ? vehicleCount : this.roadVehicleCount;
+			if (links != null) {
+				this.links.clear();
+				this.links.addAll(links);
+			}
+		}
+		this.vehicleSummary = summarizeVehicles(meanSpeed, privateEVEnergy, eTaxiEnergy, eBusEnergy);
+	}
+
+	// The tick barrier has joined all workers. Fold the final records in fixed
+	// group and vehicle-ID order so overwrites and worker timing cannot affect
+	// the totals. Round only once when storing the output fields.
+	private record VehicleSummary(float meanSpeed, float privateEV, float taxi, float bus, float total) {}
+
+	private VehicleSummary summarizeVehicles(float fallbackSpeed, float privateOverride,
+			float taxiOverride, float busOverride) {
+		double speedSum = 0, privateEnergy = 0, taxiEnergy = 0, busEnergy = 0;
+		int speedCount = 0;
+		synchronized (this.vehicles) {
+			for (VehicleSnapshot snapshot : this.vehicles.values()) {
+				speedSum += snapshot.getSpeed();
+				speedCount++;
+			}
+		}
+		synchronized (this.evs_private) {
+			for (EVSnapshot snapshot : this.evs_private.values()) {
+				speedSum += snapshot.getSpeed();
+				speedCount++;
+				privateEnergy += snapshot.getTotalEnergyConsumption();
+			}
+		}
+		for (var group : List.of(evs_occupied, evs_relocation, evs_charging, evs_attack)) {
+			synchronized (group) {
+				for (ETaxiSnapshot snapshot : group.values()) {
+					speedSum += snapshot.getSpeed();
+					speedCount++;
+					// Charging private EVs share a record group with taxis.
+					if (snapshot.getVehicleClass() == Vehicle.EV) {
+						privateEnergy += snapshot.getTotalEnergyConsumption();
+					} else {
+						taxiEnergy += snapshot.getTotalEnergyConsumption();
+					}
+				}
+			}
+		}
+		synchronized (this.buses) {
+			for (BusSnapshot snapshot : this.buses.values()) {
+				speedSum += snapshot.getSpeed();
+				speedCount++;
+				busEnergy += snapshot.getTotalEnergyConsumption();
+			}
+		}
+		// DataCollector passes three zeros to request derived energy values.
+		if (privateOverride != 0 || taxiOverride != 0 || busOverride != 0) {
+			privateEnergy = privateOverride;
+			taxiEnergy = taxiOverride;
+			busEnergy = busOverride;
+		}
+		return new VehicleSummary(speedCount == 0 ? fallbackSpeed : (float) (speedSum / speedCount),
+				(float) privateEnergy, (float) taxiEnergy, (float) busEnergy,
+				(float) (privateEnergy + taxiEnergy + busEnergy));
+	}
+
+	private VehicleSummary energySummary() {
+		// Preserve reads during collection without caching a partial summary.
+		VehicleSummary summary = vehicleSummary;
+		return summary != null ? summary : summarizeVehicles(0, 0, 0, 0);
+	}
+
+	// --- Record access by vehicle type ---
+
 	public Collection<Integer> getVehicleList() {
 		if (this.vehicles == null || this.vehicles.isEmpty()) {
 			return null;
@@ -427,12 +448,38 @@ public class TickSnapshot {
 
 		return this.vehicles.keySet();
 	}
-	
+
+	public VehicleSnapshot getVehicleSnapshot(int id) {
+		// Check the map exists and is not empty
+		if (this.vehicles == null) {
+			return null;
+		}
+
+		// Attempt to pull out the vehicle from the map with the given id
+		VehicleSnapshot snapshot = lockedGet(this.vehicles, id);
+
+		// Return the found vehicle snapshot or null if nothing found
+		return snapshot;
+	}
+
 	public Collection<Integer> getPrivateEVList(){
 		if (this.evs_private == null || this.evs_private.isEmpty()) {
 			return null;
 		}
 		return this.evs_private.keySet();
+	}
+
+	public EVSnapshot getPrivateEVSnapshot(int id) {
+		// check the map exists and is not empty
+		if (this.evs_private == null) {
+			return null;
+		}
+
+		// attempt to pull out the vehicle from the map with the given id
+		EVSnapshot snapshot = lockedGet(this.evs_private, id);
+
+		// return the found vehicle snapshot or null if nothing found
+		return snapshot;
 	}
 
 	public Collection<Integer> getETaxiList(int vehState) {
@@ -459,47 +506,6 @@ public class TickSnapshot {
 		}
 		return null;
 
-	}
-
-	public Collection<Integer> getAttackVehicleList() {
-		if (this.evs_attack == null || this.evs_attack.isEmpty()) {
-			return null;
-		}
-		return this.evs_attack.keySet();
-	}
-
-	public Collection<Integer> getBusList() {
-		if (this.buses == null || this.buses.isEmpty()) {
-			return null;
-		}
-
-		return this.buses.keySet();
-	}
-
-	public VehicleSnapshot getVehicleSnapshot(int id) {
-		// Check the map exists and is not empty
-		if (this.vehicles == null) {
-			return null;
-		}
-
-		// Attempt to pull out the vehicle from the map with the given id
-		VehicleSnapshot snapshot = lockedGet(this.vehicles, id);
-
-		// Return the found vehicle snapshot or null if nothing found
-		return snapshot;
-	}
-	
-	public EVSnapshot getPrivateEVSnapshot(int id) {
-		// check the map exists and is not empty
-		if (this.evs_private == null) {
-			return null;
-		}
-
-		// attempt to pull out the vehicle from the map with the given id
-		EVSnapshot snapshot = lockedGet(this.evs_private, id);
-
-		// return the found vehicle snapshot or null if nothing found
-		return snapshot;
 	}
 
 	public ETaxiSnapshot getETaxiSnapshot(int id, int vehState) {
@@ -543,11 +549,26 @@ public class TickSnapshot {
 		return null;
 	}
 
+	public Collection<Integer> getAttackVehicleList() {
+		if (this.evs_attack == null || this.evs_attack.isEmpty()) {
+			return null;
+		}
+		return this.evs_attack.keySet();
+	}
+
 	public ETaxiSnapshot getAttackVehicleSnapshot(int id) {
 		if (this.evs_attack == null) {
 			return null;
 		}
 		return lockedGet(this.evs_attack, id);
+	}
+
+	public Collection<Integer> getBusList() {
+		if (this.buses == null || this.buses.isEmpty()) {
+			return null;
+		}
+
+		return this.buses.keySet();
 	}
 
 	public BusSnapshot getBusSnapshot(int id) {
@@ -562,6 +583,8 @@ public class TickSnapshot {
 		// return the found vehicle snapshot or null if nothing found
 		return snapshot;
 	}
+
+	// --- Summary counters, energy and speed ---
 
 	public boolean hasFrameSummary() {
 		return this.vehicleSummary != null;
@@ -622,26 +645,5 @@ public class TickSnapshot {
 	public float getMeanSpeed() {
 		VehicleSummary summary = vehicleSummary;
 		return summary == null ? 0 : summary.meanSpeed();
-	}
-
-	public ArrayList<LinkSnapshot> getLinkSnapshots() {
-		synchronized (this.links) {
-			return new ArrayList<LinkSnapshot>(this.links);
-		}
-	}
-
-	public boolean isEmpty() {
-		boolean linksEmpty;
-		synchronized (this.links) {
-			linksEmpty = this.links.isEmpty();
-		}
-		return (this.vehicles.isEmpty() && this.evs_occupied.isEmpty() && this.evs_relocation.isEmpty()
-				&& this.evs_charging.isEmpty() && this.evs_attack.isEmpty()
-				&& this.evs_private.isEmpty() && this.buses.isEmpty()
-				&& linksEmpty);
-	}
-
-	public int getTickNumber() {
-		return this.tickNumber;
 	}
 }

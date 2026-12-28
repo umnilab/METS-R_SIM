@@ -5,6 +5,7 @@ import mets_r.behavior.CarFollowingBehavior;
 import mets_r.mobility.Vehicle;
 import mets_r.mobility.Vehicle.FollowingLeader;
 
+/** Integrates the Intelligent Driver Model over one tick, bounded by the vehicle’s free-flow speed. */
 public final class IdmCarFollowing implements CarFollowingBehavior {
 	@Override
 	public String name() {
@@ -29,6 +30,7 @@ public final class IdmCarFollowing implements CarFollowingBehavior {
 		return clampAcceleration(ego, acc);
 	}
 
+	/** Split the tick into substeps and shrink the remaining gap only while closing on the leader. */
 	private static double idmNextSpeed(Vehicle ego, double gap, double egoSpeed, double leaderSpeed,
 			double desiredSpeed, boolean hasLeader) {
 		double step = Math.max(GlobalVariables.SIMULATION_STEP_SIZE, 1e-6);

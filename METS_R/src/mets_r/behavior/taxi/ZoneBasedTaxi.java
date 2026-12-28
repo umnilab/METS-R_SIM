@@ -25,6 +25,9 @@ public final class ZoneBasedTaxi implements TaxiBehavior {
 		return "ZONE_BASED";
 	}
 
+	// --- Dispatch ---
+	// Group shared requests by destination before serving the individual taxi queue.
+
 	@Override
 	public void dispatch(Zone zone) {
 		Queue<ElectricTaxi> taxis = new ArrayDeque<ElectricTaxi>();
@@ -45,6 +48,7 @@ public final class ZoneBasedTaxi implements TaxiBehavior {
 		}
 	}
 
+	/** Keep parties together. Stop at the first party that cannot fit in the remaining seats. */
 	private static List<Request> takeRiders(Queue<Request> requests, int seats) {
 		List<Request> riders = new ArrayList<Request>();
 		while (!requests.isEmpty() && requests.peek().getNumPeople() <= seats) {
@@ -53,6 +57,8 @@ public final class ZoneBasedTaxi implements TaxiBehavior {
 		}
 		return riders;
 	}
+
+	// --- Relocation and projected supply ---
 
 	@Override
 	public void relocate(Zone zone) {

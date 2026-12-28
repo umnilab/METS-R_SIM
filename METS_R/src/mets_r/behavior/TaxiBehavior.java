@@ -2,7 +2,7 @@ package mets_r.behavior;
 
 import mets_r.facility.Zone;
 
-/** How the taxis available in a zone are used. Both methods run for every zone at each zone refresh. */
+/** Dispatch and relocation at a zone refresh. The controller can take over either decision independently. */
 public interface TaxiBehavior extends Behavior {
 	/** Matches waiting requests with zone.assignTaxi(...). Skipped if the control API owns dispatching. */
 	void dispatch(Zone zone);

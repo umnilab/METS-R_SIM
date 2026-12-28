@@ -21,14 +21,22 @@ import mets_r.facility.Node;
  * KShortestPaths searches the same index, for restricted routes as well.
  */
 final class IndexedRouting {
-	final long topologyVersion;
+	// --- Private fields ---
+
 	private final IdentityHashMap<Node, Integer> ids;
 	private final Adjacency outgoing;
 	private final Adjacency incoming;
+
 	// Searches can run concurrently. Retain only a bounded number of workspaces,
 	// all owned by this topology so workers never keep an old model alive.
 	private final ArrayBlockingQueue<Search> idle = new ArrayBlockingQueue<>(16);
 	private final ArrayBlockingQueue<KShortestPaths> idleForPaths = new ArrayBlockingQueue<>(16);
+
+	// --- Package-private fields ---
+
+	final long topologyVersion;
+
+	// --- Topology indexing ---
 
 	IndexedRouting(Graph<Node, RoadEdge<Node>> graph, long topologyVersion) {
 		this.topologyVersion = topologyVersion;
@@ -63,6 +71,8 @@ final class IndexedRouting {
 		}
 	}
 
+	// --- Single and multiple path queries ---
+
 	List<RoadEdge<Node>> findPath(Node source, Node target) {
 		Integer from = ids.get(source), to = ids.get(target);
 		if (from == null || to == null) throw new IllegalArgumentException("Unknown routing endpoint");
@@ -90,6 +100,8 @@ final class IndexedRouting {
 			idleForPaths.offer(search);
 		}
 	}
+
+	// --- Bidirectional search state ---
 
 	private static final class Search {
 		final Frontier forward, backward;

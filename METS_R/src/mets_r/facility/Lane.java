@@ -16,46 +16,54 @@ import mets_r.ContextCreator;
 import mets_r.GlobalVariables;
 import mets_r.mobility.Vehicle;
 
-
-/**
- * 
- * Inherit from A-RESCUE with modification
- **/
-
+/** Maintains lane geometry, connections and vehicle order. Adapted from A-RESCUE. */
 public class Lane {
+	// --- Constants ---
+
 	private static final AtomicLong ARC_GEOMETRY_EPOCH = new AtomicLong();
-	/* Private variables */
+
+	// --- Private fields ---
+
 	private int ID; // From shape file
 	private String origID;
 	private int index;
 	private LaneRef reference;
+	private int road; // ID of the road who contains this lane
+
 	private ArrayList<Coordinate> coords;
 	private volatile ArcGeometry arcGeometry;
 	private double length; // Logical longitudinal length used by traffic dynamics.
 	private double declaredLength;
 	private double geometricLength;
+
 	// False only when the lane has no usable physical direction/shape for safely
 	// inserting a vehicle. A declared-vs-drawn length difference is not by itself
 	// unusable: SUMO permits a logical length that differs from the centerline.
 	private boolean departureGeometryUsable;
 	private double[] segmentSlopes; // slope[i] = dz/horizontal for segment coords[i]→coords[i+1]
-	
-	// Connection with other facilities
+
+	// Connected lanes and geometry for each outgoing turn
 	private ArrayList<Integer> upStreamLanes;// Upstream lanes that connect to this
 	private ArrayList<Integer> downStreamLanes;// Down stream lanes that connect to
-	
+
 	private HashMap<Integer, ArrayList<Coordinate>> turningCoords;
 	private HashMap<Integer, Double> turningDists;
 	private HashSet<Integer> explicitTurningTargets;
-	
-	private int road; // ID of the road who contains this lane
-	
-	// For vehicle movement
-	private AtomicInteger nVehicles_; // Number of vehicle in the lane
-	private Vehicle firstVehicle_; // The first vehicle on a lane
-	private Vehicle lastVehicle_; // The last vehicle vehicle on a lane
-	private Random rand; // Random seed for lane changing
+
+	// Vehicle order and free-flow speed
+	private AtomicInteger nVehicles_;
+	private Vehicle firstVehicle_;
+	private Vehicle lastVehicle_;
+	private Random rand;
 	private double freeSpeed_; // Target speed for vehicles on this lane
+
+	// The owning worker publishes once at the end of part 1. The existing
+	// part 1/2 handoff makes this visible until every worker finishes moving.
+	private Vehicle.FollowingLeader entrance;
+	private int entranceTick;
+	private long entranceEpoch;
+
+	// --- Construction, identity and road membership ---
 
 	public Lane(int id) {
 		this.ID = id;
@@ -99,41 +107,73 @@ public class Lane {
 		this.arcGeometry = source.arcGeometry;
 	}
 
+	public int getID() {
+		return ID;
+	}
+
+	public String getOrigID() {
+		return this.origID;
+	}
+
+	public void setOrigID(String newID) {
+		this.origID = newID;
+	}
+
+	public Road getRoad() {
+		return ContextCreator.getRoadContext().get(road);
+	}
+
+	public void setRoad(int roadID) {
+		this.road = roadID;
+	}
+
+	public void setIndex() {
+		Road owner = getRoad();
+		bindReference(owner, owner.getLaneIndex(this));
+	}
+
+	/** Road owns lane slots; consumers share this address, never the Lane object. */
+	void bindReference(Road owner, int laneIndex) {
+		if (owner == null || laneIndex < 0) throw new IllegalArgumentException("Lane must belong to a road");
+		this.index = laneIndex;
+		if (reference == null || reference.getRoad() != owner) reference = new LaneRef(owner, laneIndex);
+		else reference.setIndex(laneIndex);
+	}
+
+	LaneRef getReference() {
+		if (reference == null) {
+			Road owner = getRoad();
+			bindReference(owner, owner == null ? -1 : owner.getLaneIndex(this));
+		}
+		return reference;
+	}
+
+	void inheritReference(Lane previous) { this.reference = previous.getReference(); }
+
+	// --- Entry permissions and departure geometry ---
+
 	/** Ordinary lanes retain unrestricted admission. Geometry and space are checked separately. */
 	public boolean isAccessAllowed(int category) { return true; }
 	public int getAllowedAccessMask() { return LaneAccessControl.ALL; }
 	public int nextAllowedTick(int category, int notBefore) { return notBefore; }
 
-	public int getID() {
-		return ID;
+	public boolean isDepartureGeometryUsable() {
+		return this.departureGeometryUsable;
 	}
-	
 
-	public Coordinate getStartCoord() {
-		Coordinate coord = new Coordinate();
-		Coordinate first_coord = this.coords.get(0);
-		coord.x = first_coord.x;
-		coord.y = first_coord.y;
-		coord.z = first_coord.z;
-		return coord;
+	public void setDepartureGeometryUsable(boolean usable) {
+		this.departureGeometryUsable = usable;
 	}
-	
-	public Coordinate getEndCoord() {
-		Coordinate coord = new Coordinate();
-		Coordinate first_coord = this.coords.get(this.coords.size()-1);
-		coord.x = first_coord.x;
-		coord.y = first_coord.y;
-		coord.z = first_coord.z;
-		return coord;
-	}
-	
+
+	// --- Centerline and cached geometry ---
+
 	public synchronized void setCoords(Coordinate[] coordinates) {
 		this.coords = new ArrayList<Coordinate>(Arrays.asList(coordinates));
 		this.arcGeometry = null;
 		this.geometricLength = Double.NaN;
 		ARC_GEOMETRY_EPOCH.incrementAndGet();
 	}
-	
+
 	public synchronized void setCoords(ArrayList<Coordinate> coords) {
 		this.coords = new ArrayList<Coordinate>(coords);
 		this.arcGeometry = null;
@@ -141,7 +181,6 @@ public class Lane {
 		ARC_GEOMETRY_EPOCH.incrementAndGet();
 	}
 
-	
 	public ArrayList<Coordinate> getCoords() {
 		// Deep copy to avoid being modified somewhere
 		ArrayList<Coordinate> res = new ArrayList<Coordinate>();
@@ -154,23 +193,23 @@ public class Lane {
 		}
 		return res;
 	}
-	
-	public ArrayList<Coordinate> getTurningCoords(int targetLaneID){
-		ArrayList<Coordinate> res = new ArrayList<Coordinate>();
-		if(this.turningCoords.containsKey(targetLaneID)) {
-			int i = 0;
-			for(Coordinate coord: this.turningCoords.get(targetLaneID)) {
-				if(i > 0) { // Skip the first coordinate
-					Coordinate coord2 = new Coordinate();
-					coord2.x = coord.x;
-					coord2.y = coord.y;
-					coord2.z = coord.z;
-					res.add(coord2);
-				}
-				i += 1;
-			}
-		}
-		return res;
+
+	public Coordinate getStartCoord() {
+		Coordinate coord = new Coordinate();
+		Coordinate first_coord = this.coords.get(0);
+		coord.x = first_coord.x;
+		coord.y = first_coord.y;
+		coord.z = first_coord.z;
+		return coord;
+	}
+
+	public Coordinate getEndCoord() {
+		Coordinate coord = new Coordinate();
+		Coordinate first_coord = this.coords.get(this.coords.size()-1);
+		coord.x = first_coord.x;
+		coord.y = first_coord.y;
+		coord.z = first_coord.z;
+		return coord;
 	}
 
 	/**
@@ -247,23 +286,9 @@ public class Lane {
 			return this.geometricLength;
 		}
 	}
-	
-	public void setTurningCoords(int targetLaneID, ArrayList<Coordinate> turningCoords) {
-		this.turningCoords.put(targetLaneID, turningCoords);
-		this.explicitTurningTargets.remove(targetLaneID);
-	}
 
-	/** Store connector geometry loaded directly from the network source. */
-	public void setExplicitTurningCoords(int targetLaneID,
-			ArrayList<Coordinate> turningCoords) {
-		this.turningCoords.put(targetLaneID, turningCoords);
-		this.explicitTurningTargets.add(targetLaneID);
-	}
+	// --- Logical distance, geometric distance and slope ---
 
-	public boolean hasExplicitTurningCoords(int targetLaneID) {
-		return this.explicitTurningTargets.contains(targetLaneID);
-	}
-	
 	public void setLength(double length) {
 		this.length = length;
 	}
@@ -318,14 +343,6 @@ public class Lane {
 		return logicalDistance * centerlineLength / this.length;
 	}
 
-	public boolean isDepartureGeometryUsable() {
-		return this.departureGeometryUsable;
-	}
-
-	public void setDepartureGeometryUsable(boolean usable) {
-		this.departureGeometryUsable = usable;
-	}
-
 	public void setSegmentSlopes(double[] slopes) {
 		this.segmentSlopes = slopes;
 	}
@@ -334,23 +351,111 @@ public class Lane {
 		if (segmentSlopes == null || i < 0 || i >= segmentSlopes.length) return 0.0;
 		return segmentSlopes[i];
 	}
-	
+
+	// --- Connected lanes and turn geometry ---
+
+	public ArrayList<Integer> getDownStreamLanes() {
+		return this.downStreamLanes;
+	}
+
+	public void addDownStreamLane(int l) {
+		if (l > 0) {
+			if (!this.downStreamLanes.contains(l))
+				this.downStreamLanes.add(l);
+			else
+				ContextCreator.logger.error("Cannot register the down stream lane since it is already added");
+		}
+	}
+
+	public ArrayList<Integer> getUpStreamLanes() {
+		return upStreamLanes;
+	}
+
+	public void addUpStreamLane(int l) {
+		if(!this.upStreamLanes.contains(l))
+			this.upStreamLanes.add(l);
+		else
+			ContextCreator.logger.error("Cannot register the up stream lane since it is already added");
+	}
+
+	/** Whether the target lists this lane as a direct upstream connection. */
+	public boolean isConnectToLane(Lane pl) {
+		boolean connectFlag = false;
+		if (pl != null) {
+			for (int ul : pl.getUpStreamLanes()) {
+				if (ul == this.getID())
+					connectFlag = true;
+			}
+		}
+		return connectFlag;
+	}
+
+	/** Prefer the less occupied lane. Break ties with this lane’s random stream. */
+	public Lane betterLane(Lane plane) {
+		if (this != null && plane != null) {
+			if (this.nVehicles_.get() < plane.nVehicles_.get()) {
+				return this;
+			} else if (this.nVehicles_.get() > plane.nVehicles_.get()) {
+				return plane;
+			} else {
+				if (rand.nextDouble() > 0.5)
+					return this;
+				else
+					return plane;
+			}
+		} else {
+			return this;
+		}
+	}
+
+	public ArrayList<Coordinate> getTurningCoords(int targetLaneID){
+		ArrayList<Coordinate> res = new ArrayList<Coordinate>();
+		if(this.turningCoords.containsKey(targetLaneID)) {
+			int i = 0;
+			for(Coordinate coord: this.turningCoords.get(targetLaneID)) {
+				if(i > 0) { // Skip the first coordinate
+					Coordinate coord2 = new Coordinate();
+					coord2.x = coord.x;
+					coord2.y = coord.y;
+					coord2.z = coord.z;
+					res.add(coord2);
+				}
+				i += 1;
+			}
+		}
+		return res;
+	}
+
+	public void setTurningCoords(int targetLaneID, ArrayList<Coordinate> turningCoords) {
+		this.turningCoords.put(targetLaneID, turningCoords);
+		this.explicitTurningTargets.remove(targetLaneID);
+	}
+
+	/** Store connector geometry loaded directly from the network source. */
+	public void setExplicitTurningCoords(int targetLaneID,
+			ArrayList<Coordinate> turningCoords) {
+		this.turningCoords.put(targetLaneID, turningCoords);
+		this.explicitTurningTargets.add(targetLaneID);
+	}
+
+	public boolean hasExplicitTurningCoords(int targetLaneID) {
+		return this.explicitTurningTargets.contains(targetLaneID);
+	}
+
 	public void setTurningDist(int targetLaneID, double dist) {
 		this.turningDists.put(targetLaneID, dist);
 	}
-	
-	public Road getRoad() {
-		return ContextCreator.getRoadContext().get(road);
-	}
 
-	public void setRoad(int roadID) {
-		this.road = roadID;
-	}
+	// --- Free-flow speed ---
 
 	public double getSpeed() {
 		return this.freeSpeed_;
 	}
-	
+
+	public void setSpeed(double speed) {
+		this.freeSpeed_ = speed;
+	}
+
 	// Assume the car-following speed is normally distributed based on
 	// Wagner, P. (2012). Analyzing fluctuations in car-following. Transportation research part B: methodological, 46(10), 1384-1392.
 	// From Figure 2 and 4, it can be seen that when speed is less than 30 m/s the speed distribution follows a normal pdf with std around 0.5
@@ -360,6 +465,11 @@ public class Lane {
 		return owner == null ? speed : Math.min(speed, owner.getRoundaboutSpeedCap());
 	}
 
+	// --- Vehicle order and occupancy ---
+
+	public Vehicle firstVehicle() {
+		return firstVehicle_;
+	}
 
 	public void firstVehicle(Vehicle v) {
 		if (v != null) {
@@ -367,6 +477,10 @@ public class Lane {
 			v.leading(null);
 		} else
 			this.firstVehicle_ = null;
+	}
+
+	public Vehicle lastVehicle() {
+		return lastVehicle_;
 	}
 
 	public void lastVehicle(Vehicle v) {
@@ -378,19 +492,23 @@ public class Lane {
 
 	}
 
-	public void setSpeed(double speed) {
-		this.freeSpeed_ = speed;
+	// Return number of vehicles
+	public int nVehicles() {
+		return nVehicles_.get();
 	}
 
-	public Vehicle firstVehicle() {
-		return firstVehicle_;
+	// This add only the number of vehicle to lane, while addVehicle in road and a
+	// vehicle to arrayList.
+	public void addOneVehicle() {
+		nVehicles_.addAndGet(1);
 	}
 
-	// The owning worker publishes once at the end of part 1. The existing
-	// part 1/2 handoff makes this visible until every worker finishes moving.
-	private Vehicle.FollowingLeader entrance;
-	private int entranceTick;
-	private long entranceEpoch;
+	public void removeOneVehicle() {
+		this.nVehicles_.addAndGet(-1);
+	}
+
+	// --- Lane entrance snapshots ---
+	// Receiving roads publish the nearest rear bumper before movement starts.
 
 	void publishEntrance(Iterable<Vehicle> reservations, int tick, long epoch) {
 		Vehicle occupant = lastVehicle_;
@@ -415,61 +533,7 @@ public class Lane {
 				? entrance : null;
 	}
 
-	public Vehicle lastVehicle() {
-		return lastVehicle_;
-	}
-
-	public void setIndex() {
-		Road owner = getRoad();
-		bindReference(owner, owner.getLaneIndex(this));
-	}
-
-	/** Road owns lane slots; consumers share this address, never the Lane object. */
-	void bindReference(Road owner, int laneIndex) {
-		if (owner == null || laneIndex < 0) throw new IllegalArgumentException("Lane must belong to a road");
-		this.index = laneIndex;
-		if (reference == null || reference.getRoad() != owner) reference = new LaneRef(owner, laneIndex);
-		else reference.setIndex(laneIndex);
-	}
-
-	LaneRef getReference() {
-		if (reference == null) {
-			Road owner = getRoad();
-			bindReference(owner, owner == null ? -1 : owner.getLaneIndex(this));
-		}
-		return reference;
-	}
-
-	void inheritReference(Lane previous) { this.reference = previous.getReference(); }
-
-	public ArrayList<Integer> getDownStreamLanes() {
-		return this.downStreamLanes;
-	}
-	
-	public void addDownStreamLane(int l) {
-		if (l > 0) {
-			if (!this.downStreamLanes.contains(l))
-				this.downStreamLanes.add(l);
-			else
-				ContextCreator.logger.error("Cannot register the down stream lane since it is already added");
-		}
-	}
-	
-	public ArrayList<Integer> getUpStreamLanes() {
-		return upStreamLanes;
-	}
-	
-	public void addUpStreamLane(int l) {
-		if(!this.upStreamLanes.contains(l))
-			this.upStreamLanes.add(l);
-		else
-			ContextCreator.logger.error("Cannot register the up stream lane since it is already added");
-	}
-
-	// Return number of vehicles
-	public int nVehicles() {
-		return nVehicles_.get();
-	}
+	// --- Runtime restoration ---
 
 	public void restoreRuntimeState(double speed, Random restoredRandom) {
 		this.nVehicles_.set(0);
@@ -484,53 +548,4 @@ public class Lane {
 	public Random getRandom() {
 		return this.rand;
 	}
-
-	// This add only the number of vehicle to lane, while addVehicle in road and a
-	// vehicle to arrayList.
-	public void addOneVehicle() {
-		nVehicles_.addAndGet(1);
-	}
-
-	public void removeOneVehicle() {
-		this.nVehicles_.addAndGet(-1);
-	}
-
-	// Following are functions dedicated for discretionary lane changing
-	public boolean isConnectToLane(Lane pl) {
-		boolean connectFlag = false;
-		if (pl != null) {
-			for (int ul : pl.getUpStreamLanes()) {
-				if (ul == this.getID())
-					connectFlag = true;
-			}
-		}
-		return connectFlag;
-	}
-
-	// Find the lane with less vehicles
-	public Lane betterLane(Lane plane) {
-		if (this != null && plane != null) {
-			if (this.nVehicles_.get() < plane.nVehicles_.get()) {
-				return this;
-			} else if (this.nVehicles_.get() > plane.nVehicles_.get()) {
-				return plane;
-			} else {
-				if (rand.nextDouble() > 0.5)
-					return this;
-				else
-					return plane;
-			}
-		} else {
-			return this;
-		}
-	}
-	
-	public String getOrigID() {
-		return this.origID;
-	}
-	
-	public void setOrigID(String newID) {
-		this.origID = newID;
-	}
-
 }

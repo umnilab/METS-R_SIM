@@ -12,6 +12,7 @@ public interface CarFollowingBehavior extends Behavior {
 		return ego.effectiveMaxDeceleration();
 	}
 
+	/** Bound the request by the model braking limit and vehicle acceleration limit. Treat NaN as zero. */
 	default double clampAcceleration(Vehicle ego, double acc) {
 		if (Double.isNaN(acc)) return 0.0;
 		return Math.max(maxDeceleration(ego), Math.min(ego.baseMaxAcceleration(), acc));

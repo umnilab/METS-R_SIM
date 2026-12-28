@@ -19,19 +19,26 @@ import mets_r.facility.ChargingStation;
 
 /** The behaviors in use, chosen once from Data.properties. */
 public final class Behaviors {
-	private Behaviors() {
-	}
-
+	// Driving and route choice
 	public static final CarFollowingBehavior carFollowing = carFollowing(GlobalVariables.CAR_FOLLOWING_MODEL);
 	public static final LaneChangingBehavior laneChanging = laneChanging(GlobalVariables.LANE_CHANGING_MODEL);
 	public static final RouteChoiceBehavior routeChoice = GlobalVariables.K_SHORTEST_PATH
 			? new LogitPathChoice() : new ShortestPathChoice();
+
+	// Travel demand and dispatch
 	public static final PassengerBehavior passenger = new LogitPassenger();
 	public static final TaxiBehavior taxi = new ZoneBasedTaxi();
+
+	// Vehicle and station charging policies
 	public static final ChargingVehicleBehavior privateCharging = new PrivateCharging();
 	public static final ChargingVehicleBehavior taxiCharging = new FleetCharging(ChargingStation.L3);
 	public static final ChargingVehicleBehavior busCharging = new FleetCharging(ChargingStation.BUS);
 	public static final ChargingStationBehavior chargingStation = new TaperedCharging();
+
+	// --- Driver model selection ---
+
+	private Behaviors() {
+	}
 
 	public static CarFollowingBehavior carFollowing(String name) {
 		return switch (name) {

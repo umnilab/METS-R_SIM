@@ -18,54 +18,7 @@ import mets_r.GlobalVariables;
  * contract.
  */
 public class BackgroundTraffic {
-	public static final class BackgroundSpeedSample {
-		private final int profileHour;
-		private final double speed;
-
-		private BackgroundSpeedSample(int profileHour, double speed) {
-			this.profileHour = profileHour;
-			this.speed = speed;
-		}
-
-		public int getProfileHour() {
-			return this.profileHour;
-		}
-
-		public double getSpeed() {
-			return this.speed;
-		}
-	}
-
-	public static final class ProfileStateSnapshot {
-		private final String eventFilePath;
-		private final String stdFilePath;
-		private final int profileHourOffset;
-		private final int currentProfileHour;
-
-		private ProfileStateSnapshot(String eventFilePath, String stdFilePath,
-				int profileHourOffset, int currentProfileHour) {
-			this.eventFilePath = eventFilePath;
-			this.stdFilePath = stdFilePath;
-			this.profileHourOffset = profileHourOffset;
-			this.currentProfileHour = currentProfileHour;
-		}
-
-		public String getEventFilePath() {
-			return this.eventFilePath;
-		}
-
-		public String getStdFilePath() {
-			return this.stdFilePath;
-		}
-
-		public int getProfileHourOffset() {
-			return this.profileHourOffset;
-		}
-
-		public int getCurrentProfileHour() {
-			return this.currentProfileHour;
-		}
-	}
+	// --- Private fields ---
 
 	private final TreeMap<String, ArrayList<Double>> backgroundSpeed =
 			new TreeMap<String, ArrayList<Double>>();
@@ -78,6 +31,8 @@ public class BackgroundTraffic {
 	private int eventHourCount;
 	private int stdHourCount;
 
+	// --- Profile loading and coverage checks ---
+
 	public BackgroundTraffic() {
 		this(GlobalVariables.BT_EVENT_FILE, GlobalVariables.BT_STD_FILE,
 				GlobalVariables.BT_START_HOUR);
@@ -85,30 +40,6 @@ public class BackgroundTraffic {
 
 	public BackgroundTraffic(String eventFilePath, String stdFilePath, int startHour) {
 		restoreProfileState(eventFilePath, stdFilePath, startHour);
-	}
-
-	public synchronized void restoreProfileState(String eventFilePath,
-			String stdFilePath, int startHour) {
-		if (startHour < 0) {
-			throw new IllegalArgumentException("Background speed profile start hour must be non-negative: "
-					+ startHour);
-		}
-		boolean sameFiles = Objects.equals(this.eventFilePath, eventFilePath)
-				&& Objects.equals(this.stdFilePath, stdFilePath);
-		this.profileHourOffset = startHour;
-		if (sameFiles) {
-			warnIfProfileWindowIsShort("mean", this.eventFilePath, this.eventHourCount);
-			warnIfProfileWindowIsShort("standard-deviation", this.stdFilePath, this.stdHourCount);
-			return;
-		}
-
-		this.eventFilePath = eventFilePath;
-		this.stdFilePath = stdFilePath;
-		this.eventHourCount = readProfileFile(eventFilePath, this.backgroundSpeed, "mean");
-		this.stdHourCount = readProfileFile(stdFilePath, this.backgroundSpeedStd,
-				"standard-deviation");
-		warnIfProfileWindowIsShort("mean", eventFilePath, this.eventHourCount);
-		warnIfProfileWindowIsShort("standard-deviation", stdFilePath, this.stdHourCount);
 	}
 
 	private int readProfileFile(String path,
@@ -174,6 +105,9 @@ public class BackgroundTraffic {
 		}
 	}
 
+	// --- Speed lookup by simulation tick ---
+
+	/** Translate simulation time to the profile column using the configured starting hour. */
 	private int profileHourForSimulationTick(int simulationTick) {
 		int interval = Math.max(1, GlobalVariables.SIMULATION_SPEED_REFRESH_INTERVAL);
 		int elapsedProfileHours = Math.floorDiv(Math.max(0, simulationTick), interval);
@@ -189,9 +123,83 @@ public class BackgroundTraffic {
 		return new BackgroundSpeedSample(profileHour, speed);
 	}
 
+	public static final class BackgroundSpeedSample {
+		private final int profileHour;
+		private final double speed;
+
+		private BackgroundSpeedSample(int profileHour, double speed) {
+			this.profileHour = profileHour;
+			this.speed = speed;
+		}
+
+		public int getProfileHour() {
+			return this.profileHour;
+		}
+
+		public double getSpeed() {
+			return this.speed;
+		}
+	}
+
+	// --- Profile snapshot and restoration ---
+
 	public synchronized ProfileStateSnapshot snapshotProfileState(int simulationTick) {
 		return new ProfileStateSnapshot(this.eventFilePath, this.stdFilePath,
 				this.profileHourOffset, profileHourForSimulationTick(simulationTick));
 	}
 
+	public synchronized void restoreProfileState(String eventFilePath,
+			String stdFilePath, int startHour) {
+		if (startHour < 0) {
+			throw new IllegalArgumentException("Background speed profile start hour must be non-negative: "
+					+ startHour);
+		}
+		boolean sameFiles = Objects.equals(this.eventFilePath, eventFilePath)
+				&& Objects.equals(this.stdFilePath, stdFilePath);
+		this.profileHourOffset = startHour;
+		if (sameFiles) {
+			warnIfProfileWindowIsShort("mean", this.eventFilePath, this.eventHourCount);
+			warnIfProfileWindowIsShort("standard-deviation", this.stdFilePath, this.stdHourCount);
+			return;
+		}
+
+		this.eventFilePath = eventFilePath;
+		this.stdFilePath = stdFilePath;
+		this.eventHourCount = readProfileFile(eventFilePath, this.backgroundSpeed, "mean");
+		this.stdHourCount = readProfileFile(stdFilePath, this.backgroundSpeedStd,
+				"standard-deviation");
+		warnIfProfileWindowIsShort("mean", eventFilePath, this.eventHourCount);
+		warnIfProfileWindowIsShort("standard-deviation", stdFilePath, this.stdHourCount);
+	}
+
+	public static final class ProfileStateSnapshot {
+		private final String eventFilePath;
+		private final String stdFilePath;
+		private final int profileHourOffset;
+		private final int currentProfileHour;
+
+		private ProfileStateSnapshot(String eventFilePath, String stdFilePath,
+				int profileHourOffset, int currentProfileHour) {
+			this.eventFilePath = eventFilePath;
+			this.stdFilePath = stdFilePath;
+			this.profileHourOffset = profileHourOffset;
+			this.currentProfileHour = currentProfileHour;
+		}
+
+		public String getEventFilePath() {
+			return this.eventFilePath;
+		}
+
+		public String getStdFilePath() {
+			return this.stdFilePath;
+		}
+
+		public int getProfileHourOffset() {
+			return this.profileHourOffset;
+		}
+
+		public int getCurrentProfileHour() {
+			return this.currentProfileHour;
+		}
+	}
 }

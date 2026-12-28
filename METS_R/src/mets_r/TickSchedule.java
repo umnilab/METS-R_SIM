@@ -28,35 +28,7 @@ final class TickSchedule {
 	private final SerialBatch<Zone> zones;
 	private final SerialBatch<ChargingStation> stations;
 
-	/** Membership changes at tick boundaries. Added agents run after the original two passes. */
-	static final class SerialBatch<T> {
-		private record Addition<T>(int firstTick, T agent) {}
-		private final List<T> initial;
-		private final List<Addition<T>> added = new ArrayList<>();
-
-		SerialBatch(Collection<T> initial) {
-			this.initial = new ArrayList<>(initial);
-		}
-
-		void add(T agent) {
-			added.add(new Addition<>(getNextTick(), agent));
-		}
-
-		void remove(T agent) {
-			initial.remove(agent);
-			added.removeIf(addition -> addition.agent() == agent);
-		}
-
-		void step(int tick, Consumer<T> first, Consumer<T> second) {
-			initial.forEach(first);
-			initial.forEach(second);
-			for (var addition : added) {
-				if (tick < addition.firstTick()) continue;
-				first.accept(addition.agent());
-				second.accept(addition.agent());
-			}
-		}
-	}
+	// --- Schedule membership and demand restoration ---
 
 	TickSchedule() {
 		// getAllSteppableRoads includes connectors and sorts by ID. Cache the
@@ -78,6 +50,9 @@ final class TickSchedule {
 			travel_demand.loadPrivateDemandChunk();
 		}
 	}
+
+	// --- Tick execution ---
+	// Tick zero initializes facilities before vehicles start moving.
 
 	void execute(int tick) {
 		if (roadsChanged) {
@@ -131,5 +106,37 @@ final class TickSchedule {
 		for (Road road : roads) road.stepPart2();
 		getVehicleContext().executeGlobalTransfers();
 		if (ENABLE_INTERSECTION_SWEPT_COLLISION_CHECK) getRoadContext().stepIntersections();
+	}
+
+	// --- Serial facility updates ---
+
+	/** Membership changes at tick boundaries. Added agents run after the original two passes. */
+	static final class SerialBatch<T> {
+		private record Addition<T>(int firstTick, T agent) {}
+		private final List<T> initial;
+		private final List<Addition<T>> added = new ArrayList<>();
+
+		SerialBatch(Collection<T> initial) {
+			this.initial = new ArrayList<>(initial);
+		}
+
+		void add(T agent) {
+			added.add(new Addition<>(getNextTick(), agent));
+		}
+
+		void remove(T agent) {
+			initial.remove(agent);
+			added.removeIf(addition -> addition.agent() == agent);
+		}
+
+		void step(int tick, Consumer<T> first, Consumer<T> second) {
+			initial.forEach(first);
+			initial.forEach(second);
+			for (var addition : added) {
+				if (tick < addition.firstTick()) continue;
+				first.accept(addition.agent());
+				second.accept(addition.agent());
+			}
+		}
 	}
 }

@@ -17,6 +17,7 @@ public final class LogitPathChoice implements RouteChoiceBehavior {
 		return GlobalVariables.K_VALUE;
 	}
 
+	/** Use one random draw for the whole choice so the number of paths does not change the draw count. */
 	@Override
 	public int choose(double[] travelTimes, Random random) {
 		double total = 0.0;

@@ -21,61 +21,36 @@ import mets_r.GlobalVariables;
 import mets_r.communication.DataConsumer;
 import mets_r.mobility.Vehicle;
 
-/**
- * Inherent from A-RESCUE
- * 
- * This data consumer writes the contents of the simulation output buffer to
- * disk in the JSON format. If no file is specified, the output will be written
- * to the same location as this program with a default name of the format
- * "Output_<index>.json". If this is the case, a new filename with
- * an updated index will be used for each restart of the writing process.
- * 
- * The way data is stored in this file is dependent on what format is needed for
- * web-interface/visualization. Each JSON file consists of two entries for two
- * ticksnaphots. Each ticksnapshot starts with the tick and consists of a list
- * of lists to stores entries for different vehicle snapshots.
-  **/
-
+/** Writes tick records to a series of JSON files sized by JSON_TICK_LIMIT_PER_FILE. Adapted from A-RESCUE. */
 public class JsonOutputWriter implements DataConsumer {
+	// --- Private fields ---
 
-	/** Whether or not existing output files should be appended. */
 	private boolean append;
-
-	/** Whether or not to generate a unique filename with each execution. */
 	private boolean defaultFilenames;
-
-	/** The file to which output data will be written. */
 	private File file;
-
-	/** The writer which streams prepared JSON content to the output file. */
 	private BufferedWriter writer;
 
-	/** HG: The number of ticks written to the current JSON file. */
+	// Number of ticks in the current file.
 	private int ticksWritten;
-
-	/** The number in the output series for the current JSON file. */
 	private int fileSeriesNumber;
 
-	/** The thread which periodically reads the buffer for data to process. */
+	// Ticks accumulated for the current output file.
+	private Map<String, Object> storeJsonObjects;
+
+	// Consumer thread and lifecycle
 	private volatile Thread writingThread;
 	private volatile IOException writingFailure;
+	private volatile boolean consuming;
+	private volatile boolean paused;
+
+	// --- Protected fields ---
 
 	/** The simulation tick currently being processed (or just processed). */
 	protected volatile int currentTick;
 
-	/** Whether or not the output writer is currently consuming data. */
-	private volatile boolean consuming;
+	// --- Consumer lifecycle ---
 
-	/** Whether or not the output writer is paused for consuming data. */
-	private volatile boolean paused;
-
-	/** HG: This HashMap stores the data of ticks for every json file. */
-	private Map<String, Object> storeJsonObjects;
-
-	/**
-	 * Creates the JSON output writer object using a default file name and not
-	 * appending the contents to
-	 */
+	/** Start a new output series using the default path. */
 	public JsonOutputWriter() {
 		this(new File(JsonOutputWriter.createDefaultFilePath()), false);
 	}
@@ -279,6 +254,85 @@ public class JsonOutputWriter implements DataConsumer {
 		return this.currentTick;
 	}
 
+	// --- File creation, rotation and close ---
+
+	/**
+	 * Returns a guaranteed unique absolute path for writing output from the
+	 * simulation within the current working directory and using the filename format
+	 * of "Output_<index>.json" so long as this method is not called
+	 * more frequently than once per second. If there is a problem writing to this
+	 * location, the file will be saved to a temporary directory determined by the
+	 * Java library determined by the operating system upon which this program is
+	 * executing.
+	 *
+	 * @return a guaranteed unique absolute path for writing output.
+	 */
+	public static String createDefaultFilePath() {
+		// Get the default pieces of the filename to assemble
+		String defaultFilename = GlobalVariables.JSON_DEFAULT_FILENAME;
+		String defaultExtension = GlobalVariables.JSON_DEFAULT_EXTENSION;
+
+		// Get a timestamp to use in the filename
+		SimpleDateFormat formatter = new SimpleDateFormat("YYYY-MM-dd-hhmm-ss");
+		String timestamp = formatter.format(new Date());
+
+		// Build the filename
+		String filename = defaultFilename + ".1." + defaultExtension;
+
+		// Get the default directory for placing the file
+		String defaultDir = GlobalVariables.JSON_DEFAULT_PATH;
+
+		if (defaultDir == null || defaultDir.trim().length() < 1) {
+			defaultDir = System.getProperty("user.dir");
+		}
+
+		defaultDir += File.separatorChar + timestamp;
+
+		// Create the folder
+		try {
+			Files.createDirectories(Paths.get(defaultDir));
+		} catch (IOException e1) {
+			e1.printStackTrace();
+		}
+
+		// Build the full path to the file
+		String outpath = defaultDir + File.separatorChar + filename;
+
+
+		// Check the path will be a valid file
+		File outfile = new File(outpath);
+		if (outfile.exists()) {
+			// A file with this name somehow already exists even though
+			// we've given it a timestamp of this very second at runtime.
+			// we will add the hashcode for the filename string object as
+			// a bit of randomization and just hope that is good enough.
+			int hashCode = System.identityHashCode(filename);
+			filename = defaultFilename + "_" + hashCode + ".1." + defaultExtension;
+			outfile = new File(defaultDir, filename);
+		}
+
+		try {
+			outfile.createNewFile();
+			if (!outfile.canWrite()) {
+				throw new IOException("Can't write to file.");
+			}
+		} catch (IOException ioe) {
+			// We don't have permissions to write to the current directory
+			// so we will have to fall back on saving this in the temp dir
+			try {
+				outfile = File.createTempFile(filename, defaultExtension);
+			} catch (IOException ioe2) {
+				// Our default filename failed, and now our temp file failed.
+				// for this to happen, something has to be wrong with the OS
+				// or the storage medium has to be full. we give up...
+				return null;
+			}
+		}
+
+		// Return the path to whatever we decided our file would be
+		return outfile.getAbsolutePath();
+	}
+
 	/**
 	 * Creates a buffered writer for saving the JSON lines to disk and opens it. Any
 	 * problem doing so will throw an IOException.
@@ -317,38 +371,6 @@ public class JsonOutputWriter implements DataConsumer {
 		// Create the buffered writer for the file
 		FileWriter fw = new FileWriter(this.file);
 		this.writer = new BufferedWriter(fw);
-	}
-
-	/**
-	 * Closes the buffered writer for the output file.
-	 * 
-	 * @throws IOException if the output file could not be closed.
-	 */
-	private void closeOutputFileWriter() throws IOException {
-		// Check the writer object exists
-		if (this.writer == null) {
-			return;
-		}
-
-		// Full chunks are written by writeTickSnapshot; shutdown must also
-		// serialize the last, partially filled chunk before closing the stream.
-		try {
-			if (this.ticksWritten > 0 && this.ticksWritten < GlobalVariables.JSON_TICK_LIMIT_PER_FILE) {
-				this.writer.write(JSONObject.toJSONString(this.storeJsonObjects));
-			}
-		} finally {
-			this.writer.close();
-			this.writer = null;
-		}
-		this.storeJsonObjects.clear();
-		this.ticksWritten = 0;
-
-		// If this was a default filename, it is intended for a single
-		// use and should be thrown away once it is complete so we cannot
-		// accidentally write to it again
-		if (this.defaultFilenames) {
-			this.file = null;
-		}
 	}
 
 	/**
@@ -409,12 +431,41 @@ public class JsonOutputWriter implements DataConsumer {
 	}
 
 	/**
-	 * HG: Writes the given tick snapshot to the output file. The buffered writer is
-	 * flushed at the end so any cached content is immediately written out to disk.
+	 * Closes the buffered writer for the output file.
 	 * 
-	 * @param tick the tick snapshot to be written to the output file.
-	 * @throws IOException if any error occurred writing the lines to disk.
+	 * @throws IOException if the output file could not be closed.
 	 */
+	private void closeOutputFileWriter() throws IOException {
+		// Check the writer object exists
+		if (this.writer == null) {
+			return;
+		}
+
+		// Full chunks are written by writeTickSnapshot; shutdown must also
+		// serialize the last, partially filled chunk before closing the stream.
+		try {
+			if (this.ticksWritten > 0 && this.ticksWritten < GlobalVariables.JSON_TICK_LIMIT_PER_FILE) {
+				this.writer.write(JSONObject.toJSONString(this.storeJsonObjects));
+			}
+		} finally {
+			this.writer.close();
+			this.writer = null;
+		}
+		this.storeJsonObjects.clear();
+		this.ticksWritten = 0;
+
+		// If this was a default filename, it is intended for a single
+		// use and should be thrown away once it is complete so we cannot
+		// accidentally write to it again
+		if (this.defaultFilenames) {
+			this.file = null;
+		}
+	}
+
+	// --- Tick assembly ---
+	// The outer JSON object maps tick numbers to the records for that tick.
+
+	/** Rotate a full file before appending the next tick. */
 	@SuppressWarnings("unchecked")
 	private void writeTickSnapshot(TickSnapshot tick, int currentTick) throws IOException {
 		HashMap<String, Object> tickArray = JsonOutputWriter.createTickLines(tick, currentTick);
@@ -448,12 +499,7 @@ public class JsonOutputWriter implements DataConsumer {
 		this.writer.flush();
 	}
 
-	/**
-	 * HG: Returns the given tick snapshot as an array of arrays.
-	 * 
-	 * @param tick the snapshot of the tick to convert.
-	 * @return the array of array for the given tick snapshot.
-	 */
+	/** Build the groups of records for a single simulation tick. */
 	public static HashMap<String, Object> createTickLines(TickSnapshot tick, int currentTick) {
 		int matchedRequests = 0;
 		int matchedPassengers = 0;
@@ -667,6 +713,69 @@ public class JsonOutputWriter implements DataConsumer {
 		return tickArray;
 	}
 
+	// --- Record encoding ---
+	// Each list is positional. Keep its field order consistent with the playback reader.
+
+	/**
+	 * Returns the arraylist representation of the given vehicle snapshot.
+	 *
+	 * @param vehicle the vehicle snapshot to convert to arraylist.
+	 * @return the arraylist representation of the given vehicle snapshot.
+	 */
+	public static ArrayList<Object> createVehicleLine(VehicleSnapshot vehicle) {
+		if (vehicle == null) {
+			return null;
+		}
+
+		ArrayList<Object> vehicleArray = new ArrayList<Object>();
+
+		// Extract the values from the vehicle snapshot
+		vehicleArray.add(vehicle.getId());
+		vehicleArray.add((int) ((vehicle.getPrevX()- GlobalVariables.INITIAL_X)*100000));
+		vehicleArray.add((int) ((vehicle.getPrevY()- GlobalVariables.INITIAL_Y)*100000));
+		vehicleArray.add((int) ((vehicle.getX() - GlobalVariables.INITIAL_X)*100000));
+		vehicleArray.add((int) ((vehicle.getY() - GlobalVariables.INITIAL_Y)*100000));
+		vehicleArray.add(Math.round(vehicle.getBearing()*10)/10.0);
+		vehicleArray.add(Math.round(vehicle.getSpeed()*10)/10.0);
+		vehicleArray.add(vehicle.getOriginX());
+		vehicleArray.add(vehicle.getOriginY());
+		vehicleArray.add(vehicle.getDestX());
+		vehicleArray.add(vehicle.getDestY());
+//		vehicleArray.add(vehicle.getvehicleClass());
+//		vehicleArray.add(vehicle.getRoadID());
+
+		return vehicleArray;
+	}
+
+	/**
+	 * Returns the ArrayList representation of the given EV snapshot.
+	 * 
+	 * @param ev the ev snapshot to convert to arraylist.
+	 * @return the arraylist representation of the given vehicle snapshot.
+	 */
+	public static ArrayList<Object> createPrivateEVLine(EVSnapshot ev) {
+		if (ev == null) {
+			return null;
+		}
+
+		ArrayList<Object> vehicleArray = new ArrayList<Object>();
+		// extract the values from the vehicle snapshot
+		vehicleArray.add(ev.getId());
+		vehicleArray.add((int) ((ev.getPrevX()- GlobalVariables.INITIAL_X)*100000));
+		vehicleArray.add((int) ((ev.getPrevY()- GlobalVariables.INITIAL_Y)*100000));
+		vehicleArray.add((int) ((ev.getX() - GlobalVariables.INITIAL_X)*100000));
+		vehicleArray.add((int) ((ev.getY() - GlobalVariables.INITIAL_Y)*100000));
+		vehicleArray.add(Math.round(ev.getBearing()*10)/10.0);
+		vehicleArray.add(Math.round(ev.getSpeed()*10)/10.0);
+		vehicleArray.add(ev.getOriginID());
+		vehicleArray.add(ev.getDestID());
+		vehicleArray.add(Math.round(ev.getBatteryLevel()*10)/10.0);
+		vehicleArray.add(Math.round(ev.getTotalEnergyConsumption()*10)/10.0);
+		vehicleArray.add(Math.round(ev.getTripNumber()));
+
+		return vehicleArray;
+	}
+
 	/**
 	 * Returns the ArrayList representation of the given EV snapshot.
 	 * 
@@ -698,35 +807,6 @@ public class JsonOutputWriter implements DataConsumer {
 		vehicleArray.add(ev.getPickupPassengers());
 		vehicleArray.add(ev.getDropoffRequests());
 		vehicleArray.add(ev.getDropoffPassengers());
-
-		return vehicleArray;
-	}
-	
-	/**
-	 * Returns the ArrayList representation of the given EV snapshot.
-	 * 
-	 * @param ev the ev snapshot to convert to arraylist.
-	 * @return the arraylist representation of the given vehicle snapshot.
-	 */
-	public static ArrayList<Object> createPrivateEVLine(EVSnapshot ev) {
-		if (ev == null) {
-			return null;
-		}
-
-		ArrayList<Object> vehicleArray = new ArrayList<Object>();
-		// extract the values from the vehicle snapshot
-		vehicleArray.add(ev.getId());
-		vehicleArray.add((int) ((ev.getPrevX()- GlobalVariables.INITIAL_X)*100000));
-		vehicleArray.add((int) ((ev.getPrevY()- GlobalVariables.INITIAL_Y)*100000));
-		vehicleArray.add((int) ((ev.getX() - GlobalVariables.INITIAL_X)*100000));
-		vehicleArray.add((int) ((ev.getY() - GlobalVariables.INITIAL_Y)*100000));
-		vehicleArray.add(Math.round(ev.getBearing()*10)/10.0);
-		vehicleArray.add(Math.round(ev.getSpeed()*10)/10.0);
-		vehicleArray.add(ev.getOriginID());
-		vehicleArray.add(ev.getDestID());
-		vehicleArray.add(Math.round(ev.getBatteryLevel()*10)/10.0);
-		vehicleArray.add(Math.round(ev.getTotalEnergyConsumption()*10)/10.0);
-		vehicleArray.add(Math.round(ev.getTripNumber()));
 
 		return vehicleArray;
 	}
@@ -766,12 +846,7 @@ public class JsonOutputWriter implements DataConsumer {
 		return vehicleArray;
 	}
 
-	/**
-	 * Returns the ArrayList representation of the given Bus snapshot.
-	 * 
-	 * @param bus the bus snapshot to convert to arraylist.
-	 * @return the arraylist representation of the given vehicle snapshot.
-	 */
+	/** Encode one road or connector observation. */
 	public static ArrayList<Object> createLinkLine(LinkSnapshot link) {
 		if (link == null) {
 			return null;
@@ -788,113 +863,4 @@ public class JsonOutputWriter implements DataConsumer {
 
 		return linkArray;
 	}
-
-	/**
-	 * Returns the arraylist representation of the given vehicle snapshot.
-	 * 
-	 * @param vehicle the vehicle snapshot to convert to arraylist.
-	 * @return the arraylist representation of the given vehicle snapshot.
-	 */
-	public static ArrayList<Object> createVehicleLine(VehicleSnapshot vehicle) {
-		if (vehicle == null) {
-			return null;
-		}
-
-		ArrayList<Object> vehicleArray = new ArrayList<Object>();
-
-		// Extract the values from the vehicle snapshot
-		vehicleArray.add(vehicle.getId());
-		vehicleArray.add((int) ((vehicle.getPrevX()- GlobalVariables.INITIAL_X)*100000));
-		vehicleArray.add((int) ((vehicle.getPrevY()- GlobalVariables.INITIAL_Y)*100000));
-		vehicleArray.add((int) ((vehicle.getX() - GlobalVariables.INITIAL_X)*100000));
-		vehicleArray.add((int) ((vehicle.getY() - GlobalVariables.INITIAL_Y)*100000));
-		vehicleArray.add(Math.round(vehicle.getBearing()*10)/10.0);
-		vehicleArray.add(Math.round(vehicle.getSpeed()*10)/10.0);
-		vehicleArray.add(vehicle.getOriginX());
-		vehicleArray.add(vehicle.getOriginY());
-		vehicleArray.add(vehicle.getDestX());
-		vehicleArray.add(vehicle.getDestY());
-//		vehicleArray.add(vehicle.getvehicleClass());
-//		vehicleArray.add(vehicle.getRoadID());
-
-		return vehicleArray;
-	}
-
-	/**
-	 * Returns a guaranteed unique absolute path for writing output from the
-	 * simulation within the current working directory and using the filename format
-	 * of "Output_<index>.json" so long as this method is not called
-	 * more frequently than once per second. If there is a problem writing to this
-	 * location, the file will be saved to a temporary directory determined by the
-	 * Java library determined by the operating system upon which this program is
-	 * executing.
-	 * 
-	 * @return a guaranteed unique absolute path for writing output.
-	 */
-	public static String createDefaultFilePath() {
-		// Get the default pieces of the filename to assemble
-		String defaultFilename = GlobalVariables.JSON_DEFAULT_FILENAME;
-		String defaultExtension = GlobalVariables.JSON_DEFAULT_EXTENSION;
-
-		// Get a timestamp to use in the filename
-		SimpleDateFormat formatter = new SimpleDateFormat("YYYY-MM-dd-hhmm-ss");
-		String timestamp = formatter.format(new Date());
-
-		// Build the filename
-		String filename = defaultFilename + ".1." + defaultExtension;
-
-		// Get the default directory for placing the file
-		String defaultDir = GlobalVariables.JSON_DEFAULT_PATH;
-        
-		if (defaultDir == null || defaultDir.trim().length() < 1) {
-			defaultDir = System.getProperty("user.dir");
-		}
-		
-		defaultDir += File.separatorChar + timestamp;
-		
-		// Create the folder
-		try {
-			Files.createDirectories(Paths.get(defaultDir));
-		} catch (IOException e1) {
-			e1.printStackTrace();
-		}
-
-		// Build the full path to the file
-		String outpath = defaultDir + File.separatorChar + filename;
-		
-
-		// Check the path will be a valid file
-		File outfile = new File(outpath);
-		if (outfile.exists()) {
-			// A file with this name somehow already exists even though
-			// we've given it a timestamp of this very second at runtime.
-			// we will add the hashcode for the filename string object as
-			// a bit of randomization and just hope that is good enough.
-			int hashCode = System.identityHashCode(filename);
-			filename = defaultFilename + "_" + hashCode + ".1." + defaultExtension;
-			outfile = new File(defaultDir, filename);
-		}
-
-		try {
-			outfile.createNewFile();
-			if (!outfile.canWrite()) {
-				throw new IOException("Can't write to file.");
-			}
-		} catch (IOException ioe) {
-			// We don't have permissions to write to the current directory
-			// so we will have to fall back on saving this in the temp dir
-			try {
-				outfile = File.createTempFile(filename, defaultExtension);
-			} catch (IOException ioe2) {
-				// Our default filename failed, and now our temp file failed.
-				// for this to happen, something has to be wrong with the OS
-				// or the storage medium has to be full. we give up...
-				return null;
-			}
-		}
-
-		// Return the path to whatever we decided our file would be
-		return outfile.getAbsolutePath();
-	}
-
 }

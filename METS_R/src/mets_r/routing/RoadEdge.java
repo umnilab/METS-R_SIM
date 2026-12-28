@@ -18,5 +18,7 @@ public final class RoadEdge<V> {
 	public V getSource() { return source; }
 	public V getTarget() { return target; }
 	public double getWeight() { return weight; }
+
+	// RouteContext coordinates updates that also invalidate cached paths.
 	void setWeight(double weight) { this.weight = weight; }
 }

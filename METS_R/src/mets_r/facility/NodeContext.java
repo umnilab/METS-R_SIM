@@ -2,11 +2,7 @@ package mets_r.facility;
 
 import mets_r.ContextCreator;
 
-/**
- * 
- * Context which holds node objects
- */
-
+/** Registers the nodes used to construct the routing graph. */
 public class NodeContext extends FacilityContext<Node> {
 	public NodeContext() {
 		super("NodeContext");

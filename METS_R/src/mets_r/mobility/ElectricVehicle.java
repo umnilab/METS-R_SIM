@@ -10,89 +10,40 @@ import mets_r.behavior.ChargingVehicleBehavior;
 import mets_r.facility.ChargingStation;
 import mets_r.facility.Road;
 
-/**
- * Electric vehicles
- */
-
+/** Tracks battery energy and charging stops shared by private EVs, taxis and buses. */
 public class ElectricVehicle extends Vehicle {
-	/** Optional per-vehicle coefficients; null values retain the vehicle type's defaults. */
-	public static class EnergyParameters {
-		public Double frontalArea, dragCoefficient, rollingCoefficient, rollingC1, rollingC2;
-		public Double motorEfficiency, gearEfficiency, auxiliaryPower, regenCoefficient;
-
-		public EnergyParameters() {}
-
-		private EnergyParameters(EnergyParameters source) {
-			this.frontalArea = source.frontalArea;
-			this.dragCoefficient = source.dragCoefficient;
-			this.rollingCoefficient = source.rollingCoefficient;
-			this.rollingC1 = source.rollingC1;
-			this.rollingC2 = source.rollingC2;
-			this.motorEfficiency = source.motorEfficiency;
-			this.gearEfficiency = source.gearEfficiency;
-			this.auxiliaryPower = source.auxiliaryPower;
-			this.regenCoefficient = source.regenCoefficient;
-		}
-
-		public String validationError() {
-			if (frontalArea != null && (!Double.isFinite(frontalArea) || frontalArea <= 0.0)) {
-				return "energyParameters.frontalArea must be finite and positive";
-			}
-			String[] names = {"dragCoefficient", "rollingCoefficient", "rollingC1", "rollingC2",
-					"auxiliaryPower", "regenCoefficient"};
-			Double[] values = {dragCoefficient, rollingCoefficient, rollingC1, rollingC2,
-					auxiliaryPower, regenCoefficient};
-			for (int i = 0; i < values.length; i++) {
-				if (values[i] != null && (!Double.isFinite(values[i]) || values[i] < 0.0)) {
-					return "energyParameters." + names[i] + " must be finite and non-negative";
-				}
-			}
-			if (motorEfficiency != null && (!Double.isFinite(motorEfficiency)
-					|| motorEfficiency <= 0.0 || motorEfficiency > 1.0)) {
-				return "energyParameters.motorEfficiency must be in (0, 1]";
-			}
-			if (gearEfficiency != null && (!Double.isFinite(gearEfficiency)
-					|| gearEfficiency <= 0.0 || gearEfficiency > 1.0)) {
-				return "energyParameters.gearEfficiency must be in (0, 1]";
-			}
-			return null;
-		}
-	}
+	// --- Private fields ---
 
 	private EnergyParameters energyParameters;
 
-	public void setEnergyParameters(EnergyParameters parameters) {
-		EnergyParameters copy = parameters == null ? null : new EnergyParameters(parameters);
-		String error = copy == null ? null : copy.validationError();
-		if (error != null) throw new IllegalArgumentException(error);
-		this.energyParameters = copy;
-	}
+	/** Charger type chosen for this stop, or NONE_OF_THE_ABOVE to take what the station assigns. */
+	private int chargerType_ = ChargingStation.NONE_OF_THE_ABOVE;
 
-	public EnergyParameters getEnergyParameters() {
-		return this.energyParameters == null ? null : new EnergyParameters(this.energyParameters);
-	}
+	/** State before this charging stop, to resume an interrupted trip afterwards. */
+	private int stateBeforeCharging_ = Vehicle.NONE_OF_THE_ABOVE;
 
-	// Local variables
+	// --- Protected fields ---
+
 	protected double batteryCapacity; // the battery capacity
 	protected double batteryLevel; // current battery level, unit KWh
 	protected double mass; // mass of the vehicle in kg
 	protected boolean onChargingRoute_ = false;
-	/** Charger type chosen for this stop, or NONE_OF_THE_ABOVE to take what the station assigns. */
-	private int chargerType_ = ChargingStation.NONE_OF_THE_ABOVE;
-	/** State before this charging stop, to resume an interrupted trip afterwards. */
-	private int stateBeforeCharging_ = Vehicle.NONE_OF_THE_ABOVE;
 	protected double totalConsume; // Total energy consumption by this vehicle
 	protected double tripConsume; // Energy consumption for the latest accomplished trip
 	protected double linkConsume; // Parameters for storing energy consumptions
 	protected double lowerBatteryRechargeLevel_; // unit: kwh
 	protected double higherBatteryRechargeLevel_; // unit: kwh
 	protected double metersPerKwh; // For charging planning, unit: m/kwh
-	
-	// For recording charging behaviors
+
+	// --- Public fields ---
+
+	// Session duration, queue wait and battery level on arrival.
 	public int chargingTime = 0;
 	public int chargingWaitingTime = 0;
 	public double initialChargingState = 0;
-	
+
+	// --- Construction and initial charge ---
+
 	public ElectricVehicle(int vType, int vSensor) {
 		this(vType, vSensor, GlobalVariables.DEFAULT_VEHICLE_LENGTH);
 	}
@@ -103,7 +54,7 @@ public class ElectricVehicle extends Vehicle {
 				GlobalVariables.EV_METERS_PER_KWH, GlobalVariables.RECHARGE_LEVEL_LOW,
 				GlobalVariables.RECHARGE_LEVEL_HIGH);
 	}
-	
+
 	public ElectricVehicle(double maximumAcceleration, double maximumDeceleration,
 			int vClass, int vSensor, double length) {
 		super(maximumAcceleration, maximumDeceleration, vClass, vSensor, length);
@@ -111,7 +62,7 @@ public class ElectricVehicle extends Vehicle {
 				GlobalVariables.EV_METERS_PER_KWH, GlobalVariables.RECHARGE_LEVEL_LOW,
 				GlobalVariables.RECHARGE_LEVEL_HIGH);
 	}
-	
+
 	protected void initializeEVFields(double battery_capacity, double mass, double meters_per_kwh, double recharge_low, double reacharge_high) {
 		this.batteryCapacity = battery_capacity;
 		this.batteryLevel = reacharge_high * this.batteryCapacity
@@ -141,13 +92,9 @@ public class ElectricVehicle extends Vehicle {
 		}
 		this.batteryLevel = clampBatteryLevel(initialSoc * this.batteryCapacity);
 	}
-	
-	@Override
-	public void updateBatteryLevel() {
-		double tickEnergy = calculateEnergy(); // The energy consumption(kWh) for this tick
-		applyTickEnergy(tickEnergy);
-	}
-	
+
+	// --- Trip completion, road entry and reporting ---
+
 	@Override
 	public void reachDest() {
 		if (this.onChargingRoute_) {
@@ -200,11 +147,6 @@ public class ElectricVehicle extends Vehicle {
 			}
 		}
 	}
-	
-	/** The charging rules for this kind of vehicle. */
-	public ChargingVehicleBehavior charging() {
-		return Behaviors.privateCharging;
-	}
 
 	@Override
 	public void appendToRoad(Road road) {
@@ -215,7 +157,25 @@ public class ElectricVehicle extends Vehicle {
 					+ this.batteryLevel + " kWh. It charges first.");
 		}
 	}
-	
+
+	@Override
+	public void reportStatus() {
+		if(this.getVehicleSensorType() == Vehicle.CV2X || this.getVehicleSensorType() == Vehicle.DSRC ) {
+			// Send V2X data for CAV applications
+			if(ContextCreator.kafkaManager != null) {
+				ContextCreator.kafkaManager.produceBSM(this, this.getCurrentCoord(), this.getVehicleSensorType());
+			}
+		}
+		super.reportStatus();
+	}
+
+	// --- Planning and completing a charging stop ---
+
+	/** The charging rules for this kind of vehicle. */
+	public ChargingVehicleBehavior charging() {
+		return Behaviors.privateCharging;
+	}
+
 	protected boolean goChargingIfNeeded(BooleanSupplier canBeSpared) {
 		return this.charging().needsCharging(this, canBeSpared) && this.goCharging();
 	}
@@ -242,7 +202,7 @@ public class ElectricVehicle extends Vehicle {
 		ContextCreator.logger.debug("Vehicle " + this.getID() + " is on route to charging.");
 		return true;
 	}
-	
+
 	/** Head for the station first, then for the given destination, then for any trips queued behind it. */
 	public void planCharging(ChargingStation station, int chargerType, int nextZone, int nextRoad) {
 		this.chargerType_ = chargerType;
@@ -254,34 +214,45 @@ public class ElectricVehicle extends Vehicle {
 		this.setNextPlan();
 	}
 
-	@Override
-	public void reportStatus() {
-		if(this.getVehicleSensorType() == Vehicle.CV2X || this.getVehicleSensorType() == Vehicle.DSRC ) { 			
-			// Send V2X data for CAV applications
-			if(ContextCreator.kafkaManager != null) {
-				ContextCreator.kafkaManager.produceBSM(this, this.getCurrentCoord(), this.getVehicleSensorType());
-			}
-		}
-		super.reportStatus();
-	}
-
-	public double getMass() {
-		return 1.05 * mass; // 1.05 for compensating potential passengers and supplies
-	}
-	
-	public double getLinkConsume() {
-		return linkConsume;
-	}
-
-	// Reset link consume once a EV has passed a link
-	public void resetLinkConsume() {
-		this.linkConsume = 0;
-	}
-
 	// Charge the battery.
 	public void chargeItself(double batteryValue) {
 		chargingTime += GlobalVariables.SIMULATION_CHARGING_STATION_REFRESH_INTERVAL;
 		batteryLevel = clampBatteryLevel(batteryLevel + Math.max(0.0, batteryValue));
+	}
+
+	public void finishCharging(Integer chargerID, String chargerType) {
+		this.logCharging(chargerID, chargerType);
+
+		//Put vehicle back to the departure link of the charging station
+		this.onChargingRoute_ = false;
+		this.setNextPlan(); // Return to where it was before goCharging
+		// Without a trip to finish, the way back still belongs to the charging trip.
+		this.setState(this.stateBeforeCharging_ == Vehicle.PRIVATE_TRIP ? Vehicle.PRIVATE_TRIP : Vehicle.CHARGING_TRIP);
+		this.departure(ContextCreator.getChargingStationContext().get(chargerID).getClosestRoad(false));
+	}
+
+	// Write the finished session and reset its timers.
+	protected void logCharging(Integer chargerID, String chargerType) {
+		String formated_msg = ContextCreator.getCurrentTick() + "," + chargerID + "," + this.getID() + ","
+				+ this.getVehicleClass() + "," + chargerType + "," + this.chargingWaitingTime + ","
+				+ this.chargingTime + "," + this.initialChargingState + "\r\n";
+		if (ContextCreator.agg_logger != null) {
+			try {
+				ContextCreator.agg_logger.charger_logger.write(formated_msg);
+			} catch (IOException e) {
+				e.printStackTrace();
+			}
+		}
+		this.chargingWaitingTime = 0;
+		this.chargingTime = 0;
+	}
+
+	// --- Energy accounting for one tick ---
+
+	@Override
+	public void updateBatteryLevel() {
+		double tickEnergy = calculateEnergy(); // The energy consumption(kWh) for this tick
+		applyTickEnergy(tickEnergy);
 	}
 
 	// EV energy consumption model
@@ -342,48 +313,170 @@ public class ElectricVehicle extends Vehicle {
 		return Math.max(0.0, Math.min(this.batteryCapacity, level));
 	}
 
+	// --- Energy model defaults and overrides ---
+
+	/** Optional per-vehicle coefficients; null values retain the vehicle type's defaults. */
+	public static class EnergyParameters {
+		public Double frontalArea, dragCoefficient, rollingCoefficient, rollingC1, rollingC2;
+		public Double motorEfficiency, gearEfficiency, auxiliaryPower, regenCoefficient;
+
+		public EnergyParameters() {}
+
+		private EnergyParameters(EnergyParameters source) {
+			this.frontalArea = source.frontalArea;
+			this.dragCoefficient = source.dragCoefficient;
+			this.rollingCoefficient = source.rollingCoefficient;
+			this.rollingC1 = source.rollingC1;
+			this.rollingC2 = source.rollingC2;
+			this.motorEfficiency = source.motorEfficiency;
+			this.gearEfficiency = source.gearEfficiency;
+			this.auxiliaryPower = source.auxiliaryPower;
+			this.regenCoefficient = source.regenCoefficient;
+		}
+
+		public String validationError() {
+			if (frontalArea != null && (!Double.isFinite(frontalArea) || frontalArea <= 0.0)) {
+				return "energyParameters.frontalArea must be finite and positive";
+			}
+			String[] names = {"dragCoefficient", "rollingCoefficient", "rollingC1", "rollingC2",
+					"auxiliaryPower", "regenCoefficient"};
+			Double[] values = {dragCoefficient, rollingCoefficient, rollingC1, rollingC2,
+					auxiliaryPower, regenCoefficient};
+			for (int i = 0; i < values.length; i++) {
+				if (values[i] != null && (!Double.isFinite(values[i]) || values[i] < 0.0)) {
+					return "energyParameters." + names[i] + " must be finite and non-negative";
+				}
+			}
+			if (motorEfficiency != null && (!Double.isFinite(motorEfficiency)
+					|| motorEfficiency <= 0.0 || motorEfficiency > 1.0)) {
+				return "energyParameters.motorEfficiency must be in (0, 1]";
+			}
+			if (gearEfficiency != null && (!Double.isFinite(gearEfficiency)
+					|| gearEfficiency <= 0.0 || gearEfficiency > 1.0)) {
+				return "energyParameters.gearEfficiency must be in (0, 1]";
+			}
+			return null;
+		}
+	}
+
+	public void setEnergyParameters(EnergyParameters parameters) {
+		EnergyParameters copy = parameters == null ? null : new EnergyParameters(parameters);
+		String error = copy == null ? null : copy.validationError();
+		if (error != null) throw new IllegalArgumentException(error);
+		this.energyParameters = copy;
+	}
+
+	public EnergyParameters getEnergyParameters() {
+		return this.energyParameters == null ? null : new EnergyParameters(this.energyParameters);
+	}
+
 	protected double energyGravity() { return GlobalVariables.EV_ENERGY_GRAVITY; }
 	protected double energyAirDensity() { return GlobalVariables.EV_ENERGY_AIR_DENSITY; }
 	protected double defaultEnergyFrontalArea() { return GlobalVariables.EV_ENERGY_FRONTAL_AREA; }
 	protected double defaultEnergyDragCoefficient() { return GlobalVariables.EV_ENERGY_DRAG_COEFFICIENT; }
 	protected double defaultEnergyAuxiliaryPower() { return GlobalVariables.EV_ENERGY_AUXILIARY_POWER; }
+
 	protected double energyFrontalArea() {
 		return energyParameters != null && energyParameters.frontalArea != null
 				? energyParameters.frontalArea : defaultEnergyFrontalArea();
 	}
+
 	protected double energyDragCoefficient() {
 		return energyParameters != null && energyParameters.dragCoefficient != null
 				? energyParameters.dragCoefficient : defaultEnergyDragCoefficient();
 	}
+
 	protected double energyRollingCoefficient() {
 		return energyParameters != null && energyParameters.rollingCoefficient != null
 				? energyParameters.rollingCoefficient : GlobalVariables.EV_ENERGY_ROLLING_COEFFICIENT;
 	}
+
 	protected double energyRollingC1() {
 		return energyParameters != null && energyParameters.rollingC1 != null
 				? energyParameters.rollingC1 : GlobalVariables.EV_ENERGY_ROLLING_C1;
 	}
+
 	protected double energyRollingC2() {
 		return energyParameters != null && energyParameters.rollingC2 != null
 				? energyParameters.rollingC2 : GlobalVariables.EV_ENERGY_ROLLING_C2;
 	}
+
 	protected double energyMotorEfficiency() {
 		return energyParameters != null && energyParameters.motorEfficiency != null
 				? energyParameters.motorEfficiency : GlobalVariables.EV_ENERGY_MOTOR_EFFICIENCY;
 	}
+
 	protected double energyGearEfficiency() {
 		return energyParameters != null && energyParameters.gearEfficiency != null
 				? energyParameters.gearEfficiency : GlobalVariables.EV_ENERGY_GEAR_EFFICIENCY;
 	}
+
 	protected double energyAuxiliaryPower() {
 		return energyParameters != null && energyParameters.auxiliaryPower != null
 				? energyParameters.auxiliaryPower : defaultEnergyAuxiliaryPower();
 	}
+
 	protected double energyRegenCoefficient() {
 		return energyParameters != null && energyParameters.regenCoefficient != null
 				? energyParameters.regenCoefficient : GlobalVariables.EV_ENERGY_REGEN_COEFFICIENT;
 	}
 
+	// --- Battery level, thresholds and range ---
+	// Charge is stored in kWh. The percentage setters convert using the current battery capacity.
+
+	/** Battery energy in kWh. Use getSoC() for the fraction of capacity remaining. */
+	public double getBatteryLevel() {
+		return this.batteryLevel;
+	}
+
+	/** Return the remaining fraction of battery capacity. */
+	public double getSoC() {
+		return this.batteryLevel/this.batteryCapacity;
+	}
+
+	public void setBatteryLevel(double bt) {
+		this.batteryLevel = Math.max(0.0, Math.min(1.0, bt / 100.0)) * this.batteryCapacity;
+	}
+
+	public void setBatteryCapacity(double bc) {
+		this.batteryCapacity = bc;
+	}
+
+	public double getBatteryCapacity() {
+		return this.batteryCapacity;
+	}
+
+	public void setLowerBatteryRechargeLevel(double bt) {
+		this.lowerBatteryRechargeLevel_ = bt / 100.0 * this.batteryCapacity;
+	}
+
+	public void setHigherBatteryRechargeLevel(double bt) {
+		this.higherBatteryRechargeLevel_ = bt / 100.0 * this.batteryCapacity;
+	}
+
+	public boolean hasEnoughBattery() {
+		return this.batteryLevel > this.lowerBatteryRechargeLevel_;
+	}
+
+	// Unit: meters
+	public boolean hasEnoughBattery(double distance) {
+		return this.batteryLevel > distance/this.metersPerKwh;
+	}
+
+	// --- Mass and accumulated energy use ---
+
+	public double getMass() {
+		return 1.05 * mass; // 1.05 for compensating potential passengers and supplies
+	}
+
+	public double getLinkConsume() {
+		return linkConsume;
+	}
+
+	/** Clear the per-road energy counter after logging a completed traversal. */
+	public void resetLinkConsume() {
+		this.linkConsume = 0;
+	}
 
 	public double getTripConsume() {
 		return tripConsume;
@@ -392,74 +485,9 @@ public class ElectricVehicle extends Vehicle {
 	public double getTotalConsume() {
 		return totalConsume;
 	}
-	
-	// Write the finished session and reset its timers.
-	protected void logCharging(Integer chargerID, String chargerType) {
-		String formated_msg = ContextCreator.getCurrentTick() + "," + chargerID + "," + this.getID() + ","
-				+ this.getVehicleClass() + "," + chargerType + "," + this.chargingWaitingTime + ","
-				+ this.chargingTime + "," + this.initialChargingState + "\r\n";
-		if (ContextCreator.agg_logger != null) {
-			try {
-				ContextCreator.agg_logger.charger_logger.write(formated_msg);
-			} catch (IOException e) {
-				e.printStackTrace();
-			}
-		}
-		this.chargingWaitingTime = 0;
-		this.chargingTime = 0;
-	}
 
-	public void finishCharging(Integer chargerID, String chargerType) {
-		this.logCharging(chargerID, chargerType);
-		
-		//Put vehicle back to the departure link of the charging station
-		this.onChargingRoute_ = false;
-		this.setNextPlan(); // Return to where it was before goCharging
-		// Without a trip to finish, the way back still belongs to the charging trip.
-		this.setState(this.stateBeforeCharging_ == Vehicle.PRIVATE_TRIP ? Vehicle.PRIVATE_TRIP : Vehicle.CHARGING_TRIP);
-		this.departure(ContextCreator.getChargingStationContext().get(chargerID).getClosestRoad(false)); 
-	}
-	
-	public double getBatteryLevel() {
-		return this.batteryLevel;
-	}
-	
-	public double getSoC() {
-		return this.batteryLevel/this.batteryCapacity;
-	}
-	
-	// Set the battery level, unit: % of the total capacity
-	public void setBatteryLevel(double bt) {
-		this.batteryLevel = Math.max(0.0, Math.min(1.0, bt / 100.0)) * this.batteryCapacity;
-	}
-	
-	
-	public void setLowerBatteryRechargeLevel(double bt) {
-		this.lowerBatteryRechargeLevel_ = bt / 100.0 * this.batteryCapacity;
-	}
-	
-	public void setHigherBatteryRechargeLevel(double bt) {
-		this.higherBatteryRechargeLevel_ = bt / 100.0 * this.batteryCapacity;
-	}
-	
-	public void setBatteryCapacity(double bc) {
-		this.batteryCapacity = bc;
-	}
-	
-	public double getBatteryCapacity() {
-		return this.batteryCapacity;
-	}
-	
-	public boolean hasEnoughBattery() {
-		return this.batteryLevel > this.lowerBatteryRechargeLevel_;
-	}
-	
-	// Unit: meters
-	public boolean hasEnoughBattery(double distance) {
-		return this.batteryLevel > distance/this.metersPerKwh;
-	}
-	
-	/* Getters and setters for save/load support */
+	// --- Charging state and snapshot access ---
+
 	public boolean isOnChargingRoute() { return this.onChargingRoute_; }
 	public void setOnChargingRoute(boolean v) { this.onChargingRoute_ = v; }
 	public int getStateBeforeCharging() { return this.stateBeforeCharging_; }
@@ -477,6 +505,8 @@ public class ElectricVehicle extends Vehicle {
 	public void setHigherRechargeLevel(double v) { this.higherBatteryRechargeLevel_ = v; }
 	public double getMetersPerKwh() { return this.metersPerKwh; }
 	public void setMetersPerKwh(double v) { this.metersPerKwh = v; }
+
+	/** Restore an absolute energy value in kWh. */
 	public void setBatteryLevelDirectly(double v) { this.batteryLevel = v; }
 	public int getChargingTime() { return this.chargingTime; }
 	public int getChargingWaitingTime() { return this.chargingWaitingTime; }

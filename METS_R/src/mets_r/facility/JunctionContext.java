@@ -1,14 +1,8 @@
 package mets_r.facility;
 
-
 import mets_r.ContextCreator;
 
-/**
- * Inherit from A-RESCUE
- * 
- * Context which holds junction objects
- */
-
+/** Registry and spatial index for junctions. Adapted from A-RESCUE. */
 public class JunctionContext extends FacilityContext<Junction> {
 
 	public JunctionContext() {

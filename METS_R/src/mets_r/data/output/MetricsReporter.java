@@ -138,6 +138,7 @@ public class MetricsReporter {
 			if (gv.getRoad() != null) privateGVOnRoad++;
 		}
 		int byCategorySum = taxisOnRoad + busesOnRoad + privateEVOnRoad + privateGVOnRoad;
+		// Compare fleet membership with the independent count from the road partitions.
 		if (byCategorySum != vehicleOnRoad) {
 			ContextCreator.logger.warn("tick=" + currentTick + " vehicleOnRoad breakdown disagreement: taxis="
 					+ taxisOnRoad + " buses=" + busesOnRoad + " privateEV=" + privateEVOnRoad + "/"

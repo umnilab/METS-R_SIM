@@ -14,20 +14,29 @@ import mets_r.ContextCreator;
 import mets_r.GlobalVariables;
 import mets_r.mobility.Vehicle;
 
-/**
- * CV2X data that mimics the format collected from OBU in Clemson 
- */
+/** Simulates a basic safety message and retains the true vehicle position alongside the noisy fix. */
 public class BSMDataStream {
+	// --- Constants ---
+
 	/** Default 1-sigma GPS position error in meters (typical consumer-grade GNSS). */
 	public static final double DEFAULT_COORDINATE_RANDOMNESS = 2.0;
+
+	/** Approximate meters per degree of latitude. */
+	private static final double METERS_PER_LAT_DEG = 111_320.0;
+
+	// --- Private fields ---
+
+	private HashMap<String, Object> messagingLayer;
+	private HashMap<String, Object> communicationLayer;
+	private HashMap<String, Object> securityLayer;
+	private HashMap<String, Object> qualityLayer;
+
+	// --- Public fields ---
 
 	// Class loading (including the first snapshot) must never consume a vehicle seed.
 	public static Random RANDOM = newNoiseRandom();
 
-	public static Random newNoiseRandom() {
-		return new Random(GlobalVariables.RANDOM_SEED ^ 0x42534dL); // "BSM"
-	}
-
+	// Vehicle identity and estimated GNSS fix
 	public int vid;
 	public int utc_fix_mode;
 	public double latitude;
@@ -43,6 +52,8 @@ public class BSMDataStream {
 	public double SemiMajorAxisAccuracy;
 	public double SemiMinorAxisAccuracy;
 	public double SemiMajorAxisOrientation;
+
+	// Motion, confidence and timing
 	public double heading;
 	public double velocity;
 	public double climb;
@@ -52,16 +63,15 @@ public class BSMDataStream {
 	public int leap_seconds;
 	public double utc_time;
 	public int type; // how this record is generated, 0 represents the DSRC, 1 represents C-V2X
-	public double true_x; // for deciding who will see this message and should never be used in operation!
-	public double true_y; // for deciding who will see this message and should never be used in operation!
-	public double true_z; // for deciding who will see this message and should never be used in operation!
+
+	// Use true coordinates to determine visibility. The reported GNSS fix includes simulated noise.
+	public double true_x;
+	public double true_y;
+	public double true_z;
 	public int vehicle_class;
 	public double vehicle_length_m;
-	private HashMap<String, Object> messagingLayer;
-	private HashMap<String, Object> communicationLayer;
-	private HashMap<String, Object> securityLayer;
-	private HashMap<String, Object> qualityLayer;
 
+	// --- Message construction ---
 
 	public BSMDataStream(int vid, Vehicle vehicle, Coordinate coordinate, int type) {
 		this(vid, vehicle, coordinate, type, DEFAULT_COORDINATE_RANDOMNESS);
@@ -148,14 +158,7 @@ public class BSMDataStream {
 		this.initializeMetadata();
 	}
 
-	// static random getter/setter for snapshot save/restore
-	public static Random getRandom() {
-		return RANDOM;
-	}
-
-	public static void setRandom(Random r) {
-		RANDOM = r;
-	}
+	// --- Message metadata and latency ---
 
 	private void initializeMetadata() {
 		int payloadBytes = 96;
@@ -239,11 +242,8 @@ public class BSMDataStream {
 		}
 		return latency;
 	}
-	
-	// --- helpers for deriving fields from coordinateRandomness ---
 
-	/** Meters of arc per degree of latitude (constant). */
-	private static final double METERS_PER_LAT_DEG = 111_320.0;
+	// --- Position noise and confidence ---
 
 	/**
 	 * Applies Gaussian noise (σ = {@code randomnessMeters}) to a WGS-84 latitude.
@@ -301,6 +301,22 @@ public class BSMDataStream {
 		return Math.max(0.0, 15.0 * 0.8 * velocityConfidence(randomness * 1.25));
 	}
 
+	// --- Noise generator and snapshot state ---
+
+	public static Random newNoiseRandom() {
+		return new Random(GlobalVariables.RANDOM_SEED ^ 0x42534dL); // "BSM"
+	}
+
+	public static Random getRandom() {
+		return RANDOM;
+	}
+
+	public static void setRandom(Random r) {
+		RANDOM = r;
+	}
+
+	// --- JSON output and message key ---
+
 	@Override
 	public String toString() {
 		// to json string
@@ -340,9 +356,8 @@ public class BSMDataStream {
 		jsonObj.put("quality_layer", qualityLayer);
         return JSONObject.toJSONString(jsonObj);
 	}
-	
+
 	public int hashCode(){
         return Objects.hash(super.hashCode(), vid, latitude, longitude, altitude, heading, velocity, climb, utc_time);
 	}
-	
 }

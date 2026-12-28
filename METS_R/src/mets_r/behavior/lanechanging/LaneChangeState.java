@@ -16,13 +16,14 @@ public final class LaneChangeState {
 	/** LC2013: decisions in a row that wanted a change but could not start one. */
 	public int blockedTicks;
 
-	/** Drops what concerns the current road; motivation is kept. */
+	/** Clear road-specific flags and advice while retaining accumulated motivation. */
 	public void leaveRoad() {
 		nosing = false;
 		yielding = false;
 		clearAdvice();
 	}
 
+	/** Positive infinity leaves the car-following decision unconstrained. */
 	public void clearAdvice() {
 		accelerationAdvice = Double.POSITIVE_INFINITY;
 	}

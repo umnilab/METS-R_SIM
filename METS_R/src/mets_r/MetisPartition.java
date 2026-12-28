@@ -21,20 +21,27 @@ import mets_r.facility.Zone;
  * balancing changes ownership exclusively at the configured refresh interval.
  */
 public class MetisPartition {
+	// --- Private fields ---
+
 	private final int nPartition;
 	private ArrayList<ArrayList<Road>> partitionedInRoads;
 	private ArrayList<ArrayList<Zone>> partitionedZones;
 	private ArrayList<ArrayList<ChargingStation>> partitionedChargingStation;
+	private ArrayList<ArrayList<Signal>> partitionedSignals;
+
 	private List<List<Zone>> partitionedZonesSnapshot;
 	private List<List<ChargingStation>> partitionedChargingStationSnapshot;
-	private ArrayList<ArrayList<Signal>> partitionedSignals;
 	private ArrayList<Integer> backgroundLoads;
+
+	// Ownership persists between rebalances even as the active road set changes.
 	private final ArrayList<ArrayList<Road>> activeRoadPartitions;
 	private final ArrayList<RoadStepLoad> activeRoadLoads;
 	private final long[] activePartitionLoads;
 	private final Map<Integer, Integer> roadPartitionOwners;
 	private long lastActiveRoadVersion = Long.MIN_VALUE;
 	private int lastActiveRoadRebalanceTick = Integer.MIN_VALUE;
+
+	// --- Initialization and rebuild ---
 
 	public MetisPartition(int nparts) {
 		this.nPartition = Math.max(1, nparts);
@@ -44,6 +51,61 @@ public class MetisPartition {
 		this.activePartitionLoads = new long[this.nPartition];
 		this.roadPartitionOwners = new HashMap<Integer, Integer>();
 	}
+
+	public void first_run() {
+		rebuildAllPartitions();
+	}
+
+	public synchronized void run() {
+		this.partitionedInRoads = partitionRoadsByCurrentLoad(
+				ContextCreator.getRoadContext().getAllSteppableRoads());
+		this.roadPartitionOwners.clear();
+		for (int partitionID = 0; partitionID < this.partitionedInRoads.size(); partitionID++) {
+			for (Road road : this.partitionedInRoads.get(partitionID)) {
+				if (road != null) this.roadPartitionOwners.put(road.getID(), partitionID);
+			}
+		}
+		this.lastActiveRoadVersion = Long.MIN_VALUE;
+		this.lastActiveRoadRebalanceTick = Integer.MIN_VALUE;
+	}
+
+	private void initializeEmptyPartitions() {
+		this.partitionedInRoads = newRoadPartitions();
+		this.partitionedZones = newZonePartitions();
+		this.partitionedChargingStation = newChargingStationPartitions();
+		this.partitionedZonesSnapshot = null;
+		this.partitionedChargingStationSnapshot = null;
+		this.partitionedSignals = newSignalPartitions();
+		this.backgroundLoads = new ArrayList<Integer>(this.nPartition);
+		for (int i = 0; i < this.nPartition; i++) {
+			this.backgroundLoads.add(0);
+		}
+	}
+
+	private void rebuildAllPartitions() {
+		this.partitionedZones = partitionZonesByStock();
+		this.partitionedChargingStation = partitionChargingStationsByCapacity();
+		this.partitionedZonesSnapshot = null;
+		this.partitionedChargingStationSnapshot = null;
+		this.partitionedSignals = partitionSignalsEvenly();
+		this.backgroundLoads = computeBackgroundLoads();
+		run();
+	}
+
+	private static <T> List<List<T>> copyPartitions(
+			ArrayList<ArrayList<T>> partitions) {
+		ArrayList<List<T>> snapshot = new ArrayList<List<T>>(
+				partitions == null ? 0 : partitions.size());
+		if (partitions != null) {
+			for (ArrayList<T> partition : partitions) {
+				snapshot.add(Collections.unmodifiableList(
+						new ArrayList<T>(partition)));
+			}
+		}
+		return Collections.unmodifiableList(snapshot);
+	}
+
+	// --- Road ownership and active partitions ---
 
 	public ArrayList<ArrayList<Road>> getPartitionedInRoads() {
 		return this.partitionedInRoads;
@@ -111,6 +173,44 @@ public class MetisPartition {
 		return this.activeRoadPartitions;
 	}
 
+	private ArrayList<ArrayList<Road>> partitionRoadsByCurrentLoad(Collection<Road> roads) {
+		ArrayList<ArrayList<Road>> partitions = newRoadPartitions();
+		if (roads == null) {
+			return partitions;
+		}
+
+		ArrayList<RoadStepLoad> activeRoads = new ArrayList<RoadStepLoad>();
+		for (Road road : roads) {
+			if (road != null) {
+				activeRoads.add(new RoadStepLoad(road, road.getStepLoadWeight()));
+			}
+		}
+		activeRoads.sort((a, b) -> {
+			int weightCompare = Integer.compare(b.weight, a.weight);
+			return weightCompare != 0 ? weightCompare : Integer.compare(a.road.getID(), b.road.getID());
+		});
+
+		long[] loads = new long[this.nPartition];
+		for (RoadStepLoad roadLoad : activeRoads) {
+			int partition = lightestPartition(loads);
+			partitions.get(partition).add(roadLoad.road);
+			loads[partition] += roadLoad.weight;
+		}
+		return partitions;
+	}
+
+	private static class RoadStepLoad {
+		final Road road;
+		final int weight;
+
+		RoadStepLoad(Road road, int weight) {
+			this.road = road;
+			this.weight = weight;
+		}
+	}
+
+	// --- Zone partitions ---
+
 	public synchronized List<List<Zone>> getpartitionedZones() {
 		if (this.partitionedZonesSnapshot == null) {
 			this.partitionedZonesSnapshot = copyPartitions(this.partitionedZones);
@@ -150,6 +250,19 @@ public class MetisPartition {
 		this.partitionedZonesSnapshot = null;
 		this.backgroundLoads = computeBackgroundLoads();
 	}
+
+	private ArrayList<ArrayList<Zone>> partitionZonesByStock() {
+		ArrayList<ArrayList<Zone>> partitions = newZonePartitions();
+		long[] loads = new long[this.nPartition];
+		for (Zone zone : ContextCreator.getZoneContext().getAll()) {
+			int partition = lightestPartition(loads);
+			partitions.get(partition).add(zone);
+			loads[partition] += zone.getVehicleStock() + 1L;
+		}
+		return partitions;
+	}
+
+	// --- Charging station partitions ---
 
 	public synchronized List<List<ChargingStation>> getpartitionedChargingStations() {
 		if (this.partitionedChargingStationSnapshot == null) {
@@ -192,100 +305,6 @@ public class MetisPartition {
 		this.backgroundLoads = computeBackgroundLoads();
 	}
 
-	public ArrayList<ArrayList<Signal>> getpartitionedSignals() {
-		return this.partitionedSignals;
-	}
-
-	public void first_run() {
-		rebuildAllPartitions();
-	}
-
-	public synchronized void run() {
-		this.partitionedInRoads = partitionRoadsByCurrentLoad(
-				ContextCreator.getRoadContext().getAllSteppableRoads());
-		this.roadPartitionOwners.clear();
-		for (int partitionID = 0; partitionID < this.partitionedInRoads.size(); partitionID++) {
-			for (Road road : this.partitionedInRoads.get(partitionID)) {
-				if (road != null) this.roadPartitionOwners.put(road.getID(), partitionID);
-			}
-		}
-		this.lastActiveRoadVersion = Long.MIN_VALUE;
-		this.lastActiveRoadRebalanceTick = Integer.MIN_VALUE;
-	}
-
-	private void initializeEmptyPartitions() {
-		this.partitionedInRoads = newRoadPartitions();
-		this.partitionedZones = newZonePartitions();
-		this.partitionedChargingStation = newChargingStationPartitions();
-		this.partitionedZonesSnapshot = null;
-		this.partitionedChargingStationSnapshot = null;
-		this.partitionedSignals = newSignalPartitions();
-		this.backgroundLoads = new ArrayList<Integer>(this.nPartition);
-		for (int i = 0; i < this.nPartition; i++) {
-			this.backgroundLoads.add(0);
-		}
-	}
-
-	private void rebuildAllPartitions() {
-		this.partitionedZones = partitionZonesByStock();
-		this.partitionedChargingStation = partitionChargingStationsByCapacity();
-		this.partitionedZonesSnapshot = null;
-		this.partitionedChargingStationSnapshot = null;
-		this.partitionedSignals = partitionSignalsEvenly();
-		this.backgroundLoads = computeBackgroundLoads();
-		run();
-	}
-
-	private static <T> List<List<T>> copyPartitions(
-			ArrayList<ArrayList<T>> partitions) {
-		ArrayList<List<T>> snapshot = new ArrayList<List<T>>(
-				partitions == null ? 0 : partitions.size());
-		if (partitions != null) {
-			for (ArrayList<T> partition : partitions) {
-				snapshot.add(Collections.unmodifiableList(
-						new ArrayList<T>(partition)));
-			}
-		}
-		return Collections.unmodifiableList(snapshot);
-	}
-
-	private ArrayList<ArrayList<Road>> partitionRoadsByCurrentLoad(Collection<Road> roads) {
-		ArrayList<ArrayList<Road>> partitions = newRoadPartitions();
-		if (roads == null) {
-			return partitions;
-		}
-
-		ArrayList<RoadStepLoad> activeRoads = new ArrayList<RoadStepLoad>();
-		for (Road road : roads) {
-			if (road != null) {
-				activeRoads.add(new RoadStepLoad(road, road.getStepLoadWeight()));
-			}
-		}
-		activeRoads.sort((a, b) -> {
-			int weightCompare = Integer.compare(b.weight, a.weight);
-			return weightCompare != 0 ? weightCompare : Integer.compare(a.road.getID(), b.road.getID());
-		});
-
-		long[] loads = new long[this.nPartition];
-		for (RoadStepLoad roadLoad : activeRoads) {
-			int partition = lightestPartition(loads);
-			partitions.get(partition).add(roadLoad.road);
-			loads[partition] += roadLoad.weight;
-		}
-		return partitions;
-	}
-
-	private ArrayList<ArrayList<Zone>> partitionZonesByStock() {
-		ArrayList<ArrayList<Zone>> partitions = newZonePartitions();
-		long[] loads = new long[this.nPartition];
-		for (Zone zone : ContextCreator.getZoneContext().getAll()) {
-			int partition = lightestPartition(loads);
-			partitions.get(partition).add(zone);
-			loads[partition] += zone.getVehicleStock() + 1L;
-		}
-		return partitions;
-	}
-
 	private ArrayList<ArrayList<ChargingStation>> partitionChargingStationsByCapacity() {
 		ArrayList<ArrayList<ChargingStation>> partitions = newChargingStationPartitions();
 		long[] loads = new long[this.nPartition];
@@ -295,6 +314,12 @@ public class MetisPartition {
 			loads[partition] += station.capacity() + 1L;
 		}
 		return partitions;
+	}
+
+	// --- Signal partitions ---
+
+	public ArrayList<ArrayList<Signal>> getpartitionedSignals() {
+		return this.partitionedSignals;
 	}
 
 	private ArrayList<ArrayList<Signal>> partitionSignalsEvenly() {
@@ -307,6 +332,8 @@ public class MetisPartition {
 		}
 		return partitions;
 	}
+
+	// --- Load balancing and partition allocation ---
 
 	private ArrayList<Integer> computeBackgroundLoads() {
 		ArrayList<Integer> loads = new ArrayList<Integer>(this.nPartition);
@@ -359,15 +386,5 @@ public class MetisPartition {
 			partitions.add(new ArrayList<Signal>());
 		}
 		return partitions;
-	}
-
-	private static class RoadStepLoad {
-		final Road road;
-		final int weight;
-
-		RoadStepLoad(Road road, int weight) {
-			this.road = road;
-			this.weight = weight;
-		}
 	}
 }

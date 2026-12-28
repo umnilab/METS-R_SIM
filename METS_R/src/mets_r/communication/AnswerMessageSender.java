@@ -5,8 +5,8 @@ import java.util.HashMap;
 import org.eclipse.jetty.websocket.api.Session;
 import org.json.simple.JSONObject;
 
+/** Sends the ready and end notifications for a simulation run. */
 public class AnswerMessageSender extends MessageSender{
-	// Format message to inform that the simulation has completed initialization
 	public void sendReadyMessage(Session session) throws IOException{
 		HashMap<String, Object> jsonObj = new HashMap<String, Object>();
 		jsonObj.put("messageType", "ready");

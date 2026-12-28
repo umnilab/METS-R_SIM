@@ -4,6 +4,7 @@ import mets_r.GlobalVariables;
 import mets_r.mobility.Vehicle;
 import mets_r.mobility.Vehicle.FollowingLeader;
 
+/** Uses each driver’s sampled standstill gap and a speed-dependent distance to select a following response. */
 public final class Wiedemann74CarFollowing extends WiedemannCarFollowing {
 	@Override
 	public String name() {

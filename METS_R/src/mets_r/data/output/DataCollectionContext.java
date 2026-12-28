@@ -11,7 +11,6 @@ import mets_r.runtime.ModelContext;
  * metrics live in {@link MetricsReporter} and are scheduled independently.
  */
 public class DataCollectionContext extends ModelContext<Object> {
-
 	private JsonOutputWriter jsonOutputWriter;
 	private BinaryTrajectoryOutputWriter binaryTrajectoryOutputWriter;
 
@@ -34,6 +33,7 @@ public class DataCollectionContext extends ModelContext<Object> {
 		ContextCreator.dataCollector.startDataCollection();
 	}
 
+	/** Stop capture and wait for the registered trajectory writers to finish. */
 	public synchronized void stopCollecting() {
 		JsonOutputWriter jsonWriter = this.jsonOutputWriter;
 		BinaryTrajectoryOutputWriter binaryWriter = this.binaryTrajectoryOutputWriter;

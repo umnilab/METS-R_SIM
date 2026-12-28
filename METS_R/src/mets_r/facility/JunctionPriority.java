@@ -13,10 +13,14 @@ import mets_r.mobility.Vehicle;
 
 /** Precomputed, directed SUMO right-of-way; no network search during admission. */
 final class JunctionPriority {
+    // --- Constants ---
+
     private static final double SAFETY_SECONDS = 2.0;
     private static final double LOOKBACK_METERS = 120.0;
     private static final int MAX_LOOKBACK_SEGMENTS = 8;
     private static final int MAX_APPROACHES = 64;
+
+    // --- Build right-of-way rules ---
 
     private JunctionPriority() {}
 
@@ -85,6 +89,8 @@ final class JunctionPriority {
         }
     }
 
+    // --- Check approaching traffic ---
+
     static final class Rule {
         static final Rule EMPTY = new Rule(Collections.<Movement>emptyList(), Collections.<Approach>emptyList());
         final Movement[] foes;
@@ -136,6 +142,8 @@ final class JunctionPriority {
         }
         return (limit - speed) / acceleration + (distance - acceleratingDistance) / limit;
     }
+
+    // --- Precomputed movements and approaches ---
 
     private static final class Movement {
         final ConnectorRoad connector;

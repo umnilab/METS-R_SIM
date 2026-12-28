@@ -13,36 +13,38 @@ import mets_r.facility.Road;
 import mets_r.facility.Zone;
 import mets_r.communication.SimulationEventJournal;
 
-/**
- * Electric taxis
- */
-
+/** Handles taxi assignments, passenger trips and the return to available service. */
 public class ElectricTaxi extends ElectricVehicle {
+	// --- Constants ---
+
 	private static final int MAX_PASSENGERS = 4;
 	private static final int RESERVED_ZONE_PARKING = -2;
 
-	/* Local variables */
+	// --- Private fields ---
+
 	private int passNum; // no of people inside the vehicle
 	private double avgPersonMass_; // average mass of a person in lbs
 
 	private int cruisingTime_;
-	
+
 	private Queue<Request> toBoardRequests;
 	private Queue<Request> onBoardRequests;
-	
-	// For operational features
 	private int currentZone;
-	
-	/* Public variables */
-	// Service metrics are cumulative for the vehicle.
+
+	// A single request may account for several passengers.
 	private int matchedRequests = 0;
 	private int matchedPassengers = 0;
 	private int pickupRequests = 0;
 	private int pickupPassengers = 0;
 	private int dropoffRequests = 0;
 	private int dropoffPassengers = 0;
-	// Parameter to show which route has been chosen in eco-routing.
+
+	// --- Public fields ---
+
+	// Selected route for eco-routing.
 	public int routeChoice = -1;
+
+	// --- Construction, location and occupancy ---
 
 	public ElectricTaxi() {
 		this(GlobalVariables.DEFAULT_VEHICLE_LENGTH);
@@ -59,40 +61,384 @@ public class ElectricTaxi extends ElectricVehicle {
 		this.toBoardRequests = new LinkedList<Request>();
 		this.onBoardRequests = new LinkedList<Request>();
 	}
-	
-	// Randomly select a neighboring link and update the activity plan
-	public void goCruising(Zone z) {
-		int dest = z.getNeighboringLink(rand_relocate_only.nextInt(z.getNeighboringLinkSize(true)), true);
-		
-	    // Add a cruising activity
-		this.addPlan(z.getID(), dest, ContextCreator.getNextTick());
-		this.setNextPlan();
-		this.setState(Vehicle.CRUISING_TRIP);
-		this.departure();
+
+	public int getCurrentZone() {
+		return this.currentZone;
 	}
-	
-	// Stop cruising
-	public void stopCruising() {
-		// Log the cruising trip here
-		String formated_msg = ContextCreator.getCurrentTick() + "," + this.getID() + "," + this.getState()
-		+ "," + this.getOriginID() + "," + this.getDestID() + "," + this.getOriginRoad() + "," + this.getDestRoad() + "," + this.getAccummulatedDistance() + ","
-		+ this.getDepTime() + "," + this.getTripConsume() + "," + this.routeChoice + ","
-		+ this.getPassNum() + "," + this.getMatchedRequests() + "," + this.getMatchedPassengers() + ","
-		+ this.getPickupRequests() + "," + this.getPickupPassengers() + ","
-		+ this.getDropoffRequests() + "," + this.getDropoffPassengers() + "\r\n";
-		if (ContextCreator.agg_logger != null) {
-			try {
-				ContextCreator.agg_logger.ev_logger.write(formated_msg);
-			} catch (IOException e) {
-				e.printStackTrace();
+
+	public void setCurrentZone(int currentZone) {
+		this.currentZone = currentZone;
+	}
+
+	public int getPassNum() {
+		return passNum;
+	}
+
+	public int remainingCapacity() {
+		return Math.max(0, MAX_PASSENGERS - this.passNum);
+	}
+
+	@Override
+	public double getMass() {
+		return mass + passNum * avgPersonMass_;
+	}
+
+	// --- Arrival and next activity ---
+	// The current trip state determines whether to board, drop off, park or continue to a charger.
+
+	@Override
+	public void reachDest() {
+		// Check if the vehicle was on a charging route
+		if (this.onChargingRoute_ || this.getDestID() < 0) {
+			String formated_msg = ContextCreator.getCurrentTick() + "," + this.getID() + ",4,"
+					+ this.getOriginID() + "," + this.getDestID() + "," + this.getOriginRoad() + ","
+					+ this.getDestRoad() + "," + this.getAccummulatedDistance() + ","
+					+ this.getDepTime() + "," + this.getTripConsume() + ",-1" + "," + this.getPassNum() + ","
+					+ this.getMatchedRequests() + "," + this.getMatchedPassengers() + ","
+					+ this.getPickupRequests() + "," + this.getPickupPassengers() + ","
+					+ this.getDropoffRequests() + "," + this.getDropoffPassengers() + "\r\n";
+			if (ContextCreator.agg_logger != null) {
+				try {
+					ContextCreator.agg_logger.ev_logger.write(formated_msg);
+				} catch (IOException e) {
+					e.printStackTrace();
+				}
+			}
+			super.reachDestButNotLeave();
+			super.leaveNetwork(); // remove from the network
+			// Add to the charging station
+			ChargingStation cs = ContextCreator.getChargingStationContext().get(this.getDestID());
+			cs.receiveEV(this);
+			this.tripConsume = 0;
+		} else {
+			// Log the trip consume here
+			if(this.getAccummulatedDistance() > 0) {
+				String formated_msg = ContextCreator.getCurrentTick() + "," + this.getID() + "," + this.getState()
+				+ "," + this.getOriginID() + "," + this.getDestID() + "," + this.getOriginRoad() + "," + this.getDestRoad() + "," + this.getAccummulatedDistance() + ","
+				+ this.getDepTime() + "," + this.getTripConsume() + "," + this.routeChoice + ","
+				+ this.getPassNum() + "," + this.getMatchedRequests() + "," + this.getMatchedPassengers() + ","
+				+ this.getPickupRequests() + "," + this.getPickupPassengers() + ","
+				+ this.getDropoffRequests() + "," + this.getDropoffPassengers() + "\r\n";
+				if (ContextCreator.agg_logger != null) {
+					try {
+						ContextCreator.agg_logger.ev_logger.write(formated_msg);
+					} catch (IOException e) {
+						e.printStackTrace();
+					}
+				}
+				this.tripConsume = 0;
+			}
+
+			Zone z = ContextCreator.getZoneContext().get(this.getDestID()); // get destination zone info
+			this.setCurrentZone(z.getID());
+
+			super.reachDestButNotLeave(); // Update the vehicle status
+
+			// Decide the next step
+			if (this.getState() == Vehicle.OCCUPIED_TRIP) {
+				Request arrived_request = this.onBoardRequests.poll();
+				ContextCreator.getVehicleContext().removeOccupiedTaxiRequest(arrived_request);
+				this.passNum = this.passNum - arrived_request.getNumPeople(); // passenger arrived
+				this.recordPassengerDropoff(arrived_request);
+				SimulationEventJournal.record("dropoff", this.getID(), arrived_request, z.getID());
+				z.taxiServedRequest += 1;
+				z.taxiServedPassengers += arrived_request.getNumPeople();
+				// if pass need to take the bus to complete his or her trip
+				if(arrived_request.lenOfActivity() >= 2){
+					// generate a pass and add it to the corresponding zone
+					arrived_request.moveToNextActivity();
+					if (ContextCreator.bus_schedule.isValid(arrived_request.getBusRoute())) {
+						z.insertBusPass(arrived_request); // if bus can reach the destination
+					} else {
+						z.insertTaxiPass(arrived_request); // this is placed in case one would like to dynamically update bus schedules
+					}
+				} else {
+					arrived_request.arriveTIme = ContextCreator.getCurrentTick();
+					// Log the request information here
+					String formated_msg = ContextCreator.getCurrentTick() + "," + arrived_request.getID() + ","
+							+ arrived_request.getOriginZone() + "," + arrived_request.getDestZone() + ","
+							+ arrived_request.getNumPeople() + "," + arrived_request.generationTime + ","
+							+ arrived_request.matchedTime + "," + arrived_request.pickupTime + ","
+							+ arrived_request.arriveTIme + "," + this.getID() + "," + this.getVehicleClass() + "\r\n";
+					if (ContextCreator.agg_logger != null) {
+						try {
+							ContextCreator.agg_logger.request_logger.write(formated_msg);
+						} catch (IOException e) {
+							e.printStackTrace();
+						}
+					}
+				}
+
+				z.removeFutureSupply();
+				if (this.onBoardRequests.size() > 0) { // keep serving more passengers
+					// super.leaveNetwork();  // Leave network to drop-off passengers
+					if(this.getPlan().size()<2) {
+						this.addPlan(this.onBoardRequests.peek().getDestZone(), this.onBoardRequests.peek().getDestRoad(), ContextCreator.getNextTick());
+					}
+					this.setNextPlan();
+					ContextCreator.getZoneContext().get(this.getDestID()).addFutureSupply();
+					this.departure();
+				}
+				else if (this.startQueuedPickupTrip(true)) {
+					// The newly queued request becomes active after the current drop-off.
+				}
+				else { // charging or join the current zone
+					// Built-in charging trigger is bypassed when CHARGING is
+					// controlled by an external Control API.
+					if (this.goChargingIfNeeded(() -> z.hasEnoughTaxi(1))) {
+						// On the way to a charger.
+					}
+					else if (this.shouldWaitForExternalDispatchControl()) {
+						this.becomeAvailableForExternalControl(z);
+					}
+					else {
+						// join the current zone
+						if(z.tryAddParkingVehicle()) { // Reserve parking
+							this.getParked(z);
+					    }
+		                else {
+							// Select a neighboring link and cruise to there
+							this.goCruising(z);
+						}
+						ContextCreator.getVehicleContext().addAvailableTaxi(this, z.getID());
+					}
+				}
+			}
+			else if(this.getState() == Vehicle.PICKUP_TRIP){
+				// super.leaveNetwork(); // Leave network to pickup passengers
+				// Assume no waiting time for picking up, modify this line if you want to count the waiting time
+				Request pickedup_request = this.toBoardRequests.poll();
+				ContextCreator.getVehicleContext().removePickupTaxiRequest(pickedup_request);
+				pickedup_request.pickupTime = ContextCreator.getCurrentTick();
+				SimulationEventJournal.record("pickup", this.getID(), pickedup_request,
+						pickedup_request.getOriginZone());
+				this.recordPassengerPickup(pickedup_request);
+				Zone pickupZone = ContextCreator.getZoneContext().get(pickedup_request.getOriginZone());
+				if (pickupZone != null) {
+					pickupZone.taxiPickedUpRequest += 1;
+					pickupZone.taxiPickedUpPassengers += pickedup_request.getNumPeople();
+				}
+				this.onBoardRequests.add(pickedup_request);
+				ContextCreator.getVehicleContext().registerOccupiedTaxiRequest(pickedup_request, this);
+
+				if(this.toBoardRequests.size() == 0) {
+					this.setState(Vehicle.OCCUPIED_TRIP);
+					Request nextDropoff = this.onBoardRequests.peek();
+					if (nextDropoff != null) {
+						this.addPlan(nextDropoff.getDestZone(),
+								nextDropoff.getDestRoad(),
+									ContextCreator.getNextTick());
+					}
+				}
+				if(this.getPlan().size()<2 && this.toBoardRequests.peek() != null) {
+					this.addPlan(this.toBoardRequests.peek().getOriginZone(), this.toBoardRequests.peek().getOriginRoad(), ContextCreator.getNextTick());
+				}
+
+				this.setNextPlan();
+				this.departure();
+			}
+			else if (this.getState() == Vehicle.CRUISING_TRIP) {
+				// Built-in charging trigger is bypassed when CHARGING is
+				// controlled by an external Control API. Parking/cruising at
+				// the end of a sim-initiated cruise remains sim-controlled.
+				if (this.startQueuedPickupTrip(true)) {
+					// Continue with the queued assignment after the current cruise leg.
+				}
+				else if (this.goChargingIfNeeded(() -> z.hasEnoughTaxi(1))) {
+					ContextCreator.getVehicleContext().removeAvailableTaxi(this, z.getID());
+				}
+				else if (this.shouldWaitForExternalRepositioningControl()) {
+					this.becomeAvailableForExternalControl(z);
+				}
+				else {
+					if(this.cruisingTime_ <= GlobalVariables.SIMULATION_RH_MAX_CRUISING_TIME) {
+						if(z.tryAddParkingVehicle()) { // Reserve parking
+							this.cruisingTime_ = 0;
+							this.getParked(z);
+					    }
+		                else {
+							this.cruisingTime_ += ContextCreator.getCurrentTick() - this.getDepTime();
+							// Keep cruising
+							this.goCruising(z);
+		                }
+					}
+					else {
+						if (!this.goParking()) {
+							ContextCreator.logger.warn("Taxi " + this.getID()
+									+ " cannot reserve parking near zone " + z.getID() + "; continuing to cruise.");
+							this.goCruising(z);
+						}
+					}
+				}
+
+			}
+			else if (this.getState() == Vehicle.INACCESSIBLE_RELOCATION_TRIP) {
+				SimulationEventJournal.record("relocationCompletion", this.getID(), null, z.getID());
+				z.removeFutureSupply();
+				if (this.hasReservedParkingAtDestination()) {
+					if (this.toBoardRequests.peek() != null) {
+						this.releaseParkingSpot(z);
+						this.startQueuedPickupTrip(true);
+					} else {
+						if (!this.completeReservedParking(z)) {
+							ContextCreator.logger.warn("Taxi " + this.getID()
+									+ " could not complete reserved parking at destination zone " + z.getID());
+							this.setCurrentParkingRoad(-1);
+							this.goCruising(z);
+						}
+					}
+					return;
+				}
+				if (this.startQueuedPickupTrip(true)) {
+					return;
+				}
+				// Built-in charging trigger is bypassed when CHARGING is
+				// controlled by an external Control API. Parking/cruising at
+				// the end of a sim-initiated relocation trip remains sim-controlled.
+				if (this.goChargingIfNeeded(() -> z.hasEnoughTaxi(5))) {
+					// On the way to a charger.
+				}
+				else if (this.shouldWaitForExternalRepositioningControl()) {
+					this.becomeAvailableForExternalControl(z);
+				}
+				else { // join the current zone
+					if(z.tryAddParkingVehicle()) { // Reserve parking
+						this.getParked(z);
+				    }
+	                else {
+						this.cruisingTime_ = 0;
+						this.goCruising(z); // Select a neighboring link and cruise to there
+	                }
+					ContextCreator.getVehicleContext().addAvailableTaxi(this, z.getID());
+				}
+			}
+			else {
+				ContextCreator.logger.error("Vehicle does not belong to any of given states!");
 			}
 		}
-		this.setState(Vehicle.NONE_OF_THE_ABOVE);
-		this.tripConsume = 0;
-		this.cruisingTime_ = 0;
-		
 	}
-	
+
+	// --- Passenger assignment and pickup plans ---
+
+	// Serve passengers in an order specified by a list
+	public void servePassenger(List<Request> plist) {
+		if (!plist.isEmpty()) {
+			if(this.getState() == Vehicle.CRUISING_TRIP) {
+				this.stopCruising();
+			}
+			this.ensureCurrentPlanAnchor(plist.get(0));
+			// Dispatch the vehicle to serve the request
+			for (Request p: plist) {
+				this.toBoardRequests.add(p);
+				ContextCreator.getVehicleContext().registerPickupTaxiRequest(p, this);
+				this.addPlan(p.getOriginZone(),
+						p.getOriginRoad(),
+						ContextCreator.getNextTick());
+				this.recordPassengerMatch(p);
+				this.passNum = this.getPassNum() + p.getNumPeople();
+			}
+			
+			this.setState(Vehicle.PICKUP_TRIP);
+			this.setNextPlan();
+			// Add vehicle to new queue of corresponding road
+			this.departure();
+		}
+	}
+
+	public boolean hasPassengerAssignments() {
+		return !this.toBoardRequests.isEmpty() || !this.onBoardRequests.isEmpty();
+	}
+
+	public void queuePassengerAfterCurrentTrip(Request request) {
+		if (request == null) {
+			return;
+		}
+		if (this.getState() == Vehicle.PICKUP_TRIP && !this.toBoardRequests.isEmpty()) {
+			insertToBoardRequest(request, 1);
+			int insertIndex = Math.min(1, this.getPlan().size());
+			this.getPlan().add(insertIndex, new Plan(request.getOriginZone(), request.getOriginRoad(),
+					ContextCreator.getNextTick()));
+		} else {
+			this.toBoardRequests.add(request);
+		}
+		ContextCreator.getVehicleContext().registerPickupTaxiRequest(request, this);
+		this.recordPassengerMatch(request);
+		this.passNum += request.getNumPeople();
+	}
+
+	public boolean startQueuedPickupTrip(boolean addFutureSupply) {
+		Request nextPickup = this.toBoardRequests.peek();
+		if (nextPickup == null) {
+			return false;
+		}
+		if (addFutureSupply) {
+			Zone destZone = ContextCreator.getZoneContext().get(nextPickup.getDestZone());
+			if (destZone != null) {
+				destZone.addFutureSupply();
+			}
+		}
+		if (this.getPlan().size() < 2) {
+			this.addPlan(nextPickup.getOriginZone(), nextPickup.getOriginRoad(),
+					ContextCreator.getNextTick());
+		}
+		this.setState(Vehicle.PICKUP_TRIP);
+		this.setNextPlan();
+		this.departure();
+		return true;
+	}
+
+	private void insertToBoardRequest(Request request, int index) {
+		LinkedList<Request> updatedRequests = new LinkedList<Request>();
+		int position = 0;
+		boolean inserted = false;
+		while (!this.toBoardRequests.isEmpty()) {
+			if (!inserted && position == index) {
+				updatedRequests.add(request);
+				inserted = true;
+			}
+			updatedRequests.add(this.toBoardRequests.poll());
+			position++;
+		}
+		if (!inserted) {
+			updatedRequests.add(request);
+		}
+		this.toBoardRequests = updatedRequests;
+	}
+
+	private void ensureCurrentPlanAnchor(Request request) {
+		int fallbackZoneID = request == null ? -1 : request.getOriginZone();
+		int fallbackRoadID = request == null ? -1 : request.getOriginRoad();
+		this.ensureCurrentPlanAnchor(fallbackZoneID, fallbackRoadID);
+	}
+
+	private void ensureCurrentPlanAnchor(int fallbackZoneID, int fallbackRoadID) {
+		if (!this.getPlan().isEmpty()) {
+			return;
+		}
+		int zoneID = this.getCurrentZone() >= 0 ? this.getCurrentZone() : this.getDestID();
+		if (zoneID < 0) {
+			zoneID = fallbackZoneID;
+		}
+		int roadID = this.getDestRoad();
+		if (roadID < 0 && this.getRoad() != null) {
+			roadID = this.getRoad().getID();
+		}
+		if (roadID < 0 && this.getCurrentParkingRoad() >= 0) {
+			roadID = this.getCurrentParkingRoad();
+		}
+		if (roadID < 0) {
+			roadID = fallbackRoadID;
+		}
+		this.setOriginID(zoneID);
+		this.setDestID(zoneID);
+		if (roadID >= 0) {
+			Road road = ContextCreator.getRoadContext().get(roadID);
+			this.setOriginRoad(road);
+			this.setDestRoad(road);
+			this.addPlan(zoneID, roadID, ContextCreator.getNextTick());
+		}
+	}
+
 	/**
 	 * Close an interrupted pickup at its actual endpoint without simulating an
 	 * arrival (which would detach the taxi from its lane or board the passenger).
@@ -132,6 +478,106 @@ public class ElectricTaxi extends ElectricVehicle {
 		if (this.getPlan().isEmpty()) this.getPlan().add(anchor);
 		else this.getPlan().set(0, anchor);
 	}
+
+	// --- Availability, relocation and cruising ---
+
+	private boolean shouldWaitForExternalDispatchControl() {
+		return GlobalVariables.DISPATCHING_CONTROLLED_BY_CONTROL_APIS
+				|| GlobalVariables.REPOSITIONING_CONTROLLED_BY_CONTROL_APIS;
+	}
+
+	private boolean shouldWaitForExternalRepositioningControl() {
+		return GlobalVariables.REPOSITIONING_CONTROLLED_BY_CONTROL_APIS;
+	}
+
+	public void becomeAvailableForExternalControl(Zone z) {
+		if (z == null) {
+			return;
+		}
+		int idleRoadID = this.resolveIdleRoadID(z);
+		Road idleRoad = idleRoadID >= 0 ? ContextCreator.getRoadContext().get(idleRoadID) : null;
+
+		ContextCreator.getVehicleContext().removeAvailableTaxiFromAllZones(this);
+		this.setCurrentZone(z.getID());
+		this.setCurrentParkingRoad(-1);
+		this.cruisingTime_ = 0;
+		this.setState(Vehicle.NONE_OF_THE_ABOVE);
+		this.setOriginID(z.getID());
+		this.setDestID(z.getID());
+		this.getPlan().clear();
+		if (idleRoad != null) {
+			this.setOriginRoad(idleRoad);
+			this.setDestRoad(idleRoad);
+			this.addPlan(z.getID(), idleRoad.getID(), ContextCreator.getNextTick());
+		}
+		this.pauseOnRoadWithoutMovement();
+		ContextCreator.getVehicleContext().addAvailableTaxi(this, z.getID());
+	}
+
+	public void relocation(int destID, int destRoadID) {
+		if(this.getState() == Vehicle.CRUISING_TRIP) {
+			this.stopCruising();
+		}
+		this.addPlan(destID, destRoadID,
+				ContextCreator.getNextTick());
+		this.setNextPlan();
+		this.setState(Vehicle.INACCESSIBLE_RELOCATION_TRIP);
+		// Add vehicle to newqueue of corresponding road
+		this.departure();
+	}
+
+	// Randomly select a neighboring link and update the activity plan
+	public void goCruising(Zone z) {
+		int dest = z.getNeighboringLink(rand_relocate_only.nextInt(z.getNeighboringLinkSize(true)), true);
+
+	    // Add a cruising activity
+		this.addPlan(z.getID(), dest, ContextCreator.getNextTick());
+		this.setNextPlan();
+		this.setState(Vehicle.CRUISING_TRIP);
+		this.departure();
+	}
+
+	public void stopCruising() {
+		// Log the cruising trip here
+		String formated_msg = ContextCreator.getCurrentTick() + "," + this.getID() + "," + this.getState()
+		+ "," + this.getOriginID() + "," + this.getDestID() + "," + this.getOriginRoad() + "," + this.getDestRoad() + "," + this.getAccummulatedDistance() + ","
+		+ this.getDepTime() + "," + this.getTripConsume() + "," + this.routeChoice + ","
+		+ this.getPassNum() + "," + this.getMatchedRequests() + "," + this.getMatchedPassengers() + ","
+		+ this.getPickupRequests() + "," + this.getPickupPassengers() + ","
+		+ this.getDropoffRequests() + "," + this.getDropoffPassengers() + "\r\n";
+		if (ContextCreator.agg_logger != null) {
+			try {
+				ContextCreator.agg_logger.ev_logger.write(formated_msg);
+			} catch (IOException e) {
+				e.printStackTrace();
+			}
+		}
+		this.setState(Vehicle.NONE_OF_THE_ABOVE);
+		this.tripConsume = 0;
+		this.cruisingTime_ = 0;
+
+	}
+
+	private int resolveIdleRoadID(Zone z) {
+		if (this.hasPendingRecovery()) return this.getRecoveryRoad().getID();
+		if (this.getRoad() != null) {
+			return this.getRoad().getID();
+		}
+		if (this.getCurrentParkingRoad() >= 0) {
+			return this.getCurrentParkingRoad();
+		}
+		Integer arrivalRoad = z.getClosestRoad(true);
+		if (arrivalRoad != null) {
+			return arrivalRoad;
+		}
+		Integer departureRoad = z.getClosestRoad(false);
+		if (departureRoad != null) {
+			return departureRoad;
+		}
+		return this.getDestRoad();
+	}
+
+	// --- Parking reservations and release ---
 
 	// Dispatch to the closest parkable zone and reserve a zone parking spot.
 	public boolean goParking() {
@@ -257,199 +703,6 @@ public class ElectricTaxi extends ElectricVehicle {
 		}
 		return fallbackRoad == null ? -1 : fallbackRoad.getID();
 	}
-	
-	@Override
-	public ChargingVehicleBehavior charging() {
-		return Behaviors.taxiCharging;
-	}
-	
-	// Parking at Zone z
-	public void getParked(Zone z) {
-		if (z != null) {
-			this.setCurrentZone(z.getID());
-		}
-		this.setCurrentParkingRoad(-1);
-		super.leaveNetwork();
-		this.setState(Vehicle.PARKING);
-	}
-
-	@Override
-	protected void onParkedOnRoad(Road road, int zoneID) {
-		if (ContextCreator.getZoneContext().get(zoneID) != null) {
-			this.setCurrentZone(zoneID);
-		}
-	}
-
-	public boolean releaseParkingSpot(Zone fallbackZone) {
-		if (this.getCurrentParkingRoad() == RESERVED_ZONE_PARKING) {
-			Zone reservedZone = ContextCreator.getZoneContext().get(this.getCurrentZone());
-			if (reservedZone == null) {
-				reservedZone = fallbackZone;
-			}
-			if (reservedZone != null) {
-				reservedZone.removeOneParkingVehicle();
-			}
-			this.setCurrentParkingRoad(-1);
-			return reservedZone != null;
-		} else if (this.releaseRoadParkingSpot()) {
-			return true;
-		} else if (fallbackZone != null) {
-			fallbackZone.removeOneParkingVehicle();
-			return true;
-		}
-		return false;
-	}
-
-	// Relocate vehicle
-	public void relocation(int destID, int destRoadID) {
-		if(this.getState() == Vehicle.CRUISING_TRIP) {
-			this.stopCruising();
-		}
-		this.addPlan(destID, destRoadID,
-				ContextCreator.getNextTick());
-		this.setNextPlan();
-		this.setState(Vehicle.INACCESSIBLE_RELOCATION_TRIP);
-		// Add vehicle to newqueue of corresponding road
-		this.departure();
-	}
-	
-	// Serve passengers in an order specified by a list
-	public void servePassenger(List<Request> plist) {
-		if (!plist.isEmpty()) {
-			if(this.getState() == Vehicle.CRUISING_TRIP) {
-				this.stopCruising();
-			}
-			this.ensureCurrentPlanAnchor(plist.get(0));
-			// Dispatch the vehicle to serve the request
-			for (Request p: plist) {
-				this.toBoardRequests.add(p);
-				ContextCreator.getVehicleContext().registerPickupTaxiRequest(p, this);
-				this.addPlan(p.getOriginZone(),
-						p.getOriginRoad(),
-						ContextCreator.getNextTick());
-				this.recordPassengerMatch(p);
-				this.passNum = this.getPassNum() + p.getNumPeople();
-			}
-			
-			this.setState(Vehicle.PICKUP_TRIP);
-			this.setNextPlan();
-			// Add vehicle to new queue of corresponding road
-			this.departure();
-		}
-	}
-
-	private void ensureCurrentPlanAnchor(Request request) {
-		int fallbackZoneID = request == null ? -1 : request.getOriginZone();
-		int fallbackRoadID = request == null ? -1 : request.getOriginRoad();
-		this.ensureCurrentPlanAnchor(fallbackZoneID, fallbackRoadID);
-	}
-
-	private void ensureCurrentPlanAnchor(int fallbackZoneID, int fallbackRoadID) {
-		if (!this.getPlan().isEmpty()) {
-			return;
-		}
-		int zoneID = this.getCurrentZone() >= 0 ? this.getCurrentZone() : this.getDestID();
-		if (zoneID < 0) {
-			zoneID = fallbackZoneID;
-		}
-		int roadID = this.getDestRoad();
-		if (roadID < 0 && this.getRoad() != null) {
-			roadID = this.getRoad().getID();
-		}
-		if (roadID < 0 && this.getCurrentParkingRoad() >= 0) {
-			roadID = this.getCurrentParkingRoad();
-		}
-		if (roadID < 0) {
-			roadID = fallbackRoadID;
-		}
-		this.setOriginID(zoneID);
-		this.setDestID(zoneID);
-		if (roadID >= 0) {
-			Road road = ContextCreator.getRoadContext().get(roadID);
-			this.setOriginRoad(road);
-			this.setDestRoad(road);
-			this.addPlan(zoneID, roadID, ContextCreator.getNextTick());
-		}
-	}
-
-	public int remainingCapacity() {
-		return Math.max(0, MAX_PASSENGERS - this.passNum);
-	}
-
-	public boolean hasPassengerAssignments() {
-		return !this.toBoardRequests.isEmpty() || !this.onBoardRequests.isEmpty();
-	}
-
-	public void queuePassengerAfterCurrentTrip(Request request) {
-		if (request == null) {
-			return;
-		}
-		if (this.getState() == Vehicle.PICKUP_TRIP && !this.toBoardRequests.isEmpty()) {
-			insertToBoardRequest(request, 1);
-			int insertIndex = Math.min(1, this.getPlan().size());
-			this.getPlan().add(insertIndex, new Plan(request.getOriginZone(), request.getOriginRoad(),
-					ContextCreator.getNextTick()));
-		} else {
-			this.toBoardRequests.add(request);
-		}
-		ContextCreator.getVehicleContext().registerPickupTaxiRequest(request, this);
-		this.recordPassengerMatch(request);
-		this.passNum += request.getNumPeople();
-	}
-
-	public boolean startQueuedPickupTrip(boolean addFutureSupply) {
-		Request nextPickup = this.toBoardRequests.peek();
-		if (nextPickup == null) {
-			return false;
-		}
-		if (addFutureSupply) {
-			Zone destZone = ContextCreator.getZoneContext().get(nextPickup.getDestZone());
-			if (destZone != null) {
-				destZone.addFutureSupply();
-			}
-		}
-		if (this.getPlan().size() < 2) {
-			this.addPlan(nextPickup.getOriginZone(), nextPickup.getOriginRoad(),
-					ContextCreator.getNextTick());
-		}
-		this.setState(Vehicle.PICKUP_TRIP);
-		this.setNextPlan();
-		this.departure();
-		return true;
-	}
-
-	private boolean shouldWaitForExternalDispatchControl() {
-		return GlobalVariables.DISPATCHING_CONTROLLED_BY_CONTROL_APIS
-				|| GlobalVariables.REPOSITIONING_CONTROLLED_BY_CONTROL_APIS;
-	}
-
-	private boolean shouldWaitForExternalRepositioningControl() {
-		return GlobalVariables.REPOSITIONING_CONTROLLED_BY_CONTROL_APIS;
-	}
-
-	public void becomeAvailableForExternalControl(Zone z) {
-		if (z == null) {
-			return;
-		}
-		int idleRoadID = this.resolveIdleRoadID(z);
-		Road idleRoad = idleRoadID >= 0 ? ContextCreator.getRoadContext().get(idleRoadID) : null;
-
-		ContextCreator.getVehicleContext().removeAvailableTaxiFromAllZones(this);
-		this.setCurrentZone(z.getID());
-		this.setCurrentParkingRoad(-1);
-		this.cruisingTime_ = 0;
-		this.setState(Vehicle.NONE_OF_THE_ABOVE);
-		this.setOriginID(z.getID());
-		this.setDestID(z.getID());
-		this.getPlan().clear();
-		if (idleRoad != null) {
-			this.setOriginRoad(idleRoad);
-			this.setDestRoad(idleRoad);
-			this.addPlan(z.getID(), idleRoad.getID(), ContextCreator.getNextTick());
-		}
-		this.pauseOnRoadWithoutMovement();
-		ContextCreator.getVehicleContext().addAvailableTaxi(this, z.getID());
-	}
 
 	private Zone resolveParkingZoneForRoad(Road road) {
 		if (road == null) {
@@ -505,284 +758,50 @@ public class ElectricTaxi extends ElectricVehicle {
 		return true;
 	}
 
-	private int resolveIdleRoadID(Zone z) {
-		if (this.hasPendingRecovery()) return this.getRecoveryRoad().getID();
-		if (this.getRoad() != null) {
-			return this.getRoad().getID();
-		}
-		if (this.getCurrentParkingRoad() >= 0) {
-			return this.getCurrentParkingRoad();
-		}
-		Integer arrivalRoad = z.getClosestRoad(true);
-		if (arrivalRoad != null) {
-			return arrivalRoad;
-		}
-		Integer departureRoad = z.getClosestRoad(false);
-		if (departureRoad != null) {
-			return departureRoad;
-		}
-		return this.getDestRoad();
-	}
-
-	private void insertToBoardRequest(Request request, int index) {
-		LinkedList<Request> updatedRequests = new LinkedList<Request>();
-		int position = 0;
-		boolean inserted = false;
-		while (!this.toBoardRequests.isEmpty()) {
-			if (!inserted && position == index) {
-				updatedRequests.add(request);
-				inserted = true;
-			}
-			updatedRequests.add(this.toBoardRequests.poll());
-			position++;
-		}
-		if (!inserted) {
-			updatedRequests.add(request);
-		}
-		this.toBoardRequests = updatedRequests;
-	}
-
-	@Override
-	public void reachDest() {
-		// Check if the vehicle was on a charging route
-		if (this.onChargingRoute_ || this.getDestID() < 0) {
-			String formated_msg = ContextCreator.getCurrentTick() + "," + this.getID() + ",4,"
-					+ this.getOriginID() + "," + this.getDestID() + "," + this.getOriginRoad() + ","
-					+ this.getDestRoad() + "," + this.getAccummulatedDistance() + ","
-					+ this.getDepTime() + "," + this.getTripConsume() + ",-1" + "," + this.getPassNum() + ","
-					+ this.getMatchedRequests() + "," + this.getMatchedPassengers() + ","
-					+ this.getPickupRequests() + "," + this.getPickupPassengers() + ","
-					+ this.getDropoffRequests() + "," + this.getDropoffPassengers() + "\r\n";
-			if (ContextCreator.agg_logger != null) {
-				try {
-					ContextCreator.agg_logger.ev_logger.write(formated_msg);
-				} catch (IOException e) {
-					e.printStackTrace();
-				}
-			}
-			super.reachDestButNotLeave();
-			super.leaveNetwork(); // remove from the network
-			// Add to the charging station
-			ChargingStation cs = ContextCreator.getChargingStationContext().get(this.getDestID());
-			cs.receiveEV(this);
-			this.tripConsume = 0;
-		} else {
-			// Log the trip consume here
-			if(this.getAccummulatedDistance() > 0) {
-				String formated_msg = ContextCreator.getCurrentTick() + "," + this.getID() + "," + this.getState()
-				+ "," + this.getOriginID() + "," + this.getDestID() + "," + this.getOriginRoad() + "," + this.getDestRoad() + "," + this.getAccummulatedDistance() + ","
-				+ this.getDepTime() + "," + this.getTripConsume() + "," + this.routeChoice + ","
-				+ this.getPassNum() + "," + this.getMatchedRequests() + "," + this.getMatchedPassengers() + ","
-				+ this.getPickupRequests() + "," + this.getPickupPassengers() + ","
-				+ this.getDropoffRequests() + "," + this.getDropoffPassengers() + "\r\n";
-				if (ContextCreator.agg_logger != null) {
-					try {
-						ContextCreator.agg_logger.ev_logger.write(formated_msg);
-					} catch (IOException e) {
-						e.printStackTrace();
-					}
-				}
-				this.tripConsume = 0;
-			}
-			
-			Zone z = ContextCreator.getZoneContext().get(this.getDestID()); // get destination zone info
+	// Parking at Zone z
+	public void getParked(Zone z) {
+		if (z != null) {
 			this.setCurrentZone(z.getID());
-			
-			super.reachDestButNotLeave(); // Update the vehicle status
-			
-			// Decide the next step
-			if (this.getState() == Vehicle.OCCUPIED_TRIP) {
-				Request arrived_request = this.onBoardRequests.poll();
-				ContextCreator.getVehicleContext().removeOccupiedTaxiRequest(arrived_request);
-				this.passNum = this.passNum - arrived_request.getNumPeople(); // passenger arrived
-				this.recordPassengerDropoff(arrived_request);
-				SimulationEventJournal.record("dropoff", this.getID(), arrived_request, z.getID());
-				z.taxiServedRequest += 1;
-				z.taxiServedPassengers += arrived_request.getNumPeople();
-				// if pass need to take the bus to complete his or her trip
-				if(arrived_request.lenOfActivity() >= 2){
-					// generate a pass and add it to the corresponding zone
-					arrived_request.moveToNextActivity();
-					if (ContextCreator.bus_schedule.isValid(arrived_request.getBusRoute())) {
-						z.insertBusPass(arrived_request); // if bus can reach the destination
-					} else {
-						z.insertTaxiPass(arrived_request); // this is placed in case one would like to dynamically update bus schedules
-					}
-				} else {
-					arrived_request.arriveTIme = ContextCreator.getCurrentTick();
-					// Log the request information here
-					String formated_msg = ContextCreator.getCurrentTick() + "," + arrived_request.getID() + ","
-							+ arrived_request.getOriginZone() + "," + arrived_request.getDestZone() + ","
-							+ arrived_request.getNumPeople() + "," + arrived_request.generationTime + ","
-							+ arrived_request.matchedTime + "," + arrived_request.pickupTime + ","
-							+ arrived_request.arriveTIme + "," + this.getID() + "," + this.getVehicleClass() + "\r\n";
-					if (ContextCreator.agg_logger != null) {
-						try {
-							ContextCreator.agg_logger.request_logger.write(formated_msg);
-						} catch (IOException e) {
-							e.printStackTrace();
-						}
-					}
-				}
+		}
+		this.setCurrentParkingRoad(-1);
+		super.leaveNetwork();
+		this.setState(Vehicle.PARKING);
+	}
 
-				z.removeFutureSupply();
-				if (this.onBoardRequests.size() > 0) { // keep serving more passengers
-					// super.leaveNetwork();  // Leave network to drop-off passengers
-					if(this.getPlan().size()<2) {
-						this.addPlan(this.onBoardRequests.peek().getDestZone(), this.onBoardRequests.peek().getDestRoad(), ContextCreator.getNextTick());
-					}
-					this.setNextPlan();
-					ContextCreator.getZoneContext().get(this.getDestID()).addFutureSupply();
-					this.departure();
-				}
-				else if (this.startQueuedPickupTrip(true)) {
-					// The newly queued request becomes active after the current drop-off.
-				}
-				else { // charging or join the current zone
-					// Built-in charging trigger is bypassed when CHARGING is
-					// controlled by an external Control API.
-					if (this.goChargingIfNeeded(() -> z.hasEnoughTaxi(1))) {
-						// On the way to a charger.
-					}
-					else if (this.shouldWaitForExternalDispatchControl()) {
-						this.becomeAvailableForExternalControl(z);
-					}
-					else { 
-						// join the current zone
-						if(z.tryAddParkingVehicle()) { // Reserve parking
-							this.getParked(z);
-					    }
-		                else {
-							// Select a neighboring link and cruise to there
-							this.goCruising(z);
-						}
-						ContextCreator.getVehicleContext().addAvailableTaxi(this, z.getID());
-					}
-				}
-			}
-			else if(this.getState() == Vehicle.PICKUP_TRIP){
-				// super.leaveNetwork(); // Leave network to pickup passengers
-				// Assume no waiting time for picking up, modify this line if you want to count the waiting time
-				Request pickedup_request = this.toBoardRequests.poll();
-				ContextCreator.getVehicleContext().removePickupTaxiRequest(pickedup_request);
-				pickedup_request.pickupTime = ContextCreator.getCurrentTick();
-				SimulationEventJournal.record("pickup", this.getID(), pickedup_request,
-						pickedup_request.getOriginZone());
-				this.recordPassengerPickup(pickedup_request);
-				Zone pickupZone = ContextCreator.getZoneContext().get(pickedup_request.getOriginZone());
-				if (pickupZone != null) {
-					pickupZone.taxiPickedUpRequest += 1;
-					pickupZone.taxiPickedUpPassengers += pickedup_request.getNumPeople();
-				}
-				this.onBoardRequests.add(pickedup_request);
-				ContextCreator.getVehicleContext().registerOccupiedTaxiRequest(pickedup_request, this);
-
-				if(this.toBoardRequests.size() == 0) {
-					this.setState(Vehicle.OCCUPIED_TRIP);
-					Request nextDropoff = this.onBoardRequests.peek();
-					if (nextDropoff != null) {
-						this.addPlan(nextDropoff.getDestZone(),
-								nextDropoff.getDestRoad(),
-									ContextCreator.getNextTick());
-					}
-				}
-				if(this.getPlan().size()<2 && this.toBoardRequests.peek() != null) {
-					this.addPlan(this.toBoardRequests.peek().getOriginZone(), this.toBoardRequests.peek().getOriginRoad(), ContextCreator.getNextTick());
-				}
-				
-				this.setNextPlan();
-				this.departure();
-			}
-			else if (this.getState() == Vehicle.CRUISING_TRIP) {
-				// Built-in charging trigger is bypassed when CHARGING is
-				// controlled by an external Control API. Parking/cruising at
-				// the end of a sim-initiated cruise remains sim-controlled.
-				if (this.startQueuedPickupTrip(true)) {
-					// Continue with the queued assignment after the current cruise leg.
-				}
-				else if (this.goChargingIfNeeded(() -> z.hasEnoughTaxi(1))) {
-					ContextCreator.getVehicleContext().removeAvailableTaxi(this, z.getID());
-				}
-				else if (this.shouldWaitForExternalRepositioningControl()) {
-					this.becomeAvailableForExternalControl(z);
-				}
-				else {
-					if(this.cruisingTime_ <= GlobalVariables.SIMULATION_RH_MAX_CRUISING_TIME) {
-						if(z.tryAddParkingVehicle()) { // Reserve parking
-		                	this.cruisingTime_ = 0;
-		    				this.getParked(z);
-					    }
-		                else {
-		                	this.cruisingTime_ += ContextCreator.getCurrentTick() - this.getDepTime();
-		                	// Keep cruising
-		                	this.goCruising(z);
-		                }
-					}
-					else {
-						if (!this.goParking()) {
-							ContextCreator.logger.warn("Taxi " + this.getID()
-									+ " cannot reserve parking near zone " + z.getID() + "; continuing to cruise.");
-							this.goCruising(z);
-						}
-					}
-				}
-				
-			}
-			else if (this.getState() == Vehicle.INACCESSIBLE_RELOCATION_TRIP) {
-				SimulationEventJournal.record("relocationCompletion", this.getID(), null, z.getID());
-				z.removeFutureSupply();
-				if (this.hasReservedParkingAtDestination()) {
-					if (this.toBoardRequests.peek() != null) {
-						this.releaseParkingSpot(z);
-						this.startQueuedPickupTrip(true);
-					} else {
-						if (!this.completeReservedParking(z)) {
-							ContextCreator.logger.warn("Taxi " + this.getID()
-									+ " could not complete reserved parking at destination zone " + z.getID());
-							this.setCurrentParkingRoad(-1);
-							this.goCruising(z);
-						}
-					}
-					return;
-				}
-				if (this.startQueuedPickupTrip(true)) {
-					return;
-				}
-				// Built-in charging trigger is bypassed when CHARGING is
-				// controlled by an external Control API. Parking/cruising at
-				// the end of a sim-initiated relocation trip remains sim-controlled.
-				if (this.goChargingIfNeeded(() -> z.hasEnoughTaxi(5))) {
-					// On the way to a charger.
-				}
-				else if (this.shouldWaitForExternalRepositioningControl()) {
-					this.becomeAvailableForExternalControl(z);
-				}
-				else { // join the current zone
-					if(z.tryAddParkingVehicle()) { // Reserve parking
-	    				this.getParked(z);
-				    }
-	                else {
-	                	this.cruisingTime_ = 0;
-	                	this.goCruising(z); // Select a neighboring link and cruise to there
-	                }
-					ContextCreator.getVehicleContext().addAvailableTaxi(this, z.getID());
-				}
-			}
-			else {
-				ContextCreator.logger.error("Vehicle does not belong to any of given states!");
-			}
+	@Override
+	protected void onParkedOnRoad(Road road, int zoneID) {
+		if (ContextCreator.getZoneContext().get(zoneID) != null) {
+			this.setCurrentZone(zoneID);
 		}
 	}
 
-	public int getPassNum() {
-		return passNum;
+	public boolean releaseParkingSpot(Zone fallbackZone) {
+		if (this.getCurrentParkingRoad() == RESERVED_ZONE_PARKING) {
+			Zone reservedZone = ContextCreator.getZoneContext().get(this.getCurrentZone());
+			if (reservedZone == null) {
+				reservedZone = fallbackZone;
+			}
+			if (reservedZone != null) {
+				reservedZone.removeOneParkingVehicle();
+			}
+			this.setCurrentParkingRoad(-1);
+			return reservedZone != null;
+		} else if (this.releaseRoadParkingSpot()) {
+			return true;
+		} else if (fallbackZone != null) {
+			fallbackZone.removeOneParkingVehicle();
+			return true;
+		}
+		return false;
 	}
-	
+
+	// --- Charging and return to service ---
+
 	@Override
-	public double getMass() {
-		return mass + passNum * avgPersonMass_;
+	public ChargingVehicleBehavior charging() {
+		return Behaviors.taxiCharging;
 	}
-	
+
 	@Override
 	public void finishCharging(Integer chargerID, String chargerType) {
 		this.logCharging(chargerID, chargerType);
@@ -803,13 +822,15 @@ public class ElectricTaxi extends ElectricVehicle {
 			ContextCreator.getZoneContext().get(this.getDestID()).addFutureSupply();
 		}
 	}
-	
-	public int getCurrentZone() {
-		return this.currentZone;
-	}
-	
-	public void setCurrentZone(int currentZone) {
-		this.currentZone = currentZone;
+
+	// --- Cumulative service counts ---
+
+	private void recordPassengerMatch(Request request) {
+		if (request == null) {
+			return;
+		}
+		this.matchedRequests += 1;
+		this.matchedPassengers += request.getNumPeople();
 	}
 
 	private void recordPassengerPickup(Request request) {
@@ -820,14 +841,6 @@ public class ElectricTaxi extends ElectricVehicle {
 		this.pickupPassengers += request.getNumPeople();
 	}
 
-	private void recordPassengerMatch(Request request) {
-		if (request == null) {
-			return;
-		}
-		this.matchedRequests += 1;
-		this.matchedPassengers += request.getNumPeople();
-	}
-
 	private void recordPassengerDropoff(Request request) {
 		if (request == null) {
 			return;
@@ -835,31 +848,7 @@ public class ElectricTaxi extends ElectricVehicle {
 		this.dropoffRequests += 1;
 		this.dropoffPassengers += request.getNumPeople();
 	}
-	
-	/* Getters and setters for save/load support */
-	public int getCruisingTime() { return this.cruisingTime_; }
-	public void setCruisingTime(int v) { this.cruisingTime_ = v; }
-	public void setPassNum(int v) { this.passNum = v; }
-	public Queue<Request> getToBoardRequests() { return this.toBoardRequests; }
-	public Queue<Request> getOnBoardRequests() { return this.onBoardRequests; }
-	public void setToBoardRequests(Queue<Request> q) {
-		for (Request request : this.toBoardRequests) {
-			ContextCreator.getVehicleContext().removePickupTaxiRequest(request);
-		}
-		this.toBoardRequests = q == null ? new LinkedList<Request>() : q;
-		for (Request request : this.toBoardRequests) {
-			ContextCreator.getVehicleContext().registerPickupTaxiRequest(request, this);
-		}
-	}
-	public void setOnBoardRequests(Queue<Request> q) {
-		for (Request request : this.onBoardRequests) {
-			ContextCreator.getVehicleContext().removeOccupiedTaxiRequest(request);
-		}
-		this.onBoardRequests = q == null ? new LinkedList<Request>() : q;
-		for (Request request : this.onBoardRequests) {
-			ContextCreator.getVehicleContext().registerOccupiedTaxiRequest(request, this);
-		}
-	}
+
 	public int getMatchedRequests() { return this.matchedRequests; }
 	public void setMatchedRequests(int v) { this.matchedRequests = v; }
 	public int getMatchedPassengers() { return this.matchedPassengers; }
@@ -872,4 +861,32 @@ public class ElectricTaxi extends ElectricVehicle {
 	public void setDropoffRequests(int v) { this.dropoffRequests = v; }
 	public int getDropoffPassengers() { return this.dropoffPassengers; }
 	public void setDropoffPassengers(int v) { this.dropoffPassengers = v; }
+
+	// --- Restoring passenger queues and cruising state ---
+
+	public int getCruisingTime() { return this.cruisingTime_; }
+	public void setCruisingTime(int v) { this.cruisingTime_ = v; }
+	public void setPassNum(int v) { this.passNum = v; }
+	public Queue<Request> getToBoardRequests() { return this.toBoardRequests; }
+	public Queue<Request> getOnBoardRequests() { return this.onBoardRequests; }
+
+	public void setToBoardRequests(Queue<Request> q) {
+		for (Request request : this.toBoardRequests) {
+			ContextCreator.getVehicleContext().removePickupTaxiRequest(request);
+		}
+		this.toBoardRequests = q == null ? new LinkedList<Request>() : q;
+		for (Request request : this.toBoardRequests) {
+			ContextCreator.getVehicleContext().registerPickupTaxiRequest(request, this);
+		}
+	}
+
+	public void setOnBoardRequests(Queue<Request> q) {
+		for (Request request : this.onBoardRequests) {
+			ContextCreator.getVehicleContext().removeOccupiedTaxiRequest(request);
+		}
+		this.onBoardRequests = q == null ? new LinkedList<Request>() : q;
+		for (Request request : this.onBoardRequests) {
+			ContextCreator.getVehicleContext().registerOccupiedTaxiRequest(request, this);
+		}
+	}
 }

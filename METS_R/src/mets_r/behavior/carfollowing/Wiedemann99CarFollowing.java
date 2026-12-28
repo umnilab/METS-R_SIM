@@ -4,6 +4,7 @@ import mets_r.GlobalVariables;
 import mets_r.mobility.Vehicle;
 import mets_r.mobility.Vehicle.FollowingLeader;
 
+/** Tracks the acceleration and braking phases of following around the desired safety distance. */
 public final class Wiedemann99CarFollowing extends WiedemannCarFollowing {
 	@Override
 	public String name() {
@@ -90,11 +91,13 @@ public final class Wiedemann99CarFollowing extends WiedemannCarFollowing {
 				accelerationToSpeed(ego, safeSpeed, tau)));
 	}
 
+	/** CC0 gives the standstill gap in meters and CC1 the additional headway in seconds. */
 	private static double wiedemann99DesiredSafetyDistance(Vehicle ego) {
 		return Math.max(0.1, GlobalVariables.WIEDEMANN99_CC0
 				+ GlobalVariables.WIEDEMANN99_CC1 * Math.max(0.0, ego.currentSpeed()));
 	}
 
+	/** Interpolate the free acceleration parameters between standstill and 80 km/h. */
 	private double wiedemann99FreeAcceleration(Vehicle ego) {
 		double step = Math.max(GlobalVariables.SIMULATION_STEP_SIZE, 0.1);
 		if (ego.currentSpeed() >= ego.getDesiredSpeed()) {

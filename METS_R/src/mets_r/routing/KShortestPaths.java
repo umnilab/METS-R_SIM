@@ -15,36 +15,11 @@ import mets_r.facility.Node;
  * a few are ever searched, and lead those searches straight to the target.
  */
 final class KShortestPaths {
-	record Path(List<RoadEdge<Node>> edges, double cost) {
-	}
-
-	/** A way to leave a known path. Its cost is a lower bound until the arcs are known. */
-	private static final class Detour {
-		final int[] parent; // arcs of the path it leaves
-		final int position; // number of arcs shared with the parent
-		final double sharedCost;
-		final int[] banned; // arcs other paths already take from here
-		final int serial; // keeps the order of equal costs reproducible
-		double cost;
-		int[] arcs;
-
-		Detour(int[] parent, int position, double sharedCost, int[] banned, double cost, int serial) {
-			this.parent = parent;
-			this.position = position;
-			this.sharedCost = sharedCost;
-			this.banned = banned;
-			this.cost = cost;
-			this.serial = serial;
-		}
-
-		static int compare(Detour a, Detour b) {
-			int byCost = Double.compare(a.cost, b.cost);
-			return byCost != 0 ? byCost : Integer.compare(a.serial, b.serial);
-		}
-	}
+	// --- Private fields ---
 
 	private final IndexedRouting.Adjacency outgoing, incoming;
 	private final VertexHeap heap = new VertexHeap();
+
 	// Work arrays per vertex. A stamp marks the entries of the current search, so nothing needs clearing.
 	private int stamp;
 	private final int[] reached, closed, bounded;
@@ -55,6 +30,8 @@ final class KShortestPaths {
 	private double farthestBound;
 	private int boundStamp;
 	private Predicate<RoadEdge<Node>> hidden;
+
+	// --- Path enumeration ---
 
 	KShortestPaths(IndexedRouting.Adjacency outgoing, IndexedRouting.Adjacency incoming) {
 		this.outgoing = outgoing;
@@ -98,6 +75,8 @@ final class KShortestPaths {
 		return found;
 	}
 
+	// --- Backward search and lower bounds ---
+
 	/** Travel times to the target for every vertex up to the distance of the source. */
 	private boolean searchBackward() {
 		int mark = boundStamp = ++stamp;
@@ -132,6 +111,8 @@ final class KShortestPaths {
 	private double bound(int vertex) {
 		return bounded[vertex] == boundStamp ? toTarget[vertex] : farthestBound;
 	}
+
+	// --- Candidate detours and completion ---
 
 	/** The next path in line leaves one of the known paths, at or after the place where that path left its parent. */
 	private void addDetours(Detour path, PriorityQueue<Detour> open) {
@@ -197,6 +178,8 @@ final class KShortestPaths {
 		return true;
 	}
 
+	// --- Path construction and exclusions ---
+
 	private Path toPath(Detour detour) {
 		List<RoadEdge<Node>> edges = new ArrayList<RoadEdge<Node>>(detour.arcs.length);
 		for (int arc : detour.arcs) edges.add(outgoing.edges[arc]);
@@ -216,6 +199,36 @@ final class KShortestPaths {
 		int[] longer = Arrays.copyOf(arcs, arcs.length + 1);
 		longer[arcs.length] = arc;
 		return longer;
+	}
+
+	// --- Paths, detours and search heap ---
+
+	record Path(List<RoadEdge<Node>> edges, double cost) {
+	}
+
+	/** A way to leave a known path. Its cost is a lower bound until the arcs are known. */
+	private static final class Detour {
+		final int[] parent; // arcs of the path it leaves
+		final int position; // number of arcs shared with the parent
+		final double sharedCost;
+		final int[] banned; // arcs other paths already take from here
+		final int serial; // keeps the order of equal costs reproducible
+		double cost;
+		int[] arcs;
+
+		Detour(int[] parent, int position, double sharedCost, int[] banned, double cost, int serial) {
+			this.parent = parent;
+			this.position = position;
+			this.sharedCost = sharedCost;
+			this.banned = banned;
+			this.cost = cost;
+			this.serial = serial;
+		}
+
+		static int compare(Detour a, Detour b) {
+			int byCost = Double.compare(a.cost, b.cost);
+			return byCost != 0 ? byCost : Integer.compare(a.serial, b.serial);
+		}
 	}
 
 	/** Binary heap of vertices by key. A vertex may occur several times; its lowest key comes out first. */

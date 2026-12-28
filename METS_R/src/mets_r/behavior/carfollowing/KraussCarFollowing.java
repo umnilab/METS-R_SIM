@@ -5,6 +5,7 @@ import mets_r.behavior.CarFollowingBehavior;
 import mets_r.mobility.Vehicle;
 import mets_r.mobility.Vehicle.FollowingLeader;
 
+/** Bounds the next speed by braking distance, then applies a random reduction for driver imperfection. */
 public final class KraussCarFollowing implements CarFollowingBehavior {
 	@Override
 	public String name() {
@@ -47,6 +48,7 @@ public final class KraussCarFollowing implements CarFollowingBehavior {
 		return -kraussEmergencyDecelMagnitude(ego);
 	}
 
+	/** Keep the reaction horizon at least as long as one action step. */
 	public static double kraussHeadwayTime() {
 		double actionStep = Math.max(GlobalVariables.SIMULATION_STEP_SIZE,
 				FollowingMath.positiveOr(GlobalVariables.KRAUSS_ACTION_STEP_LENGTH, GlobalVariables.SIMULATION_STEP_SIZE));

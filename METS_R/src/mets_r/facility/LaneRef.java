@@ -18,6 +18,7 @@ public final class LaneRef {
         return lane == null ? null : lane.getReference();
     }
 
+    /** Resolve the current occupant of the slot, including any replacement installed at a tick boundary. */
     public Lane get() { return road.getLane(index); }
     public Road getRoad() { return road; }
     public int getIndex() { return index; }

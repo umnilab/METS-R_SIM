@@ -21,13 +21,16 @@ import mets_r.GlobalVariables;
  */
 @WebSocket
 public class Connection {
-	private int id;
-	private static int COUNTER = 0;
+	// --- Private fields ---
 
+	private static int COUNTER = 0;
+	private int id;
 	private volatile Session session;
 	private QueryMessageHandler queryHandler;
 	private StepMessageSender stepSender;
 	private AnswerMessageSender answerSender;
+
+	// --- WebSocket lifecycle ---
 
 	public Connection() {
 		this.id = ++Connection.COUNTER;
@@ -35,21 +38,6 @@ public class Connection {
 		this.stepSender = new StepMessageSender();
 		this.answerSender = new AnswerMessageSender();
 		ContextCreator.logger.info("Connection object created.");
-	}
-
-	@OnWebSocketClose
-	public void onClose(int statusCode, String reason) {
-		synchronized (Connection.class) {
-			if (ContextCreator.connection == this) ContextCreator.connection = null;
-			this.session = null;
-		}
-		ContextCreator.connectionChanged();
-		ContextCreator.logger.info(statusCode + ": " + reason);
-	}
-
-	@OnWebSocketError
-	public void onError(Throwable t) {
-		ContextCreator.logger.info(this.id + "-ERR " + t.getMessage());
 	}
 
 	@OnWebSocketOpen
@@ -67,6 +55,23 @@ public class Connection {
 		ContextCreator.connectionChanged();
 		ContextCreator.logger.info("Connected to " + session.getRemoteSocketAddress());
 	}
+
+	@OnWebSocketClose
+	public void onClose(int statusCode, String reason) {
+		synchronized (Connection.class) {
+			if (ContextCreator.connection == this) ContextCreator.connection = null;
+			this.session = null;
+		}
+		ContextCreator.connectionChanged();
+		ContextCreator.logger.info(statusCode + ": " + reason);
+	}
+
+	@OnWebSocketError
+	public void onError(Throwable t) {
+		ContextCreator.logger.info(this.id + "-ERR " + t.getMessage());
+	}
+
+	// --- Message dispatch ---
 
 	@OnWebSocketMessage
 	public void onMessage(String message) {
@@ -128,6 +133,17 @@ public class Connection {
 		}
 	}
 
+	private String[] resolveTarget(String requestedType) {
+		if ("step".equals(requestedType)) return new String[] { "STEP", "step" };
+		if (ContextCreator.controlHandler.supports(requestedType)) {
+			return new String[] { "CTRL", requestedType };
+		}
+		if (this.queryHandler.supports(requestedType)) {
+			return new String[] { "QUERY", requestedType };
+		}
+		return null;
+	}
+
 	// Only the WebSocket thread needs to cross into the scheduler. Build the
 	// entire response at a stable tick and do socket I/O after releasing it.
 	private String handleQuery(String operation, JSONObject request) throws Exception {
@@ -153,16 +169,7 @@ public class Connection {
 		};
 	}
 
-	private String[] resolveTarget(String requestedType) {
-		if ("step".equals(requestedType)) return new String[] { "STEP", "step" };
-		if (ContextCreator.controlHandler.supports(requestedType)) {
-			return new String[] { "CTRL", requestedType };
-		}
-		if (this.queryHandler.supports(requestedType)) {
-			return new String[] { "QUERY", requestedType };
-		}
-		return null;
-	}
+	// --- Replies and step acknowledgements ---
 
 	private void sendHandlerResponse(String category, String operation, String answer)
 			throws IOException {
@@ -208,6 +215,16 @@ public class Connection {
 		}
 	}
 
+	// --- Simulation notifications ---
+
+	public void sendReadyMessage() {
+		try {
+			answerSender.sendReadyMessage(session);
+		} catch (IOException e) {
+			e.printStackTrace();
+		}
+	}
+
 	public void sendStepMessage(int tick) {
 		try {
 			sendStepPayload(tick);
@@ -218,14 +235,6 @@ public class Connection {
 
 	private void sendStepPayload(int tick) throws IOException {
 		stepSender.sendMessage(session, tick);
-	}
-
-	public void sendReadyMessage() {
-		try {
-			answerSender.sendReadyMessage(session);
-		} catch (IOException e) {
-			e.printStackTrace();
-		}
 	}
 
 	public void sendStopMessage() {

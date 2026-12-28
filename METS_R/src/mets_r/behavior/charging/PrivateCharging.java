@@ -36,18 +36,19 @@ public final class PrivateCharging implements ChargingVehicleBehavior {
 		return ev.getRandom().nextDouble() < shareOfL2 ? ChargingStation.L2 : ChargingStation.L3;
 	}
 
-	/** Hours. Zero if no station has this type of charger. */
-	private static double expectedWait(ElectricVehicle ev, int chargerType) {
-		ChargingStation station = cheapestThenNearest(ev, chargerType);
-		if (station == null) return 0.0;
-		return Math.max(0.0, chargerType == ChargingStation.L2 ? station.waitingTimeL2() : station.waitingTimeL3());
-	}
-
+	/** Prefer the selected charger type and allow L2 as a fallback for a fast charging request. */
 	@Override
 	public ChargingStation selectStation(ElectricVehicle ev, int chargerType) {
 		ChargingStation station = cheapestThenNearest(ev, chargerType);
 		return station == null && chargerType == ChargingStation.L3
 				? cheapestThenNearest(ev, ChargingStation.L2) : station;
+	}
+
+	/** Hours. Zero if no station has this type of charger. */
+	private static double expectedWait(ElectricVehicle ev, int chargerType) {
+		ChargingStation station = cheapestThenNearest(ev, chargerType);
+		if (station == null) return 0.0;
+		return Math.max(0.0, chargerType == ChargingStation.L2 ? station.waitingTimeL2() : station.waitingTimeL3());
 	}
 
 	private static ChargingStation cheapestThenNearest(ElectricVehicle ev, int chargerType) {

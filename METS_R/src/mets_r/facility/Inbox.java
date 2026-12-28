@@ -11,7 +11,7 @@ final class Inbox {
 	private Inbox() {
 	}
 
-	/** The returned batch is for iteration only. Poll directly since queue size can be linear. */
+	/** Iterate the returned batch without modifying it. Empty and single-item batches are immutable. */
 	static <T> List<T> drain(Queue<T> queue, ToIntFunction<? super T> id) {
 		T first = queue.poll();
 		if (first == null) return List.of();

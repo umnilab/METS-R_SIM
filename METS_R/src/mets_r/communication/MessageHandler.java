@@ -5,6 +5,7 @@ import java.util.Map;
 
 import org.json.simple.JSONObject;
 
+/** Maps controller message types to handlers that build response records. */
 public abstract class MessageHandler {
 	// Map to associate message types with their corresponding handler methods
     protected final Map<String, CustomizableHandler> messageHandlers = new HashMap<>();;

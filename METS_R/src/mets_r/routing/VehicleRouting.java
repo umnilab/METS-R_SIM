@@ -27,14 +27,22 @@ import mets_r.facility.Node;
 import mets_r.facility.Road;
 import mets_r.facility.RoadContext;
 
+/** Chooses routes over the current graph, respecting lane permissions and vehicle access categories. */
 public class VehicleRouting {
-	private final Graph<Node, RoadEdge<Node>> network;
+	// --- Constants and shared graph state ---
+
+	private static final int MAX_DETERMINISTIC_ROUTE_CACHE_ENTRIES = 65536;
+
 	// Topology, weights and caches share a lock across routing generations.
 	private static final ReentrantReadWriteLock SHARED_GRAPH_LOCK = new ReentrantReadWriteLock();
 	private static final AtomicLong SHARED_GRAPH_VERSION = new AtomicLong();
+
+	// --- Private fields ---
+
+	private final Graph<Node, RoadEdge<Node>> network;
+
 	// Guarded by SHARED_GRAPH_LOCK. Weight-only edits do not affect access masks.
 	private static long topologyVersion;
-	private static final int MAX_DETERMINISTIC_ROUTE_CACHE_ENTRIES = 65536;
 	private final Object deterministicRouteCacheLock = new Object();
 	private volatile DeterministicRouteCache deterministicRouteCache =
 			new DeterministicRouteCache(Long.MIN_VALUE, Long.MIN_VALUE);
@@ -43,15 +51,76 @@ public class VehicleRouting {
 			Boolean.parseBoolean(System.getProperty("metsr.indexedRouting", "true"));
 	private volatile IndexedRouting indexedRouting;
 
-	/** One mask per existing edge, rebuilt only when access changes (not every route). */
-	private static final class AccessGraphSnapshot {
-		final long epoch;
-		final long topology = topologyVersion;
-		final Map<RoadEdge<Node>, Integer> masks = new IdentityHashMap<>();
-		final Map<RoadEdge<Node>, Integer> exitMasks = new IdentityHashMap<>();
-		AccessGraphSnapshot(long epoch) { this.epoch = epoch; }
-		boolean matches(long accessEpoch) { return epoch == accessEpoch && topology == topologyVersion; }
+	// --- Route queries and path choice ---
+
+	public VehicleRouting(SimWeightedGraph<Node, RoadEdge<Node>> roadNetwork) {
+		this.network = roadNetwork.routingView();
 	}
+
+	/** The random generator is null when the route only serves to estimate a travel time. */
+	List<Road> computeRoute(Road currentRoad, Road destRoad, Node currNode, Node destNode,
+			Random rand, int category, boolean allowRestrictedOriginExit) {
+		SHARED_GRAPH_LOCK.readLock().lock();
+		try {
+			if (rand != null && Behaviors.routeChoice.paths() > 1) {
+				return choosePath(currentRoad, destRoad, currNode, destNode, rand, category, allowRestrictedOriginExit);
+			}
+			// An unrestricted optimum is still the optimum when every movement is legal.
+			// Most trips do not touch a controlled lane, so preserve their ordinary cached
+			// Dijkstra path and only pay for the filtered view on an affected route.
+			if (category != 0 && LaneAccessControl.hasRestrictions()) {
+				List<Road> unrestricted = shortestPath(currentRoad, destRoad, currNode, destNode, 0, false);
+				if (unrestricted == null || RouteContext.isRouteAccessible(unrestricted, category, allowRestrictedOriginExit)) return unrestricted;
+			}
+			return shortestPath(currentRoad, destRoad, currNode, destNode, category, allowRestrictedOriginExit);
+		} finally {
+			SHARED_GRAPH_LOCK.readLock().unlock();
+		}
+	}
+
+	public List<List<Road>> computeKRoute(int K, Road currentRoad, Road destRoad, Node currNode,
+			Node destNode, int category, boolean allowRestrictedOriginExit) {
+		SHARED_GRAPH_LOCK.readLock().lock();
+		try {
+			List<List<Road>> routes = new ArrayList<List<Road>>();
+			for (KShortestPaths.Path path : routingIndex().findPaths(currNode, destNode, K,
+					hiddenEdges(category, currentRoad, allowRestrictedOriginExit))) {
+				routes.add(roadsAlong(currentRoad, path, destRoad));
+			}
+			return routes;
+		} finally {
+			SHARED_GRAPH_LOCK.readLock().unlock();
+		}
+	}
+
+	private List<Road> choosePath(Road currentRoad, Road destRoad, Node currNode, Node destNode,
+			Random rand, int category, boolean allowRestrictedOriginExit) {
+		List<KShortestPaths.Path> paths = routingIndex().findPaths(currNode, destNode, Behaviors.routeChoice.paths(),
+				hiddenEdges(category, currentRoad, allowRestrictedOriginExit));
+		if (paths.isEmpty()) return null;
+		double[] travelTimes = paths.stream().mapToDouble(KShortestPaths.Path::cost).toArray();
+		return roadsAlong(currentRoad, paths.get(Behaviors.routeChoice.choose(travelTimes, rand)), destRoad);
+	}
+
+	private List<Road> shortestPath(Road currentRoad, Road destRoad, Node currNode, Node destNode,
+			int category, boolean allowRestrictedOriginExit) {
+		CachedShortestPath path = getOrComputeDeterministicPath(currNode, destNode, category, currentRoad, allowRestrictedOriginExit);
+		return path == null || path.intermediateRoadIDs == null ? null
+				: materializeCachedPath(currentRoad, destRoad, path.intermediateRoadIDs);
+	}
+
+	private static List<Road> roadsAlong(Road currentRoad, KShortestPaths.Path path, Road destRoad) {
+		List<Road> route = new ArrayList<Road>();
+		route.add(currentRoad);
+		for (RoadEdge<Node> edge : path.edges()) {
+			int roadID = ContextCreator.getCityContext().getRoadIDFromEdge(edge);
+			if (roadID >= 0) route.add(ContextCreator.getRoadContext().get(roadID));
+		}
+		route.add(destRoad);
+		return route;
+	}
+
+	// --- Access masks and filtered edges ---
 
 	public static int roadAccessMask(Road road) {
 		if (road == null) return 0;
@@ -89,6 +158,19 @@ public class VehicleRouting {
 		return mask;
 	}
 
+	/** Tells which edges the category must not use, or null if it may use all. */
+	private Predicate<RoadEdge<Node>> hiddenEdges(int category, Road origin, boolean allowRestrictedOriginExit) {
+		if (category == 0 || !LaneAccessControl.hasRestrictions()) return null;
+		AccessGraphSnapshot snapshot = accessSnapshot();
+		Node originExit = origin == null || !RouteContext.permitsRestrictedOriginExit(origin, category, allowRestrictedOriginExit)
+				? null : origin.getDownStreamNode();
+		return edge -> {
+			Integer mask = network.getEdgeSource(edge) == originExit ? snapshot.exitMasks.get(edge) : null;
+			if (mask == null) mask = snapshot.masks.get(edge);
+			return mask == null || (mask.intValue() & category) == 0;
+		};
+	}
+
 	private AccessGraphSnapshot accessSnapshot() {
 		long epoch = LaneAccessControl.getEpoch();
 		AccessGraphSnapshot snapshot = this.accessGraphSnapshot;
@@ -119,178 +201,18 @@ public class VehicleRouting {
 		}
 	}
 
-	/** Tells which edges the category must not use, or null if it may use all. */
-	private Predicate<RoadEdge<Node>> hiddenEdges(int category, Road origin, boolean allowRestrictedOriginExit) {
-		if (category == 0 || !LaneAccessControl.hasRestrictions()) return null;
-		AccessGraphSnapshot snapshot = accessSnapshot();
-		Node originExit = origin == null || !RouteContext.permitsRestrictedOriginExit(origin, category, allowRestrictedOriginExit)
-				? null : origin.getDownStreamNode();
-		return edge -> {
-			Integer mask = network.getEdgeSource(edge) == originExit ? snapshot.exitMasks.get(edge) : null;
-			if (mask == null) mask = snapshot.masks.get(edge);
-			return mask == null || (mask.intValue() & category) == 0;
-		};
+	/** One mask per existing edge, rebuilt only when access changes (not every route). */
+	private static final class AccessGraphSnapshot {
+		final long epoch;
+		final long topology = topologyVersion;
+		final Map<RoadEdge<Node>, Integer> masks = new IdentityHashMap<>();
+		final Map<RoadEdge<Node>, Integer> exitMasks = new IdentityHashMap<>();
+		AccessGraphSnapshot(long epoch) { this.epoch = epoch; }
+		boolean matches(long accessEpoch) { return epoch == accessEpoch && topology == topologyVersion; }
 	}
 
-	public VehicleRouting(SimWeightedGraph<Node, RoadEdge<Node>> roadNetwork) {
-		this.network = roadNetwork.routingView();
-	}
-
-	public void setEdgeWeight(Node node1, Node node2, double weight) {
-//		ContextCreator.logger.info("Node 1" + node1.getID() + " Node 2" + node2.getID() + " Weight " + weight); 
-		if (node1 == null || node2 == null || !Double.isFinite(weight)) return;
-		SHARED_GRAPH_LOCK.writeLock().lock();
-		try {
-			RoadEdge<Node> edge = network.getEdge(node1, node2);
-			if (edge != null) setSharedEdgeWeightLocked(edge, weight);
-		} finally {
-			SHARED_GRAPH_LOCK.writeLock().unlock();
-		}
-	}
-
-	static boolean setSharedEdgeWeight(RoadEdge<Node> edge, double weight) {
-		if (edge == null || !Double.isFinite(weight)) return false;
-		SHARED_GRAPH_LOCK.writeLock().lock();
-		try {
-			return setSharedEdgeWeightLocked(edge, weight);
-		} finally {
-			SHARED_GRAPH_LOCK.writeLock().unlock();
-		}
-	}
-
-	static int setSharedEdgeWeights(Map<RoadEdge<Node>, Double> updates) {
-		if (updates == null || updates.isEmpty()) return 0;
-		SHARED_GRAPH_LOCK.writeLock().lock();
-		try {
-			int applied = 0;
-			for (Map.Entry<RoadEdge<Node>, Double> update : updates.entrySet()) {
-				RoadEdge<Node> edge = update.getKey();
-				Double weight = update.getValue();
-				if (edge == null || weight == null || !Double.isFinite(weight.doubleValue())) {
-					continue;
-				}
-				double normalizedWeight = Math.max(1.0e-3, weight.doubleValue());
-				if (sameWeight(edge.getWeight(), normalizedWeight)) continue;
-				edge.setWeight(normalizedWeight);
-				applied++;
-			}
-			if (applied > 0) SHARED_GRAPH_VERSION.incrementAndGet();
-			return applied;
-		} finally {
-			SHARED_GRAPH_LOCK.writeLock().unlock();
-		}
-	}
-
-	private static boolean setSharedEdgeWeightLocked(RoadEdge<Node> edge, double weight) {
-		double normalizedWeight = Math.max(1.0e-3, weight);
-		if (sameWeight(edge.getWeight(), normalizedWeight)) return false;
-		edge.setWeight(normalizedWeight);
-		SHARED_GRAPH_VERSION.incrementAndGet();
-		return true;
-	}
-
-	private static boolean sameWeight(double currentWeight, double requestedWeight) {
-		return Double.doubleToLongBits(currentWeight)
-				== Double.doubleToLongBits(requestedWeight);
-	}
-
-	static long getSharedGraphVersion() {
-		return SHARED_GRAPH_VERSION.get();
-	}
-
-	static void updateTopology(Runnable change) {
-		SHARED_GRAPH_LOCK.writeLock().lock();
-		try {
-			change.run();
-		} finally {
-			// A failed edit may also have changed part of the graph.
-			topologyVersion++;
-			SHARED_GRAPH_VERSION.incrementAndGet();
-			SHARED_GRAPH_LOCK.writeLock().unlock();
-		}
-	}
-
-	static <T> T withSharedGraphReadLock(Supplier<T> action) {
-		SHARED_GRAPH_LOCK.readLock().lock();
-		try {
-			return action.get();
-		} finally {
-			SHARED_GRAPH_LOCK.readLock().unlock();
-		}
-	}
-
-	/** Apply a connector's measured mean to its existing turn edge. */
-	public void setConnectorWeight(ConnectorRoad connector) {
-		if (connector == null) return;
-		Node sourceNode = connector.getSourceRoad().getDownStreamNode();
-		Node targetNode = connector.getTargetRoad().getUpStreamNode();
-		if (sourceNode == null || targetNode == null) return;
-		setEdgeWeight(sourceNode, targetNode,
-				Math.max(1.0e-3, connector.getTravelTime()));
-	}
-
-	public List<List<Road>> computeKRoute(int K, Road currentRoad, Road destRoad, Node currNode,
-			Node destNode, int category, boolean allowRestrictedOriginExit) {
-		SHARED_GRAPH_LOCK.readLock().lock();
-		try {
-			List<List<Road>> routes = new ArrayList<List<Road>>();
-			for (KShortestPaths.Path path : routingIndex().findPaths(currNode, destNode, K,
-					hiddenEdges(category, currentRoad, allowRestrictedOriginExit))) {
-				routes.add(roadsAlong(currentRoad, path, destRoad));
-			}
-			return routes;
-		} finally {
-			SHARED_GRAPH_LOCK.readLock().unlock();
-		}
-	}
-
-	private static List<Road> roadsAlong(Road currentRoad, KShortestPaths.Path path, Road destRoad) {
-		List<Road> route = new ArrayList<Road>();
-		route.add(currentRoad);
-		for (RoadEdge<Node> edge : path.edges()) {
-			int roadID = ContextCreator.getCityContext().getRoadIDFromEdge(edge);
-			if (roadID >= 0) route.add(ContextCreator.getRoadContext().get(roadID));
-		}
-		route.add(destRoad);
-		return route;
-	}
-
-	/** The random generator is null when the route only serves to estimate a travel time. */
-	List<Road> computeRoute(Road currentRoad, Road destRoad, Node currNode, Node destNode,
-			Random rand, int category, boolean allowRestrictedOriginExit) {
-		SHARED_GRAPH_LOCK.readLock().lock();
-		try {
-			if (rand != null && Behaviors.routeChoice.paths() > 1) {
-				return choosePath(currentRoad, destRoad, currNode, destNode, rand, category, allowRestrictedOriginExit);
-			}
-			// An unrestricted optimum is still the optimum when every movement is legal.
-			// Most trips do not touch a controlled lane, so preserve their ordinary cached
-			// Dijkstra path and only pay for the filtered view on an affected route.
-			if (category != 0 && LaneAccessControl.hasRestrictions()) {
-				List<Road> unrestricted = shortestPath(currentRoad, destRoad, currNode, destNode, 0, false);
-				if (unrestricted == null || RouteContext.isRouteAccessible(unrestricted, category, allowRestrictedOriginExit)) return unrestricted;
-			}
-			return shortestPath(currentRoad, destRoad, currNode, destNode, category, allowRestrictedOriginExit);
-		} finally {
-			SHARED_GRAPH_LOCK.readLock().unlock();
-		}
-	}
-
-	private List<Road> choosePath(Road currentRoad, Road destRoad, Node currNode, Node destNode,
-			Random rand, int category, boolean allowRestrictedOriginExit) {
-		List<KShortestPaths.Path> paths = routingIndex().findPaths(currNode, destNode, Behaviors.routeChoice.paths(),
-				hiddenEdges(category, currentRoad, allowRestrictedOriginExit));
-		if (paths.isEmpty()) return null;
-		double[] travelTimes = paths.stream().mapToDouble(KShortestPaths.Path::cost).toArray();
-		return roadsAlong(currentRoad, paths.get(Behaviors.routeChoice.choose(travelTimes, rand)), destRoad);
-	}
-
-	private List<Road> shortestPath(Road currentRoad, Road destRoad, Node currNode, Node destNode,
-			int category, boolean allowRestrictedOriginExit) {
-		CachedShortestPath path = getOrComputeDeterministicPath(currNode, destNode, category, currentRoad, allowRestrictedOriginExit);
-		return path == null || path.intermediateRoadIDs == null ? null
-				: materializeCachedPath(currentRoad, destRoad, path.intermediateRoadIDs);
-	}
+	// --- Shortest-path lookup and caching ---
+	// Weight changes invalidate path results. The adjacency index can survive until the topology changes.
 
 	private CachedShortestPath getOrComputeDeterministicPath(Node currNode, Node destNode, int category,
 			Road origin, boolean allowRestrictedOriginExit) {
@@ -393,6 +315,103 @@ public class VehicleRouting {
 		return roadPath;
 	}
 
+	// --- Graph updates, versions and locking ---
+
+	public void setEdgeWeight(Node node1, Node node2, double weight) {
+//		ContextCreator.logger.info("Node 1" + node1.getID() + " Node 2" + node2.getID() + " Weight " + weight);
+		if (node1 == null || node2 == null || !Double.isFinite(weight)) return;
+		SHARED_GRAPH_LOCK.writeLock().lock();
+		try {
+			RoadEdge<Node> edge = network.getEdge(node1, node2);
+			if (edge != null) setSharedEdgeWeightLocked(edge, weight);
+		} finally {
+			SHARED_GRAPH_LOCK.writeLock().unlock();
+		}
+	}
+
+	/** Apply a connector's measured mean to its existing turn edge. */
+	public void setConnectorWeight(ConnectorRoad connector) {
+		if (connector == null) return;
+		Node sourceNode = connector.getSourceRoad().getDownStreamNode();
+		Node targetNode = connector.getTargetRoad().getUpStreamNode();
+		if (sourceNode == null || targetNode == null) return;
+		setEdgeWeight(sourceNode, targetNode,
+				Math.max(1.0e-3, connector.getTravelTime()));
+	}
+
+	static boolean setSharedEdgeWeight(RoadEdge<Node> edge, double weight) {
+		if (edge == null || !Double.isFinite(weight)) return false;
+		SHARED_GRAPH_LOCK.writeLock().lock();
+		try {
+			return setSharedEdgeWeightLocked(edge, weight);
+		} finally {
+			SHARED_GRAPH_LOCK.writeLock().unlock();
+		}
+	}
+
+	static int setSharedEdgeWeights(Map<RoadEdge<Node>, Double> updates) {
+		if (updates == null || updates.isEmpty()) return 0;
+		SHARED_GRAPH_LOCK.writeLock().lock();
+		try {
+			int applied = 0;
+			for (Map.Entry<RoadEdge<Node>, Double> update : updates.entrySet()) {
+				RoadEdge<Node> edge = update.getKey();
+				Double weight = update.getValue();
+				if (edge == null || weight == null || !Double.isFinite(weight.doubleValue())) {
+					continue;
+				}
+				double normalizedWeight = Math.max(1.0e-3, weight.doubleValue());
+				if (sameWeight(edge.getWeight(), normalizedWeight)) continue;
+				edge.setWeight(normalizedWeight);
+				applied++;
+			}
+			if (applied > 0) SHARED_GRAPH_VERSION.incrementAndGet();
+			return applied;
+		} finally {
+			SHARED_GRAPH_LOCK.writeLock().unlock();
+		}
+	}
+
+	private static boolean setSharedEdgeWeightLocked(RoadEdge<Node> edge, double weight) {
+		double normalizedWeight = Math.max(1.0e-3, weight);
+		if (sameWeight(edge.getWeight(), normalizedWeight)) return false;
+		edge.setWeight(normalizedWeight);
+		SHARED_GRAPH_VERSION.incrementAndGet();
+		return true;
+	}
+
+	private static boolean sameWeight(double currentWeight, double requestedWeight) {
+		return Double.doubleToLongBits(currentWeight)
+				== Double.doubleToLongBits(requestedWeight);
+	}
+
+	static long getSharedGraphVersion() {
+		return SHARED_GRAPH_VERSION.get();
+	}
+
+	static void updateTopology(Runnable change) {
+		SHARED_GRAPH_LOCK.writeLock().lock();
+		try {
+			change.run();
+		} finally {
+			// A failed edit may also have changed part of the graph.
+			topologyVersion++;
+			SHARED_GRAPH_VERSION.incrementAndGet();
+			SHARED_GRAPH_LOCK.writeLock().unlock();
+		}
+	}
+
+	static <T> T withSharedGraphReadLock(Supplier<T> action) {
+		SHARED_GRAPH_LOCK.readLock().lock();
+		try {
+			return action.get();
+		} finally {
+			SHARED_GRAPH_LOCK.readLock().unlock();
+		}
+	}
+
+	// --- Cache entries and keys ---
+
 	private static final class DeterministicRouteCache {
 		final long graphVersion;
 		final long accessEpoch;
@@ -457,5 +476,4 @@ public class VehicleRouting {
 			return new CachedShortestPath(null);
 		}
 	}
-
 }

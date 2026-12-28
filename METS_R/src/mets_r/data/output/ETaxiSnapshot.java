@@ -1,36 +1,30 @@
 package mets_r.data.output;
 
-
-
-/**
- * This class is the simple data object for capturing the state of an
- * electric vehicle at a particular point in time.
- * 
- * This object is immutable and composed of simple data variables. It should be
- * trivial to serialize and reconstruct this object. All values are available
- * directly as public members and through "get" methods.
- **/
-
+/** Taxi movement, energy and passenger service counts captured at one tick. */
 public class ETaxiSnapshot {
-	final public int id;
-	final public double prev_x; // The X-axis (longitude) position of the vehicle in the previous epoch 
-	final public double prev_y; // The Y-axis (latitude) position of the vehicle in the previous epoch 
-	final public double x;
-	final public double y;
-	final public double bearing;
-	final public double speed;
-	final public int origin_id;
-	final public int dest_id;
-	final public double batteryLevel;
-	final public double totalConsumption;
-	final public int roadID;
-	final public int vehicleClass;
-	final public int matchedRequests;
-	final public int matchedPassengers;
-	final public int pickupRequests;
-	final public int pickupPassengers;
-	final public int dropoffRequests;
-	final public int dropoffPassengers;
+	// --- Public fields ---
+
+	public final int id;
+	public final double prev_x; // The X-axis (longitude) position of the vehicle in the previous epoch
+	public final double prev_y; // The Y-axis (latitude) position of the vehicle in the previous epoch
+	public final double x;
+	public final double y;
+	public final double bearing;
+	public final double speed;
+	public final int origin_id;
+	public final int dest_id;
+	public final double batteryLevel;
+	public final double totalConsumption;
+	public final int roadID;
+	public final int vehicleClass;
+
+	// Requests and passengers are counted separately for shared trips.
+	public final int matchedRequests;
+	public final int matchedPassengers;
+	public final int pickupRequests;
+	public final int pickupPassengers;
+	public final int dropoffRequests;
+	public final int dropoffPassengers;
 
 	public ETaxiSnapshot(int id, double prev_x, double prev_y, double x, double y, double bearing, double speed, int origin_id, int dest_id,
 			int nearlyArrived, int vehicleClass, double batteryLevel, double energyConsumption, int roadID,
@@ -79,9 +73,29 @@ public class ETaxiSnapshot {
 		this.dropoffPassengers = dropoffPassengers;
 	}
 
+	// --- Identity, road and trip endpoints ---
+
 	public int getId() {
 		return this.id;
 	}
+
+	public int getVehicleClass() {
+		return this.vehicleClass;
+	}
+
+	public int getRoadID() {
+		return this.roadID;
+	}
+
+	public int getOriginID() {
+		return this.origin_id;
+	}
+
+	public int getDestID() {
+		return this.dest_id;
+	}
+
+	// --- Position, speed and energy ---
 
 	public double getPrevX() {
 		return this.prev_x;
@@ -98,7 +112,7 @@ public class ETaxiSnapshot {
 	public double getY() {
 		return this.y;
 	}
-	
+
 	public double getBearing() {
 		return this.bearing;
 	}
@@ -107,29 +121,15 @@ public class ETaxiSnapshot {
 		return this.speed;
 	}
 
-	public int getOriginID() {
-		return this.origin_id;
-	}
-
-	public int getDestID() {
-		return this.dest_id;
+	public double getBatteryLevel() {
+		return this.batteryLevel;
 	}
 
 	public double getTotalEnergyConsumption() {
 		return this.totalConsumption;
 	}
 
-	public double getBatteryLevel() {
-		return this.batteryLevel;
-	}
-
-	public int getRoadID() {
-		return this.roadID;
-	}
-
-	public int getVehicleClass() {
-		return this.vehicleClass;
-	}
+	// --- Service totals ---
 
 	public int getMatchedRequests() {
 		return this.matchedRequests;

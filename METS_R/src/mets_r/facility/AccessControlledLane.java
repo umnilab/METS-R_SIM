@@ -7,6 +7,19 @@ import java.util.List;
 
 /** A physical lane whose admission permissions change at configured simulation ticks. */
 public final class AccessControlledLane extends Lane {
+    private int defaultAllowedMask = LaneAccessControl.ALL;
+    private List<Rule> rules = Collections.emptyList();
+    private volatile int allowedMask = LaneAccessControl.ALL;
+
+    AccessControlledLane(Lane source) { super(source); }
+
+    public int getDefaultAllowedMask() { return this.defaultAllowedMask; }
+    public List<Rule> getRules() { return this.rules; }
+    @Override public int getAllowedAccessMask() { return this.allowedMask; }
+    @Override public boolean isAccessAllowed(int category) { return (this.allowedMask & category) != 0; }
+
+    // --- Policy installation ---
+
     /** Half-open interval [beginTick, endTick); times are simulation ticks, not wall-clock time. */
     public static final class Rule {
         public final int beginTick;
@@ -23,17 +36,6 @@ public final class AccessControlledLane extends Lane {
             this.allowedMask = allowedMask;
         }
     }
-
-    private int defaultAllowedMask = LaneAccessControl.ALL;
-    private List<Rule> rules = Collections.emptyList();
-    private volatile int allowedMask = LaneAccessControl.ALL;
-
-    AccessControlledLane(Lane source) { super(source); }
-
-    public int getDefaultAllowedMask() { return this.defaultAllowedMask; }
-    public List<Rule> getRules() { return this.rules; }
-    @Override public int getAllowedAccessMask() { return this.allowedMask; }
-    @Override public boolean isAccessAllowed(int category) { return (this.allowedMask & category) != 0; }
 
     static List<Rule> validatedRules(int defaultMask, List<Rule> input) {
         LaneAccessControl.validateMask(defaultMask);
@@ -59,21 +61,12 @@ public final class AccessControlledLane extends Lane {
         updateAtTick(tick);
     }
 
+    // --- Permission checks by tick ---
+
     boolean hasRestrictions() {
         if (this.defaultAllowedMask != LaneAccessControl.ALL) return true;
         for (Rule rule : this.rules) if (rule.allowedMask != LaneAccessControl.ALL) return true;
         return false;
-    }
-
-    /** Binary search is used only at configuration/boundary/queue events, never for ordinary admission. */
-    private int intervalAtOrAfter(int tick) {
-        int low = 0, high = this.rules.size();
-        while (low < high) {
-            int mid = (low + high) >>> 1;
-            if (this.rules.get(mid).endTick <= tick) low = mid + 1;
-            else high = mid;
-        }
-        return low;
     }
 
     boolean updateAtTick(int tick) {
@@ -114,5 +107,16 @@ public final class AccessControlledLane extends Lane {
             index++;
         }
         return (this.defaultAllowedMask & category) != 0 ? candidate : Integer.MAX_VALUE;
+    }
+
+    /** Locate the first interval that has not ended at the requested tick. */
+    private int intervalAtOrAfter(int tick) {
+        int low = 0, high = this.rules.size();
+        while (low < high) {
+            int mid = (low + high) >>> 1;
+            if (this.rules.get(mid).endTick <= tick) low = mid + 1;
+            else high = mid;
+        }
+        return low;
     }
 }

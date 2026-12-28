@@ -15,6 +15,7 @@ public final class LogitPassenger implements PassengerBehavior {
 		return "LOGIT";
 	}
 
+	/** Convert the travel times to minutes and taxi distance to miles for the fare calculation. */
 	@Override
 	public double busShare(double taxiTime, double taxiDistance, double busTime, double busDistance) {
 		if (!isFinitePositive(taxiTime) || !isFinitePositive(busTime)

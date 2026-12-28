@@ -16,6 +16,8 @@ import mets_r.mobility.VehicleContext;
 
 /** Checks live references before the control API removes a facility at a tick boundary. */
 final class FacilityReferences {
+	// --- Vehicle positions and planned visits ---
+
 	private FacilityReferences() {
 	}
 
@@ -31,13 +33,6 @@ final class FacilityReferences {
 				|| plansVisitZone(v, id));
 	}
 
-	private static boolean plansVisitZone(Vehicle vehicle, int id) {
-		for (Plan plan : vehicle.getPlan()) {
-			if (plan.getDestZoneID() == id) return true;
-		}
-		return false;
-	}
-
 	static boolean vehiclesReferenceRoad(int id) {
 		return anyVehicle(v -> {
 			if (v.getCurrentParkingRoad() == id || onRoad(v.getRoad(), id) || onRoad(v.getNextRoad(), id)) return true;
@@ -50,6 +45,13 @@ final class FacilityReferences {
 		});
 	}
 
+	private static boolean plansVisitZone(Vehicle vehicle, int id) {
+		for (Plan plan : vehicle.getPlan()) {
+			if (plan.getDestZoneID() == id) return true;
+		}
+		return false;
+	}
+
 	private static boolean onRoad(Road road, int id) {
 		return road != null && road.getID() == id;
 	}
@@ -59,6 +61,8 @@ final class FacilityReferences {
 		return any(vehicles.getPrivateEVs(), matches) || any(vehicles.getPrivateGVs(), matches)
 				|| any(vehicles.getTaxis(), matches) || any(vehicles.getBuses(), matches);
 	}
+
+	// --- Pending, assigned and onboard requests ---
 
 	static boolean requestsReferenceZone(Zone zone) {
 		// A transfer can be queued here even when both trip endpoints are elsewhere.

@@ -5,6 +5,7 @@ import mets_r.behavior.CarFollowingBehavior;
 import mets_r.mobility.Vehicle;
 import mets_r.mobility.Vehicle.FollowingLeader;
 
+/** Uses time headway to select emergency braking, free flow or a response to relative speed. */
 public final class HermanCarFollowing implements CarFollowingBehavior {
 	@Override
 	public String name() {
@@ -13,9 +14,7 @@ public final class HermanCarFollowing implements CarFollowingBehavior {
 
 	@Override
 	public double acceleration(Vehicle ego, FollowingLeader front) {
-		// If there is no front vehicle the car will be in free flow regime and have max
-		// acceleration if not reaching the
-		// desired speed
+		// An absent leader gives an unbounded gap and selects free flow.
 		double acc;
 		double space = front == null ? Double.MAX_VALUE : front.gap();
 		double speed = ego.currentSpeed() == 0f ? 0.00001f : ego.currentSpeed();
@@ -35,12 +34,10 @@ public final class HermanCarFollowing implements CarFollowingBehavior {
 
 		double effNormalDec = ego.effectiveNormalDeceleration();
 		
-		// There will be three regimes emergency/free-flow/car-following regime
-		// depending on headway
 		// Emergency regime
 		if (headway < hlower) {
 			double dv = ego.currentSpeed() - front.speed();
-			if (dv < 0.0f) { // the leader is decelerating
+			if (dv < 0.0f) { // the leader is moving faster
 				acc = front.acceleration() + 0.25f * effNormalDec;
 			} else {
 				if(space <= 0) {
@@ -54,7 +51,7 @@ public final class HermanCarFollowing implements CarFollowingBehavior {
 		else if (headway > hupper) { // desired speed model will do
 			acc = ego.calcFreeFlowRate();
 		}
-		// We are using Herman model
+		// Intermediate headway uses separate acceleration and braking parameters.
 		else {
 			double dv = front.speed() - ego.currentSpeed();
 			if (dv < 0) {

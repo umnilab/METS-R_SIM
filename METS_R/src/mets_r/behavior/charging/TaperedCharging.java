@@ -23,6 +23,7 @@ public final class TaperedCharging implements ChargingStationBehavior {
 		return random.nextDouble() < shareOfL2 ? ChargingStation.L2 : ChargingStation.L3;
 	}
 
+	/** Split an interval that crosses the taper threshold into constant-power and declining-power portions. */
 	@Override
 	public double chargedSoc(double initialSoc, double capacityKWh, double powerKW, double hours) {
 		double soc = Math.max(0.0, Math.min(1.0, initialSoc));

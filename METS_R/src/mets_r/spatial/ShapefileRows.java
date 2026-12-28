@@ -23,6 +23,7 @@ public final class ShapefileRows {
         void accept(int rowNumber, Geometry geometry, String[] attributes);
     }
 
+    /** Pair each feature with one data row after the CSV header. Both paths may be empty for dynamic scenarios. */
     public static void read(String shapefile, String csv, int minColumns, RowConsumer consumer) {
         // Dynamic scenarios may start with no facilities of a given type.
         if ((shapefile == null || shapefile.isBlank()) && (csv == null || csv.isBlank())) return;

@@ -29,37 +29,25 @@ import mets_r.mobility.Vehicle;
  **/
 
 public class DataCollector {
+	// --- Private fields ---
 
-	/** A flag for knowing if the collector is running. */
 	private volatile boolean collecting;
-
-	/** A flag for knowing if the collector has been paused. */
 	private volatile boolean paused;
-
-	/** The time step number of the last tick stored in the buffer. */
 	private volatile double lastTick;
-
-	/** The double-ended queue which is the data buffer for the simulation. */
 	private ConcurrentLinkedQueue<TickSnapshot> buffer;
 	private ConcurrentHashMap<Integer, TickSnapshot> tickIndex;
-
-	/** The list of registered data consumers reading the data buffer. */
 	private Vector<DataConsumer> registeredConsumers;
-
-	/** The current tick snapshot into which new data is being stored. */
 	private volatile TickSnapshot currentSnapshot;
 	private BinaryTrajectoryOutputWriter.FacilitySampler facilitySampler;
 
 	private ConcurrentLinkedQueue<Road> pendingRoadParkingSnapshots;
 
-	/** This timer manages periodically cleaning the buffer of old data. */
+	// Periodic buffer cleanup
 	private Timer cleanupTimer;
-
-	/** This task is called periodically to clean the buffer of old data. */
 	private TimerTask cleanupTask;
-
-	/** A count of how many times the buffer cleanup method has been called. */
 	private int cleanupCount;
+
+	// --- Collection lifecycle ---
 
 	/**
 	 * Constructs the data collection system and performs any steps necessary to
@@ -85,24 +73,6 @@ public class DataCollector {
 		this.currentSnapshot = null;
 		this.pendingRoadParkingSnapshots = new ConcurrentLinkedQueue<Road>();
 		this.lastTick = -1.0;
-	}
-
-	/**
-	 * Returns whether or not the data collector is currently running.
-	 * 
-	 * @return whether or not the data collector is currently running.
-	 */
-	public boolean isCollecting() {
-		return this.collecting;
-	}
-
-	/**
-	 * Returns whether or not the data collector is currently paused.
-	 * 
-	 * @return whether or not the data collector is currently paused.
-	 */
-	public boolean isPaused() {
-		return this.paused;
 	}
 
 	/**
@@ -164,6 +134,20 @@ public class DataCollector {
 	}
 
 	/**
+	 * If the data collection is already running and has been paused, this method
+	 * will tell the system to resume accepting new data.
+	 */
+	public void resumeDataCollection() {
+		DataCollector.printDebug("CTRL", "RESUME COLLECTION");
+
+		if (!this.collecting && this.paused) {
+			// set the running flags to no longer paused
+			this.paused = false;
+			this.collecting = true;
+		}
+	}
+
+	/**
 	 * Tells the data collection system to stop accepting new data from the
 	 * simulation and tells each of the data consumers to shut down once they have
 	 * processed what remains of the buffer. The collection system continues to
@@ -186,18 +170,105 @@ public class DataCollector {
 	}
 
 	/**
-	 * If the data collection is already running and has been paused, this method
-	 * will tell the system to resume accepting new data.
+	 * Returns whether or not the data collector is currently running.
+	 *
+	 * @return whether or not the data collector is currently running.
 	 */
-	public void resumeDataCollection() {
-		DataCollector.printDebug("CTRL", "RESUME COLLECTION");
+	public boolean isCollecting() {
+		return this.collecting;
+	}
 
-		if (!this.collecting && this.paused) {
-			// set the running flags to no longer paused
-			this.paused = false;
-			this.collecting = true;
+	/**
+	 * Returns whether or not the data collector is currently paused.
+	 *
+	 * @return whether or not the data collector is currently paused.
+	 */
+	public boolean isPaused() {
+		return this.paused;
+	}
+
+	// --- Consumer registration ---
+
+	/**
+	 * Adds the given data consumer to the list of registered data consumers. Each
+	 * object in the program which needs to read data from the buffer should
+	 * register a data consumer. Each data consumer processes the data buffer at its
+	 * own rate, and the data buffer will keep items available in memory only as
+	 * long as is necessary for all currently registered data consumers to process
+	 * them.
+	 *
+	 * @param consumer the data consumer to add to the list.
+	 */
+	public void registerDataConsumer(DataConsumer consumer) {
+		// Check the data consumer exists
+		if (consumer == null) {
+			return;
+		}
+
+		// Check the list of consumers exists
+		if (this.registeredConsumers == null) {
+			this.registeredConsumers = new Vector<DataConsumer>();
+		}
+
+		// Check the consumer is not already registered in the list
+		if (this.registeredConsumers.contains(consumer)) {
+			return;
+		}
+
+		// Add the consumer to the list
+		this.registeredConsumers.add(consumer);
+		if (consumer instanceof BinaryTrajectoryOutputWriter && facilitySampler == null) {
+			facilitySampler = new BinaryTrajectoryOutputWriter.FacilitySampler();
+		}
+
+		// If we are already collecting data, start the consumer, too
+		if (this.isCollecting()) {
+			try {
+				consumer.startConsumer();
+			} catch (Throwable t) {
+				// The consumer not able to start consuming
+			}
 		}
 	}
+
+	/**
+	 * Removes the given data consumer from the list of registered data consumers in
+	 * the system. Each object in the program which needs to read data from the
+	 * buffer should register a data consumer and should remove the consumer from
+	 * the list when it has finished.
+	 *
+	 * @returns whether or not the given consumer was removed from the list.
+	 * @param consumer the data consumer to remove from the list.
+	 */
+	public boolean deregisterDataConsumer(DataConsumer consumer) {
+		// Check the data consumer exists
+		if (consumer == null) {
+			return true;
+		}
+
+		// Check the consumer list exists
+		if (this.registeredConsumers == null) {
+			return false;
+		}
+
+		// Check if the consumer is in the list
+		if (!this.registeredConsumers.contains(consumer)) {
+			// the consumer wasn't even in the list
+			return true;
+		}
+
+		// Remove the consumer from the list
+		boolean removed = this.registeredConsumers.remove(consumer);
+
+		// Return whether or not the consumer was removed from the list
+		if (removed && consumer instanceof BinaryTrajectoryOutputWriter
+				&& registeredConsumers.stream().noneMatch(BinaryTrajectoryOutputWriter.class::isInstance)) {
+			facilitySampler = null;
+		}
+		return removed;
+	}
+
+	// --- Tick capture and publication ---
 
 	/**
 	 * The data collection system prepares to begin collecting data into a new tick
@@ -245,26 +316,6 @@ public class DataCollector {
 		}
 	}
 
-	public void recordRoadParkingStateChange(Road road) {
-		if (road != null && this.collecting) {
-			this.pendingRoadParkingSnapshots.add(road);
-		}
-	}
-
-	private void recordPendingRoadParkingSnapshots() {
-		if (this.currentSnapshot == null) {
-			return;
-		}
-		TreeMap<Integer, Road> roadsByID = new TreeMap<Integer, Road>();
-		for (Road road = this.pendingRoadParkingSnapshots.poll(); road != null;
-				road = this.pendingRoadParkingSnapshots.poll()) {
-			roadsByID.put(road.getID(), road);
-		}
-		for (Road road : roadsByID.values()) {
-			this.recordSparseLinkSnapshot(road, false);
-		}
-	}
-
 	private void recordFrameSummary(TickSnapshot snapshot) {
 		int matchedRequests = 0;
 		int matchedPassengers = 0;
@@ -291,44 +342,9 @@ public class DataCollector {
 				0, 0, null);
 	}
 
-	public void recordLinkSnapshot(Road road) {
-		this.recordSparseLinkSnapshot(road, true);
-	}
+	// --- Vehicle observations and sparse road updates ---
 
-	private void recordSparseLinkSnapshot(Road road, boolean includeRoadSummary) {
-		TickSnapshot snapshot = this.currentSnapshot;
-		if (snapshot == null || road == null) {
-			return;
-		}
-		try {
-			boolean changed = road.stateHasChanged();
-			// Road publishes membership by updating its count before advancing the
-			// sparse-output version. Consume that version first, then read the count,
-			// so a changed record can never pair a new version with a stale count.
-			int nVehicles = road.getVehicleNum();
-			double speed = (nVehicles > 0 || changed) ? road.calcSpeed() : 0;
-			// Every road contributes to frame-level metrics; only changed roads
-			// are stored as sparse link records.
-			if (includeRoadSummary) {
-				snapshot.logRoadSummary(nVehicles, speed);
-			}
-			if (changed) {
-				snapshot.logLinkSnapshot(new LinkSnapshot(road.getID(), road.getOrigID(), speed,
-						nVehicles, road.getTotalEnergy(), road.getTotalFlow(),
-						road.getParkingCapacity(), road.getParkedNum()));
-			}
-		} catch (Throwable t) {
-			ContextCreator.logger.error("Failed to record link snapshot for road " + road.getID(), t);
-		}
-	}
-
-	/**
-	 * Records the current state of the given vehicle object into the
-	 * 
-	 * @param vehicle    the vehicle for which a snapshot is being recorded.
-	 * @param coordinate the current vehicle position in the simulation.
-	 * @throws Throwable if an error occurs trying to record the vehicle.
-	 */
+	/** Record a vehicle in the current tick using its snapshot type. */
 	public void recordSnapshot(Vehicle vehicle, Coordinate coordinate) throws Throwable {
 		// Make sure the given vehicle object is valid
 		if (vehicle == null) {
@@ -367,84 +383,59 @@ public class DataCollector {
 		return true;
 	}
 
-	/**
-	 * Adds the given data consumer to the list of registered data consumers. Each
-	 * object in the program which needs to read data from the buffer should
-	 * register a data consumer. Each data consumer processes the data buffer at its
-	 * own rate, and the data buffer will keep items available in memory only as
-	 * long as is necessary for all currently registered data consumers to process
-	 * them.
-	 * 
-	 * @param consumer the data consumer to add to the list.
-	 */
-	public void registerDataConsumer(DataConsumer consumer) {
-		// Check the data consumer exists
-		if (consumer == null) {
+	public void recordLinkSnapshot(Road road) {
+		this.recordSparseLinkSnapshot(road, true);
+	}
+
+	private void recordSparseLinkSnapshot(Road road, boolean includeRoadSummary) {
+		TickSnapshot snapshot = this.currentSnapshot;
+		if (snapshot == null || road == null) {
 			return;
 		}
-
-		// Check the list of consumers exists
-		if (this.registeredConsumers == null) {
-			this.registeredConsumers = new Vector<DataConsumer>();
-		}
-
-		// Check the consumer is not already registered in the list
-		if (this.registeredConsumers.contains(consumer)) {
-			return;
-		}
-
-		// Add the consumer to the list
-		this.registeredConsumers.add(consumer);
-		if (consumer instanceof BinaryTrajectoryOutputWriter && facilitySampler == null) {
-			facilitySampler = new BinaryTrajectoryOutputWriter.FacilitySampler();
-		}
-
-		// If we are already collecting data, start the consumer, too
-		if (this.isCollecting()) {
-			try {
-				consumer.startConsumer();
-			} catch (Throwable t) {
-				// The consumer not able to start consuming
+		try {
+			boolean changed = road.stateHasChanged();
+			// Road publishes membership by updating its count before advancing the
+			// sparse-output version. Consume that version first, then read the count,
+			// so a changed record can never pair a new version with a stale count.
+			int nVehicles = road.getVehicleNum();
+			double speed = (nVehicles > 0 || changed) ? road.calcSpeed() : 0;
+			// Every road contributes to frame-level metrics; only changed roads
+			// are stored as sparse link records.
+			if (includeRoadSummary) {
+				snapshot.logRoadSummary(nVehicles, speed);
 			}
+			if (changed) {
+				snapshot.logLinkSnapshot(new LinkSnapshot(road.getID(), road.getOrigID(), speed,
+						nVehicles, road.getTotalEnergy(), road.getTotalFlow(),
+						road.getParkingCapacity(), road.getParkedNum()));
+			}
+		} catch (Throwable t) {
+			ContextCreator.logger.error("Failed to record link snapshot for road " + road.getID(), t);
 		}
 	}
 
-	/**
-	 * Removes the given data consumer from the list of registered data consumers in
-	 * the system. Each object in the program which needs to read data from the
-	 * buffer should register a data consumer and should remove the consumer from
-	 * the list when it has finished.
-	 * 
-	 * @returns whether or not the given consumer was removed from the list.
-	 * @param consumer the data consumer to remove from the list.
-	 */
-	public boolean deregisterDataConsumer(DataConsumer consumer) {
-		// Check the data consumer exists
-		if (consumer == null) {
-			return true;
+	public void recordRoadParkingStateChange(Road road) {
+		if (road != null && this.collecting) {
+			this.pendingRoadParkingSnapshots.add(road);
 		}
-
-		// Check the consumer list exists
-		if (this.registeredConsumers == null) {
-			return false;
-		}
-
-		// Check if the consumer is in the list
-		if (!this.registeredConsumers.contains(consumer)) {
-			// the consumer wasn't even in the list
-			return true;
-		}
-
-		// Remove the consumer from the list
-		boolean removed = this.registeredConsumers.remove(consumer);
-
-		// Return whether or not the consumer was removed from the list
-		if (removed && consumer instanceof BinaryTrajectoryOutputWriter
-				&& registeredConsumers.stream().noneMatch(BinaryTrajectoryOutputWriter.class::isInstance)) {
-			facilitySampler = null;
-		}
-		return removed;
 	}
+
+	private void recordPendingRoadParkingSnapshots() {
+		if (this.currentSnapshot == null) {
+			return;
+		}
+		TreeMap<Integer, Road> roadsByID = new TreeMap<Integer, Road>();
+		for (Road road = this.pendingRoadParkingSnapshots.poll(); road != null;
+				road = this.pendingRoadParkingSnapshots.poll()) {
+			roadsByID.put(road.getID(), road);
+		}
+		for (Road road : roadsByID.values()) {
+			this.recordSparseLinkSnapshot(road, false);
+		}
+	}
+
+	// --- Reading and retiring buffered ticks ---
+	// Keep data until consumers have advanced past it.
 
 	/**
 	 * Returns the tick number of the tick most recently added to the buffer.
@@ -573,6 +564,8 @@ public class DataCollector {
 		DataCollector.printDebug("CTRL", cleanupMsg);
 	}
 
+	// --- Diagnostics ---
+
 	/**
 	 * Logs the given message to the standard output if data collection debugging
 	 * has been enabled (via a constant boolean flag in the DataCollector class). If
@@ -604,16 +597,4 @@ public class DataCollector {
 			ContextCreator.logger.debug(debugMessage);
 		}
 	}
-
-//	public void recordLinkSnapshot(int id, double linkConsume) {
-//		this.currentSnapshot.logLinkUCB(id, linkConsume);
-//	}
-//
-//	public void recordLinkSnapshotBus(int id, double linkConsume) {
-//		this.currentSnapshot.logLinkUCBBus(id, linkConsume);
-//	}
-//
-//	public void recordSpeedVehilce(int id, double linkSpeed) {
-//		this.currentSnapshot.logSpeedVehicle(id, linkSpeed);
-//	}
 }

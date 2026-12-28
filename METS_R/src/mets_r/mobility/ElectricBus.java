@@ -17,70 +17,43 @@ import mets_r.facility.ChargingStation;
 import mets_r.facility.Road;
 import mets_r.facility.Zone;
 
-/**
- * Electric buses
- * Can be used to represent microtransit if controlled via METS-R HPC
- */
-
+/** Operates a fixed route or microtransit service with passenger queues indexed by stop. */
 public class ElectricBus extends ElectricVehicle {
-	public enum ServiceType { FIXED_ROUTE, MICROTRANSIT }
+	// --- Private fields ---
+
 	private ServiceType serviceType = ServiceType.FIXED_ROUTE;
-	public ServiceType getServiceType() { return serviceType; }
-	public void setServiceType(ServiceType value) {
-		if (value == null) throw new IllegalArgumentException("serviceType is required");
-		serviceType = value;
-	}
-	@Override
-	public int getAccessCategory() {
-		return serviceType == ServiceType.MICROTRANSIT
-				? mets_r.facility.LaneAccessControl.MICROTRANSIT : mets_r.facility.LaneAccessControl.BUS;
-	}
-	@Override
-	public boolean isNonDrivingBusActivity() {
-		// Starting the next run at this terminal only advances its stop activity.
-		// Keep any pending recovery for admission toward the first actual destination.
-		return super.isNonDrivingBusActivity() || (!this.isOnRoad()
-				&& this.getState() == Vehicle.BUS_TRIP && this.nextStop == 0
-				&& this.getOriginID() == this.getDestID());
-	}
-	/* Local variables */
 	private int routeID;
-	private int passNum;
-	private int numSeat; // Capacity of the bus.
-	private int nextStop; // nextStop =i means the i-th entry of ArrayList<Integer> toVisitZone.
-	
+	private int nextStop; // Index into the current stop sequence.
+
 	private ArrayList<Integer> stopZones;
 	private ArrayList<Road> stopRoads;
 	private ArrayList<List<Road>> roadsBwStops;
-	// Each entry represents a bus stop (zone) along the bus route.
-	// For instance, it is [0,1,2,3,4,5,6,7,8,9,0];
-	private HashMap<Integer, Integer> zoneStops; // Reverse table for track the zone in the busStop;
-	
-	// Timetable variable here, and the next departure time
+
+	// Look up the stop index for a destination zone.
+	private HashMap<Integer, Integer> zoneStops;
 	private ArrayList<Integer> departureTime;
-	
-	
+
+	private int passNum;
+	private int numSeat; // Capacity of the bus.
+	private double avgPersonMass_; // average mass of a person in kg
 	private ArrayList<Queue<Request>> toBoardRequests; // The pickup stop array
 	private ArrayList<Queue<Request>> onBoardRequests; // The drop-off stop array
-	
-	// [x0,x1,x2,x3,x4,x5,x6,x7,x8,x9]. xi means that there are xi passengers having
-	// the destination of zone i.
-	private double avgPersonMass_; // average mass of a person in kg
-	
-	/* Public variables */
-	// Service metrics are cumulative for the vehicle.
+
+	// Track requests separately from the number of passengers they represent.
 	private int matchedRequests = 0;
 	private int matchedPassengers = 0;
 	private int pickupRequests = 0;
 	private int pickupPassengers = 0;
 	private int dropoffRequests = 0;
 	private int dropoffPassengers = 0;
-	
+
 	// Parameter to show which route has been chosen in eco-routing.
 	private int routeChoice = -1;
-	
 
-	// Constructor
+	// --- Construction and service type ---
+
+	public enum ServiceType { FIXED_ROUTE, MICROTRANSIT }
+
 	public ElectricBus(int routeID, ArrayList<Integer> route, ArrayList<Integer> departureTime) {
 		this(routeID, route, departureTime, GlobalVariables.DEFAULT_VEHICLE_LENGTH);
 	}
@@ -129,70 +102,31 @@ public class ElectricBus extends ElectricVehicle {
 		}
 	}
 
-	/**
-	 * Scheduled paths must survive the off-road queue between bus stops.
-	 * Vehicle invokes this hook after road admission, when updateRoute can
-	 * safely use the current road and lane again.
-	 */
-	@Override
-	public void rerouteAndSetNextRoad() {
-		if (!this.applyScheduledRoute()) {
-			super.rerouteAndSetNextRoad();
-		}
+	public ServiceType getServiceType() { return serviceType; }
+
+	public void setServiceType(ServiceType value) {
+		if (value == null) throw new IllegalArgumentException("serviceType is required");
+		serviceType = value;
 	}
 
-	private boolean applyScheduledRoute() {
-		int segmentIndex = this.nextStop - 1;
-		if (this.onChargingRoute_ || this.getState() != Vehicle.BUS_TRIP
-				|| this.roadsBwStops == null || segmentIndex < 0
-				|| segmentIndex >= this.roadsBwStops.size() || this.getRoad() == null) {
-			return false;
-		}
-		List<Road> scheduled = this.roadsBwStops.get(segmentIndex);
-		if (scheduled == null || scheduled.isEmpty()
-				|| scheduled.get(scheduled.size() - 1) == null
-				|| scheduled.get(scheduled.size() - 1).getID() != this.getDestRoad()) {
-			return false;
-		}
-		int start = scheduled.indexOf(this.getRoad());
-		if (start < 0) {
-			// For example, a bus returning from a charger may need dynamic
-			// routing before it rejoins its scheduled corridor.
-			return false;
-		}
-		// Traversal consumes roadPath. Never give it the schedule's list or
-		// its subList view: later departures must retain the complete segment.
-		return this.updateRoute(new ArrayList<Road>(scheduled.subList(start, scheduled.size())));
+	@Override
+	public int getAccessCategory() {
+		return serviceType == ServiceType.MICROTRANSIT
+				? mets_r.facility.LaneAccessControl.MICROTRANSIT : mets_r.facility.LaneAccessControl.BUS;
 	}
 
-	// UpdateBatteryLevel
 	@Override
-	public void updateBatteryLevel() {
-		if (this.routeID >= 0) {
-			double tickEnergy = calculateEnergy(); // the energy consumption(kWh) for this tick
-			applyTickEnergy(tickEnergy);
-		} else {
-		}
+	public boolean isNonDrivingBusActivity() {
+		// Starting the next run at this terminal only advances its stop activity.
+		// Keep any pending recovery for admission toward the first actual destination.
+		return super.isNonDrivingBusActivity() || (!this.isOnRoad()
+				&& this.getState() == Vehicle.BUS_TRIP && this.nextStop == 0
+				&& this.getOriginID() == this.getDestID());
 	}
-	
-	private int scheduledDepartureTime(int stopIndex) {
-		if (this.departureTime == null || this.departureTime.isEmpty()) {
-			return (int) ContextCreator.getNextTick();
-		}
-		int safeIndex = Math.max(0, Math.min(stopIndex, this.departureTime.size() - 1));
-		return this.departureTime.get(safeIndex);
-	}
-	
-	@Override
-	public ChargingVehicleBehavior charging() {
-		return Behaviors.busCharging;
-	}
-	
-	// The setReachDest() function applies for three cases:
-	// Case 1: arrive at the charging station.
-	// Case 2: arrive at the start bus stop, and then go the charging station
-	// Case 3: (arrive at the other bus stop), or (arrive at the start bus stop and
-	// continue to move)
+
+	// --- Stop arrivals, departures and scheduled paths ---
+
+	/** Handle a charging arrival or serve the current stop before choosing the next activity. */
 	@Override
 	public void reachDest() {
 		if (onChargingRoute_) {
@@ -318,9 +252,182 @@ public class ElectricBus extends ElectricVehicle {
 			ContextCreator.logger.debug("Bus " + this.ID + " has arrive the next station: " + nextStop);
 		}
 	}
-	
-	
-	// To add delay in boarding or taking off the bus, modify the following functions
+
+	private int scheduledDepartureTime(int stopIndex) {
+		if (this.departureTime == null || this.departureTime.isEmpty()) {
+			return (int) ContextCreator.getNextTick();
+		}
+		int safeIndex = Math.max(0, Math.min(stopIndex, this.departureTime.size() - 1));
+		return this.departureTime.get(safeIndex);
+	}
+
+	/**
+	 * Scheduled paths must survive the off-road queue between bus stops.
+	 * Vehicle invokes this hook after road admission, when updateRoute can
+	 * safely use the current road and lane again.
+	 */
+	@Override
+	public void rerouteAndSetNextRoad() {
+		if (!this.applyScheduledRoute()) {
+			super.rerouteAndSetNextRoad();
+		}
+	}
+
+	private boolean applyScheduledRoute() {
+		int segmentIndex = this.nextStop - 1;
+		if (this.onChargingRoute_ || this.getState() != Vehicle.BUS_TRIP
+				|| this.roadsBwStops == null || segmentIndex < 0
+				|| segmentIndex >= this.roadsBwStops.size() || this.getRoad() == null) {
+			return false;
+		}
+		List<Road> scheduled = this.roadsBwStops.get(segmentIndex);
+		if (scheduled == null || scheduled.isEmpty()
+				|| scheduled.get(scheduled.size() - 1) == null
+				|| scheduled.get(scheduled.size() - 1).getID() != this.getDestRoad()) {
+			return false;
+		}
+		int start = scheduled.indexOf(this.getRoad());
+		if (start < 0) {
+			// For example, a bus returning from a charger may need dynamic
+			// routing before it rejoins its scheduled corridor.
+			return false;
+		}
+		// Traversal consumes roadPath. Never give it the schedule's list or
+		// its subList view: later departures must retain the complete segment.
+		return this.updateRoute(new ArrayList<Road>(scheduled.subList(start, scheduled.size())));
+	}
+
+	// --- Route, timetable and stop changes ---
+
+	public void updateSchedule(OneBusSchedule obs) {
+		if (obs == null) {
+			this.routeID = -1;
+			this.stopZones = new ArrayList<Integer>(Arrays.asList(this.stopZones.get(this.stopZones.size()-1)));
+			this.departureTime = new ArrayList<Integer>(Arrays.asList((int) (ContextCreator.getCurrentTick() + 60/GlobalVariables.SIMULATION_STEP_SIZE)));
+			this.stopRoads = null;
+			this.roadsBwStops = null;
+			this.setState(Vehicle.PARKING);
+		} else {
+			this.routeID = obs.routeID;
+			this.stopZones = obs.stopZones;
+			this.stopRoads = obs.stopRoads;
+			this.roadsBwStops = obs.pathBetweenStops;
+			this.zoneStops = new HashMap<Integer, Integer>();
+			for (int i = 0; i < this.stopZones.size(); i++) {
+				this.zoneStops.put(this.stopZones.get(i), i);
+			}
+			this.departureTime = obs.departureTime;
+			this.setState(Vehicle.BUS_TRIP);
+		}
+		this.nextStop = 0;
+
+		this.toBoardRequests = new ArrayList<Queue<Request>>();
+		for (int i = 0; i < this.stopZones.size(); i++) {
+			this.toBoardRequests.add(new LinkedList<Request>());
+		}
+		this.onBoardRequests = new ArrayList<Queue<Request>>();
+		for (int i = 0; i < this.stopZones.size(); i++) {
+			this.onBoardRequests.add(new LinkedList<Request>());
+		}
+
+		this.passNum = 0;
+	}
+
+	public boolean insertStop(int zoneID, Road r, int stopInd) {
+		if(stopInd == 0 || stopInd + 1 == this.stopRoads.size() || stopInd < this.getCurrentStop()) {
+			ContextCreator.logger.warn("Invalid stop index for inserting new stops!");
+			return false;
+		}
+		else {
+			this.stopZones.add(stopInd, zoneID);
+			this.stopRoads.add(stopInd, r);
+			if(this.roadsBwStops != null) {
+				this.roadsBwStops.remove(stopInd);
+				this.roadsBwStops.add(stopInd, null);
+				this.roadsBwStops.add(stopInd, null);
+			}
+			return true;
+		}
+	}
+
+	public boolean removeStop(int stopInd) {
+		if(stopInd == 0 || stopInd + 1 == this.stopRoads.size() || stopInd < this.getCurrentStop()) {
+			ContextCreator.logger.warn("Invalid stop index for removing stops!");
+			return false;
+		}
+		else {
+			this.stopZones.remove(stopInd);
+			this.stopRoads.remove(stopInd);
+			if(this.roadsBwStops != null) {
+				this.roadsBwStops.remove(stopInd);
+				this.roadsBwStops.remove(stopInd);
+				this.roadsBwStops.add(stopInd, null);
+			}
+			return true;
+		}
+	}
+
+	public int getRouteID() {
+		return this.routeID;
+	}
+
+	public String getRouteName() {
+		if (ContextCreator.bus_schedule == null) {
+			return null;
+		}
+		return ContextCreator.bus_schedule.getRouteName(this.routeID);
+	}
+
+	public int getNextStopIndex() {
+		return this.nextStop;
+	}
+
+	public int getCurrentStop() {
+		return this.nextStop - 1;
+	}
+
+	// return the list of stops (Zones) to be visited by this bus
+	public List<Integer> getBusStops(){
+		return new ArrayList<Integer>(this.stopZones);
+	}
+
+	public ArrayList<Integer> getStopZones() { return this.stopZones; }
+	public ArrayList<Integer> getDepartureTimes() { return this.departureTime; }
+	public int getNextStop() { return this.nextStop; }
+	public void setNextStop(int v) { this.nextStop = v; }
+
+	// --- Passenger matching, boarding and alighting ---
+
+	private int servableBoardStopIndex(Request p) {
+		if (p == null || this.routeID < 0 || this.stopZones == null || this.toBoardRequests == null) {
+			return -1;
+		}
+		int startIndex = Math.max(0, this.getNextStopIndex() - 1);
+		for (int originIndex = startIndex; originIndex < this.stopZones.size(); originIndex++) {
+			if (!this.stopZones.get(originIndex).equals(p.getOriginZone())) continue;
+			for (int destIndex = originIndex + 1; destIndex < this.stopZones.size(); destIndex++) {
+				if (this.stopZones.get(destIndex).equals(p.getDestZone())) {
+					return originIndex;
+				}
+			}
+		}
+		return -1;
+	}
+
+	public boolean servable(Request p) {
+		return servableBoardStopIndex(p) >= 0;
+	}
+
+	public boolean addToBoardPass(Request p) {
+		int originStopIndex = servableBoardStopIndex(p);
+		if (originStopIndex >= 0) {
+			this.toBoardRequests.get(originStopIndex).add(p);
+			this.recordPassengerMatch(p);
+			return true;
+		}
+		return false;
+	}
+
 	public int pickUpPassenger(Request p) {
 		return this.pickUpPassenger(p, false);
 	}
@@ -351,7 +458,7 @@ public class ElectricBus extends ElectricVehicle {
 		}
 		return 0;
 	}
-	
+
 	public int dropOffPassenger(int stopIndex) {
 		Queue<Request> arrivingRequests = this.onBoardRequests.get(stopIndex);
 		Zone arrivedZone = ContextCreator.getZoneContext().get(this.stopZones.get(stopIndex));
@@ -389,36 +496,20 @@ public class ElectricBus extends ElectricVehicle {
 		arrivingRequests.clear();
 		return 0;
 	}
-	
-	private int servableBoardStopIndex(Request p) {
-		if (p == null || this.routeID < 0 || this.stopZones == null || this.toBoardRequests == null) {
-			return -1;
-		}
-		int startIndex = Math.max(0, this.getNextStopIndex() - 1);
-		for (int originIndex = startIndex; originIndex < this.stopZones.size(); originIndex++) {
-			if (!this.stopZones.get(originIndex).equals(p.getOriginZone())) continue;
-			for (int destIndex = originIndex + 1; destIndex < this.stopZones.size(); destIndex++) {
-				if (this.stopZones.get(destIndex).equals(p.getDestZone())) {
-					return originIndex;
-				}
-			}
-		}
-		return -1;
+
+	public int remainingCapacity() {
+		return this.numSeat - this.passNum;
 	}
 
-	public boolean servable(Request p) {
-		return servableBoardStopIndex(p) >= 0;
+	public int getPassNum() {
+		return this.passNum;
 	}
 
-	public boolean addToBoardPass(Request p) {
-		int originStopIndex = servableBoardStopIndex(p);
-		if (originStopIndex >= 0) {
-			this.toBoardRequests.get(originStopIndex).add(p);
-			this.recordPassengerMatch(p);
-			return true;
-		}
-		return false;
-	}
+	public void setPassNum(int v) { this.passNum = v; }
+	public ArrayList<Queue<Request>> getToBoardRequests() { return this.toBoardRequests; }
+	public ArrayList<Queue<Request>> getOnBoardRequests() { return this.onBoardRequests; }
+
+	// --- Cumulative service counts ---
 
 	private void recordPassengerMatch(Request request) {
 		if (request == null) {
@@ -436,27 +527,43 @@ public class ElectricBus extends ElectricVehicle {
 		this.dropoffPassengers += request.getNumPeople();
 	}
 
-	public int getPassNum() {
-		return this.passNum;
-	}
+	public int getMatchedRequests() { return this.matchedRequests; }
+	public void setMatchedRequests(int v) { this.matchedRequests = v; }
+	public int getMatchedPassengers() { return this.matchedPassengers; }
+	public void setMatchedPassengers(int v) { this.matchedPassengers = v; }
+	public int getPickupRequests() { return this.pickupRequests; }
+	public void setPickupRequests(int v) { this.pickupRequests = v; }
+	public int getPickupPassengers() { return this.pickupPassengers; }
+	public void setPickupPassengers(int v) { this.pickupPassengers = v; }
+	public int getDropoffRequests() { return this.dropoffRequests; }
+	public void setDropoffRequests(int v) { this.dropoffRequests = v; }
+	public int getDropoffPassengers() { return this.dropoffPassengers; }
+	public void setDropoffPassengers(int v) { this.dropoffPassengers = v; }
 
-	public int getNextStopIndex() {
-		return this.nextStop;
-	}
-	
-	public int getCurrentStop() {
-		return this.nextStop - 1;
-	}
+	// --- Charging, mass and energy parameters ---
 
-	public int getRouteID() {
-		return this.routeID;
-	}
-
-	public String getRouteName() {
-		if (ContextCreator.bus_schedule == null) {
-			return null;
+	@Override
+	public void updateBatteryLevel() {
+		if (this.routeID >= 0) {
+			double tickEnergy = calculateEnergy(); // the energy consumption(kWh) for this tick
+			applyTickEnergy(tickEnergy);
+		} else {
 		}
-		return ContextCreator.bus_schedule.getRouteName(this.routeID);
+	}
+
+	@Override
+	public ChargingVehicleBehavior charging() {
+		return Behaviors.busCharging;
+	}
+
+	@Override
+	public void finishCharging(Integer chargerID, String chargerType) {
+		this.logCharging(chargerID, chargerType);
+
+		this.onChargingRoute_ = false;
+		this.setNextPlan();
+		this.setState(Vehicle.BUS_TRIP);
+		this.departure(ContextCreator.getChargingStationContext().get(chargerID).getClosestRoad(false));
 	}
 
 	@Override
@@ -478,113 +585,4 @@ public class ElectricBus extends ElectricVehicle {
 	protected double defaultEnergyAuxiliaryPower() {
 		return GlobalVariables.BUS_ENERGY_AUXILIARY_POWER;
 	}
-
-	@Override
-	public void finishCharging(Integer chargerID, String chargerType) {
-		this.logCharging(chargerID, chargerType);
-
-		this.onChargingRoute_ = false;
-		this.setNextPlan();
-		this.setState(Vehicle.BUS_TRIP);
-		this.departure(ContextCreator.getChargingStationContext().get(chargerID).getClosestRoad(false));
-	}
-	
-	public int remainingCapacity() {
-		return this.numSeat - this.passNum;
-	}
-	
-	// return the list of stops (Zones) to be visited by this bus
-	public List<Integer> getBusStops(){
-		return new ArrayList<Integer>(this.stopZones);
-	}
-	
-	// Change the entire route
-	public void updateSchedule(OneBusSchedule obs) {
-		if (obs == null) {
-			this.routeID = -1;
-			this.stopZones = new ArrayList<Integer>(Arrays.asList(this.stopZones.get(this.stopZones.size()-1)));
-			this.departureTime = new ArrayList<Integer>(Arrays.asList((int) (ContextCreator.getCurrentTick() + 60/GlobalVariables.SIMULATION_STEP_SIZE)));
-			this.stopRoads = null;
-			this.roadsBwStops = null;
-			this.setState(Vehicle.PARKING);
-		} else {
-			this.routeID = obs.routeID;
-			this.stopZones = obs.stopZones; 
-			this.stopRoads = obs.stopRoads;
-			this.roadsBwStops = obs.pathBetweenStops;
-			this.zoneStops = new HashMap<Integer, Integer>();
-			for (int i = 0; i < this.stopZones.size(); i++) {
-				this.zoneStops.put(this.stopZones.get(i), i);
-			}
-			this.departureTime = obs.departureTime;
-			this.setState(Vehicle.BUS_TRIP);
-		}
-		this.nextStop = 0;
-
-		this.toBoardRequests = new ArrayList<Queue<Request>>();
-		for (int i = 0; i < this.stopZones.size(); i++) {
-			this.toBoardRequests.add(new LinkedList<Request>());
-		}
-		this.onBoardRequests = new ArrayList<Queue<Request>>();
-		for (int i = 0; i < this.stopZones.size(); i++) {
-			this.onBoardRequests.add(new LinkedList<Request>());
-		}
-		
-		this.passNum = 0;
-	}
-	
-	public boolean insertStop(int zoneID, Road r, int stopInd) {
-		if(stopInd == 0 || stopInd + 1 == this.stopRoads.size() || stopInd < this.getCurrentStop()) {
-			ContextCreator.logger.warn("Invalid stop index for inserting new stops!");
-			return false;
-		}
-		else {
-			this.stopZones.add(stopInd, zoneID);
-			this.stopRoads.add(stopInd, r);
-			if(this.roadsBwStops != null) {
-				this.roadsBwStops.remove(stopInd);
-				this.roadsBwStops.add(stopInd, null);
-				this.roadsBwStops.add(stopInd, null);
-			}
-			return true;
-		}
-	}
-	
-	public boolean removeStop(int stopInd) {
-		if(stopInd == 0 || stopInd + 1 == this.stopRoads.size() || stopInd < this.getCurrentStop()) {
-			ContextCreator.logger.warn("Invalid stop index for removing stops!");
-			return false;
-		}
-		else {
-			this.stopZones.remove(stopInd);
-			this.stopRoads.remove(stopInd);
-			if(this.roadsBwStops != null) {
-				this.roadsBwStops.remove(stopInd);
-				this.roadsBwStops.remove(stopInd);
-				this.roadsBwStops.add(stopInd, null);
-			}
-			return true;
-		}
-	}
-	
-	/* Getters and setters for save/load support */
-	public ArrayList<Integer> getStopZones() { return this.stopZones; }
-	public ArrayList<Integer> getDepartureTimes() { return this.departureTime; }
-	public int getNextStop() { return this.nextStop; }
-	public void setNextStop(int v) { this.nextStop = v; }
-	public void setPassNum(int v) { this.passNum = v; }
-	public int getMatchedRequests() { return this.matchedRequests; }
-	public void setMatchedRequests(int v) { this.matchedRequests = v; }
-	public int getMatchedPassengers() { return this.matchedPassengers; }
-	public void setMatchedPassengers(int v) { this.matchedPassengers = v; }
-	public int getPickupRequests() { return this.pickupRequests; }
-	public void setPickupRequests(int v) { this.pickupRequests = v; }
-	public int getPickupPassengers() { return this.pickupPassengers; }
-	public void setPickupPassengers(int v) { this.pickupPassengers = v; }
-	public int getDropoffRequests() { return this.dropoffRequests; }
-	public void setDropoffRequests(int v) { this.dropoffRequests = v; }
-	public int getDropoffPassengers() { return this.dropoffPassengers; }
-	public void setDropoffPassengers(int v) { this.dropoffPassengers = v; }
-	public ArrayList<Queue<Request>> getToBoardRequests() { return this.toBoardRequests; }
-	public ArrayList<Queue<Request>> getOnBoardRequests() { return this.onBoardRequests; }
 }

@@ -7,7 +7,7 @@ import mets_r.mobility.ElectricVehicle;
 
 /** When, where and with which charger an electric vehicle charges. */
 public interface ChargingVehicleBehavior extends Behavior {
-	/** Whether to charge between trips. canBeSpared tells whether the fleet can do without the vehicle. */
+	/** Check the battery between trips. Fleet policies can consult {@code canBeSpared} before charging early. */
 	boolean needsCharging(ElectricVehicle ev, BooleanSupplier canBeSpared);
 
 	/** Whether to interrupt a private trip to charge. Checked each time the vehicle enters a road. */

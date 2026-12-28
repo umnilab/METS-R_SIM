@@ -9,7 +9,17 @@ import org.json.simple.JSONObject;
 import mets_r.ContextCreator;
 import mets_r.mobility.Vehicle;
 
+/** Reports one vehicle traversal with its travel time, average speed and delay ratio. */
 public class LinkTravelTimeDataStream {
+	// --- Private fields ---
+
+	private HashMap<String, Object> messagingLayer;
+	private HashMap<String, Object> communicationLayer;
+	private HashMap<String, Object> securityLayer;
+	private HashMap<String, Object> qualityLayer;
+
+	// --- Public fields ---
+
 	public int vid;
 	public int vehType;
 	public int roadID;
@@ -18,15 +28,11 @@ public class LinkTravelTimeDataStream {
 	public double length;
 	public double averageSpeed;
 	public double delayRatio;
-	private HashMap<String, Object> messagingLayer;
-	private HashMap<String, Object> communicationLayer;
-	private HashMap<String, Object> securityLayer;
-	private HashMap<String, Object> qualityLayer;
-	
+
 	public LinkTravelTimeDataStream(int vid, int vehType, int roadID, double linkTravelTime, double length) {
 		this(vid, vehType, roadID, linkTravelTime, length, ContextCreator.getCurrentTick());
 	}
-	
+
 	public LinkTravelTimeDataStream(int vid, int vehType, int roadID, double linkTravelTime, double length, double utc_time) {
 		this.vid = vid;
 		this.vehType = vehType;
@@ -38,6 +44,8 @@ public class LinkTravelTimeDataStream {
 		this.delayRatio = length > 0.0 && averageSpeed > 0.0 ? linkTravelTime / Math.max(1.0, length / 13.4112) : 0.0;
 		this.initializeMetadata();
 	}
+
+	// --- Probe metadata and latency ---
 
 	private void initializeMetadata() {
 		int payloadBytes = 84;
@@ -94,7 +102,9 @@ public class LinkTravelTimeDataStream {
 		}
 		return latency;
 	}
-	
+
+	// --- JSON output and message key ---
+
 	@Override
 	public String toString() {
 		// to json string
@@ -113,9 +123,8 @@ public class LinkTravelTimeDataStream {
 		jsonObj.put("quality_layer", qualityLayer);
 		return JSONObject.toJSONString(jsonObj);
 	}
-	
+
 	public int hashCode(){
         return Objects.hash(super.hashCode(), vid, roadID, linkTravelTime, utc_time);
 	}
-	
 }

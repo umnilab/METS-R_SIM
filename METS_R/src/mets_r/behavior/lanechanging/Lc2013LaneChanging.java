@@ -14,9 +14,8 @@ import mets_r.mobility.Vehicle;
  * gaps are safe. Otherwise the vehicles involved are advised to slow down.
  */
 public final class Lc2013LaneChanging implements LaneChangingBehavior {
-	/** routeRequired: the vehicle needs the change to reach its next road. */
-	private record Intent(Lane target, boolean routeRequired, double score, boolean urgent) {
-	}
+	// --- Tick decisions and acceleration advice ---
+	// Clear advice once per road so later vehicles retain limits suggested by earlier decisions.
 
 	@Override
 	public String name() {
@@ -55,6 +54,12 @@ public final class Lc2013LaneChanging implements LaneChangingBehavior {
 		if (acceleration < vehicle.laneChange.accelerationAdvice) {
 			vehicle.laneChange.accelerationAdvice = acceleration;
 		}
+	}
+
+	// --- Intent selection and route urgency ---
+
+	/** routeRequired: the vehicle needs the change to reach its next road. */
+	private record Intent(Lane target, boolean routeRequired, double score, boolean urgent) {
 	}
 
 	private static Intent chooseIntent(Vehicle ego) {
@@ -99,6 +104,8 @@ public final class Lc2013LaneChanging implements LaneChangingBehavior {
 		double leftFactor = target == ego.leftLane() ? Math.max(0.0, GlobalVariables.LC2013_LOOKAHEAD_LEFT) : 1.0;
 		return Math.max(ego.mandatoryLaneChangePreparationDistance(), Math.max(dynamic, configured) * leftFactor);
 	}
+
+	// --- Speed gain and keeping right ---
 
 	private static Intent speedGainIntent(Vehicle ego, Lane candidate, boolean right) {
 		if (candidate == null || GlobalVariables.LC2013_SPEED_GAIN_PARAM <= 0) return null;
@@ -159,6 +166,8 @@ public final class Lc2013LaneChanging implements LaneChangingBehavior {
 				apparentDecel(leader), KraussCarFollowing.kraussDecelMagnitude(ego),
 				Math.max(KraussCarFollowing.kraussHeadwayTime(), lookahead), GlobalVariables.KRAUSS_MIN_GAP));
 	}
+
+	// --- Gap acceptance and braking limits ---
 
 	/** Checks the gaps in the target lane. Advises ego, or the new follower, to slow down where that helps. */
 	private static boolean isSafe(Vehicle ego, Intent intent) {

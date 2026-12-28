@@ -33,6 +33,7 @@ public final class FleetCharging implements ChargingVehicleBehavior {
 				&& ev.getBatteryLevel() <= ev.getHigherRechargeLevel() && canBeSpared.getAsBoolean();
 	}
 
+	/** Leave plug assignment to the station. The fleet type still determines the station search. */
 	@Override
 	public int chargerType(ElectricVehicle ev) {
 		return ChargingStation.NONE_OF_THE_ABOVE;

@@ -5,6 +5,7 @@ public final class FollowingMath {
 	private FollowingMath() {
 	}
 
+	/** Speed that leaves the minimum gap after both vehicles brake, allowing the follower a reaction time of tau. */
 	public static double safeFollowSpeed(double openRoadSpeed, double gap, double leaderSpeed,
 			double leaderApparentDecel, double followerDecel, double tau, double minGap) {
 		if (Double.isInfinite(gap) || gap == Double.MAX_VALUE) {
@@ -19,6 +20,7 @@ public final class FollowingMath {
 		return Math.max(0.0, -brakeTerm + Math.sqrt(Math.max(0.0, radicand)));
 	}
 
+	/** Minimum spacing in meters for the given reaction time and positive braking magnitudes. */
 	public static double secureGap(double followerSpeed, double leaderSpeed, double followerDecel,
 			double leaderApparentDecel, double tau, double minGap) {
 		double followerStoppingDistance = followerSpeed * tau
@@ -28,6 +30,7 @@ public final class FollowingMath {
 		return Math.max(minGap, minGap + followerStoppingDistance - leaderStoppingDistance);
 	}
 
+	/** Return positive infinity if the follower has no usable braking distance after reacting. */
 	public static double requiredFollowerDecel(double gap, double followerSpeed, double leaderSpeed,
 			double leaderApparentDecel, double tau, double minGap) {
 		double usable = gap - Math.max(0.0, minGap) - followerSpeed * tau

@@ -18,73 +18,74 @@ import mets_r.mobility.ElectricBus;
 import mets_r.mobility.ElectricVehicle;
 import mets_r.mobility.Vehicle;
 
-/**
- * This class defines charging facilities for EV cars and buses
- */
+/** Queues electric cars and buses, allocates chargers and publishes available capacity. */
 public class ChargingStation {
-	/* Constants */
+	// --- Constants ---
+
 	private static final double FULL_CHARGE_TOLERANCE = 1e-6;
-	public final static int L2 = 0;
-	public final static int L3 = 1;
-	public final static int BUS = 2;
-	public final static int NONE_OF_THE_ABOVE = -1;
-	
-	/* Private variables */
+	public static final int L2 = 0;
+	public static final int L3 = 1;
+	public static final int BUS = 2;
+	public static final int NONE_OF_THE_ABOVE = -1;
+
+	// --- Private fields ---
+
 	private int ID;
 	private Random rand;
 	private Coordinate coord;
-	
+
 	private Integer closestDepartureRoad; // Exit of the facility
 	private Integer closestArrivalRoad; // Entrance of the facility
 	private double distToDepartureRoad;
 	private double distToArrivalRoad;
-	
-	// We assume the battery capacity for the bus is 300.0 kWh, and the battery
-	// default capacity for the taxi is 50.0 kWh.
-	private LinkedList<ElectricVehicle> queueChargingL2; // Car queue waiting for L2 charging
-	private LinkedList<ElectricVehicle> queueChargingL3; // Car queue waiting for L3 charging
-	private LinkedList<ElectricBus> queueChargingBus; // Bus queue waiting for bus charging
-	private int numL2; // Number of L2 chargers
-	private int numL3; // Number of L3 chargers
-	private int numBusCharger; //Number of Bus chargers
-	private ArrayList<ElectricVehicle> chargingVehicleL2; // Cars that are charging themselves under the L2 chargers
-	private ArrayList<ElectricVehicle> chargingVehicleL3; // Cars that are charging themselves under the L3 chargers
-	private ArrayList<ElectricBus> chargingBus; // Buses that are charging themselves under the bus chargers
-	
-	// For the price-oriented charging station selection
-	private double priceL2; // Unit: $/kWh, a factor estimated from the real pricing mechanism (e.g., $/hour).
-	private double priceL3; // Unit: $/kWh, a factor estimated from the real pricing mechanism (e.g., $/hour).
 
-	// For thread-safe operation
-	private ConcurrentLinkedQueue<ElectricVehicle> toAddChargingEV; // Pending Car queue waiting for charging (L2/L3 decided later)
-	private ConcurrentLinkedQueue<ElectricBus> toAddChargingBus; // Pending Bus queue waiting for bus charging
-	
-	private volatile int cachedL2Capacity;
-	private volatile int cachedL3Capacity;
-	private volatile int cachedBusCapacity;
-	
+	private int numL2;
+	private int numL3;
+	private int numBusCharger;
+
+	// Energy prices in dollars per kWh
+	private double priceL2;
+	private double priceL3;
+
+	// Workers submit arrivals here. The station owns the waiting queues and occupied plugs.
+	private ConcurrentLinkedQueue<ElectricVehicle> toAddChargingEV;
+	private ConcurrentLinkedQueue<ElectricBus> toAddChargingBus;
+
+	// Waiting queues in admission order
+	private LinkedList<ElectricVehicle> queueChargingL2;
+	private LinkedList<ElectricVehicle> queueChargingL3;
+	private LinkedList<ElectricBus> queueChargingBus;
+
+	// Vehicles currently connected to chargers
+	private ArrayList<ElectricVehicle> chargingVehicleL2;
+	private ArrayList<ElectricVehicle> chargingVehicleL3;
+	private ArrayList<ElectricBus> chargingBus;
+
+	// Vehicles awaiting release in part 2
 	private ArrayList<ElectricVehicle> finishedVehicleL2;
 	private ArrayList<ElectricVehicle> finishedVehicleL3;
 	private ArrayList<ElectricBus> finishedBus;
-	
-	/* Public Variables */
-	// Statistics
+
+	// Availability published after charging and admission
+	private volatile int cachedL2Capacity;
+	private volatile int cachedL3Capacity;
+	private volatile int cachedBusCapacity;
+
+	// --- Public fields ---
+
+	// Count accepted arrivals when they enter the station, before charging completes.
 	public AtomicInteger numChargedCar = new AtomicInteger(0);
 	public AtomicInteger numChargedBus = new AtomicInteger(0);
-	
-	/**
-	 * This function construct a charging station
-	 * @param integerID charging station ID
-	 * @param numL2 number of L2 chargers
-	 * @param numL3 number of L3 chargers
-	 * @param numBus number of bus chargers
-	 */
+
+	// --- Construction and road access ---
+
+	/** Create separate charger pools for L2 cars, L3 cars and buses. */
 	public ChargingStation(int integerID, int numL2, int numL3, int numBus, double priceL2, double priceL3) {
 		this.ID = integerID;
 		this.rand = new Random(GlobalVariables.RandomGenerator.nextInt());
-		this.numL2 = numL2; // Number of level 2 chargers
-		this.numL3 = numL3; // Number of level 3 chargers
-		this.numBusCharger = numBus; // Number of bus chargers
+		this.numL2 = numL2;
+		this.numL3 = numL3;
+		this.numBusCharger = numBus;
 		this.cachedL2Capacity = this.numL2;
 		this.cachedL3Capacity = this.numL3;
 		this.cachedBusCapacity = this.numBusCharger;
@@ -105,19 +106,53 @@ public class ChargingStation {
 		this.priceL3 = priceL3;
 	}
 
-	// Step function
+	public int getID() {
+		return this.ID;
+	}
+
+	public Coordinate getCoord() {
+		return this.coord;
+	}
+
+	public void setCoord(Coordinate coord) {
+		this.coord = coord;
+	}
+
+	public Integer getClosestRoad(boolean goDest) {
+		if(goDest) return this.closestArrivalRoad;
+		return this.closestDepartureRoad;
+	}
+
+    public void setClosestRoad(int r, boolean goDest) {
+		if(goDest) this.closestArrivalRoad = r;
+		else this.closestDepartureRoad = r;
+	}
+
+	public double getDistToRoad(boolean goDest) {
+		if (goDest) return distToArrivalRoad;
+		else return distToDepartureRoad;
+	}
+
+	public void setDistToRoad(double distToRoad, boolean goDest) {
+		if (goDest) this.distToArrivalRoad = distToRoad;
+		else this.distToDepartureRoad = distToRoad;
+	}
+
+	// --- Station tick ---
+	// Part 1 allocates chargers and updates capacity. Part 2 releases vehicles that finished charging.
+
 	public void stepPart1() {
 		if (ContextCreator.getChargingStationContext().get(this.getID()) != this) return;
 
 		processToAddEV();
 		processToAddBus();
-		chargeL2(); // Function 3.
-		chargeL3(); // Function 4.
-		chargeBus(); // Function 5.
+		chargeL2();
+		chargeL3();
+		chargeBus();
 		updateCapacity();
 	}
-	
-	public void stepPart2() { //vehicle leaving the charging station
+
+	public void stepPart2() {
 		if (ContextCreator.getChargingStationContext().get(this.getID()) != this) return;
 
 		for(ElectricVehicle ev: finishedVehicleL2) {
@@ -134,73 +169,10 @@ public class ChargingStation {
 		finishedVehicleL3.clear();
 		finishedBus.clear();
 	}
-	
-	public int capacity() {
-		return cachedL2Capacity + cachedL3Capacity;
-	}
-	
-	public int capacity(int chargerType) {
-		if (chargerType == BUS) return cachedBusCapacity;
-		if(chargerType == ChargingStation.L3)
-			return cachedL3Capacity;
-		else
-			return cachedL2Capacity;
-	}
-	
-	
-	public int capacityBus() {
-		return this.cachedBusCapacity;
-	}
 
-	public boolean hasChargingVehicles() {
-		return !queueChargingL2.isEmpty() || !queueChargingL3.isEmpty() || !queueChargingBus.isEmpty()
-				|| !chargingVehicleL2.isEmpty() || !chargingVehicleL3.isEmpty() || !chargingBus.isEmpty()
-				|| !toAddChargingEV.isEmpty() || !toAddChargingBus.isEmpty()
-				|| !finishedVehicleL2.isEmpty() || !finishedVehicleL3.isEmpty() || !finishedBus.isEmpty();
-	}
-	
-	public void updateCapacity() {
-		this.cachedL2Capacity = this.numL2 - this.chargingVehicleL2.size();
-		this.cachedL3Capacity = this.numL3 - this.chargingVehicleL3.size();
-		this.cachedBusCapacity =this.numBusCharger - this.chargingBus.size();
-	}
+	// --- Arrivals and charger selection ---
+	// Drain each batch in vehicle ID order so random charger choices are reproducible.
 
-	public int numCharger(int chargerType) {
-		switch(chargerType) {
-		  case ChargingStation.L2:
-			  return numL2;
-		  case ChargingStation.L3:
-			  return numL3;
-		  case ChargingStation.BUS:
-			  return numBusCharger;
-		  default:
-			  return 0;
-		}
-	}
-	
-	public int numBusCharger() {
-		return this.numBusCharger;
-	}
-
-	// Function1: busArrive()
-	public void receiveBus(ElectricBus bus) {
-		bus.initialChargingState = bus.getBatteryLevel();
-		this.numChargedBus.incrementAndGet();
-		if (numBusCharger >0) this.toAddChargingBus.add(bus);
-		else {
-			this.numChargedBus.decrementAndGet();
-			ContextCreator.logger.error("Something went wrong, no bus charger at this station.");
-		}
-	}
-
-	public void processToAddBus() {
-		List<ElectricBus> pending = Inbox.drain(this.toAddChargingBus, ElectricBus::getID);
-		for (ElectricBus bus : pending) {
-			queueChargingBus.add(bus);
-		}
-	}
-
-	// Function2: vehicleArrive() - enqueue only, L2/L3 decision deferred to processToAddEV for determinism
 	public void receiveEV(ElectricVehicle ev) {
 		ev.initialChargingState = ev.getBatteryLevel();
 		this.numChargedCar.incrementAndGet();
@@ -212,10 +184,27 @@ public class ChargingStation {
 		}
 	}
 
+	public void receiveBus(ElectricBus bus) {
+		bus.initialChargingState = bus.getBatteryLevel();
+		this.numChargedBus.incrementAndGet();
+		if (numBusCharger >0) this.toAddChargingBus.add(bus);
+		else {
+			this.numChargedBus.decrementAndGet();
+			ContextCreator.logger.error("Something went wrong, no bus charger at this station.");
+		}
+	}
+
 	public void processToAddEV() {
 		List<ElectricVehicle> pending = Inbox.drain(this.toAddChargingEV, ElectricVehicle::getID);
 		for (ElectricVehicle ev : pending) {
 			(chargerTypeFor(ev) == L2 ? queueChargingL2 : queueChargingL3).add(ev);
+		}
+	}
+
+	public void processToAddBus() {
+		List<ElectricBus> pending = Inbox.drain(this.toAddChargingBus, ElectricBus::getID);
+		for (ElectricBus bus : pending) {
+			queueChargingBus.add(bus);
 		}
 	}
 
@@ -227,36 +216,20 @@ public class ChargingStation {
 		return chosen == L2 || chosen == L3 ? chosen : Behaviors.chargingStation.assignCharger(this, ev, rand);
 	}
 
-	/** Whether this station has a charger that fits the vehicle. */
-	public boolean canCharge(ElectricVehicle ev) {
-		return ev instanceof ElectricBus ? numBusCharger > 0 : numL2 > 0 || numL3 > 0;
+	// --- Energy delivery and completion ---
+	// Vehicles admitted to a free plug start receiving energy on the next station tick.
+
+	public void chargeL2() {
+		charge(chargingVehicleL2, queueChargingL2, finishedVehicleL2, numL2, GlobalVariables.CHARGING_SPEED_L2);
 	}
 
-	// The three queues share the same energy limit and completion rule.
-	record ChargingStep(double energyKWh, boolean finished) {}
-
-	static ChargingStep chargingStep(double energyKWh, double capacityKWh, double powerKW, double hours) {
-		double target = GlobalVariables.CHARGING_TARGET_SOC;
-		double demand = capacityKWh * target - energyKWh;
-		if (demand <= 0.0) {
-			return new ChargingStep(0.0, true);
-		}
-		double soc = energyKWh / capacityKWh;
-		double supply = (Behaviors.chargingStation.chargedSoc(soc, capacityKWh, powerKW, hours) - soc) * capacityKWh;
-		// The exponential tail approaches 100% asymptotically. Allow the last
-		// one-millionth of capacity only within the interval's rated energy budget.
-		boolean full = target == 1.0 && demand - supply <= capacityKWh * FULL_CHARGE_TOLERANCE
-				&& demand <= powerKW * hours;
-		return supply >= demand || full
-				? new ChargingStep(demand, true) : new ChargingStep(supply, false);
+	public void chargeL3() {
+		charge(chargingVehicleL3, queueChargingL3, finishedVehicleL3, numL3, GlobalVariables.CHARGING_SPEED_DCFC);
 	}
 
-	private static boolean chargeVehicle(ElectricVehicle vehicle, double powerKW) {
-		double hours = GlobalVariables.SIMULATION_CHARGING_STATION_REFRESH_INTERVAL
-				* GlobalVariables.SIMULATION_STEP_SIZE / 3600.0;
-		ChargingStep step = chargingStep(vehicle.getBatteryLevel(), vehicle.getBatteryCapacity(), powerKW, hours);
-		vehicle.chargeItself(step.energyKWh());
-		return step.finished();
+	public void chargeBus() {
+		charge(chargingBus, queueChargingBus, finishedBus, numBusCharger, GlobalVariables.CHARGING_SPEED_BUS);
+		for (ElectricBus bus : finishedBus) bus.setState(Vehicle.BUS_TRIP);
 	}
 
 	// Charge the occupied chargers, admit queued vehicles to free ones, then age the queue.
@@ -279,70 +252,102 @@ public class ChargingStation {
 		}
 	}
 
-	// Function3: charge the vehicle by the L2 chargers.
-	public void chargeL2() {
-		charge(chargingVehicleL2, queueChargingL2, finishedVehicleL2, numL2, GlobalVariables.CHARGING_SPEED_L2);
+	private static boolean chargeVehicle(ElectricVehicle vehicle, double powerKW) {
+		double hours = GlobalVariables.SIMULATION_CHARGING_STATION_REFRESH_INTERVAL
+				* GlobalVariables.SIMULATION_STEP_SIZE / 3600.0;
+		ChargingStep step = chargingStep(vehicle.getBatteryLevel(), vehicle.getBatteryCapacity(), powerKW, hours);
+		vehicle.chargeItself(step.energyKWh());
+		return step.finished();
 	}
 
-	// Function4: charge the vehicle by the L3 chargers.
-	public void chargeL3() {
-		charge(chargingVehicleL3, queueChargingL3, finishedVehicleL3, numL3, GlobalVariables.CHARGING_SPEED_DCFC);
+	static ChargingStep chargingStep(double energyKWh, double capacityKWh, double powerKW, double hours) {
+		double target = GlobalVariables.CHARGING_TARGET_SOC;
+		double demand = capacityKWh * target - energyKWh;
+		if (demand <= 0.0) {
+			return new ChargingStep(0.0, true);
+		}
+		double soc = energyKWh / capacityKWh;
+		double supply = (Behaviors.chargingStation.chargedSoc(soc, capacityKWh, powerKW, hours) - soc) * capacityKWh;
+		// The exponential tail approaches 100% asymptotically. Allow the last
+		// one-millionth of capacity only within the interval's rated energy budget.
+		boolean full = target == 1.0 && demand - supply <= capacityKWh * FULL_CHARGE_TOLERANCE
+				&& demand <= powerKW * hours;
+		return supply >= demand || full
+				? new ChargingStep(demand, true) : new ChargingStep(supply, false);
 	}
 
-	// Function5: charge the bus
-	public void chargeBus() {
-		charge(chargingBus, queueChargingBus, finishedBus, numBusCharger, GlobalVariables.CHARGING_SPEED_BUS);
-		for (ElectricBus bus : finishedBus) bus.setState(Vehicle.BUS_TRIP);
+	// The three queues share the same energy limit and completion rule.
+	record ChargingStep(double energyKWh, boolean finished) {}
+
+	// --- Capacity, waiting times and prices ---
+
+	/** Whether this station has a charger that fits the vehicle. */
+	public boolean canCharge(ElectricVehicle ev) {
+		return ev instanceof ElectricBus ? numBusCharger > 0 : numL2 > 0 || numL3 > 0;
 	}
 
-	// Expected waiting time. Unit: hour
+	public int numCharger(int chargerType) {
+		switch(chargerType) {
+		  case ChargingStation.L2:
+			  return numL2;
+		  case ChargingStation.L3:
+			  return numL3;
+		  case ChargingStation.BUS:
+			  return numBusCharger;
+		  default:
+			  return 0;
+		}
+	}
+
+	public int numBusCharger() {
+		return this.numBusCharger;
+	}
+
+	public void updateCapacity() {
+		this.cachedL2Capacity = this.numL2 - this.chargingVehicleL2.size();
+		this.cachedL3Capacity = this.numL3 - this.chargingVehicleL3.size();
+		this.cachedBusCapacity =this.numBusCharger - this.chargingBus.size();
+	}
+
+	public int capacity() {
+		return cachedL2Capacity + cachedL3Capacity;
+	}
+
+	public int capacity(int chargerType) {
+		if (chargerType == BUS) return cachedBusCapacity;
+		if(chargerType == ChargingStation.L3)
+			return cachedL3Capacity;
+		else
+			return cachedL2Capacity;
+	}
+
+	public int capacityBus() {
+		return this.cachedBusCapacity;
+	}
+
+	public boolean hasChargingVehicles() {
+		return !queueChargingL2.isEmpty() || !queueChargingL3.isEmpty() || !queueChargingBus.isEmpty()
+				|| !chargingVehicleL2.isEmpty() || !chargingVehicleL3.isEmpty() || !chargingBus.isEmpty()
+				|| !toAddChargingEV.isEmpty() || !toAddChargingBus.isEmpty()
+				|| !finishedVehicleL2.isEmpty() || !finishedVehicleL3.isEmpty() || !finishedBus.isEmpty();
+	}
+
+	/** Estimated wait in hours, or -1 without L2 chargers. Allow 20 kWh per active car and 40 kWh per waiting car. */
 	public double waitingTimeL2() {
 		if (numL2 <= 0) return -1.0;
-		int numChargingVehicle = chargingVehicleL2.size(); // Number of vehicles that is being charging.
-		int numWaitingVehicle = queueChargingL2.size(); // Number of vehicles that in the queue.
+		int numChargingVehicle = chargingVehicleL2.size();
+		int numWaitingVehicle = queueChargingL2.size();
 		return (numChargingVehicle * 20.0 + numWaitingVehicle * 40.0) / (GlobalVariables.CHARGING_SPEED_L2 * numL2);
 	}
-	
+
+	/** Same demand estimate as L2, using the fast charging rate and number of L3 plugs. */
 	public double waitingTimeL3() {
 		if (numL3 <= 0) return -1.0;
-		int numChargingVehicle = chargingVehicleL3.size(); // number of vehicles that is being charging.
-		int numWaitingVehicle = queueChargingL3.size(); // number of vehicles that in the queue.
-		// assume each charging vehicle needs 20kWh more, each waiting vehicle needs 40kWh.
-		return (numChargingVehicle * 20.0 + numWaitingVehicle * 40.0) / (GlobalVariables.CHARGING_SPEED_DCFC * numL3); 
+		int numChargingVehicle = chargingVehicleL3.size();
+		int numWaitingVehicle = queueChargingL3.size();
+		return (numChargingVehicle * 20.0 + numWaitingVehicle * 40.0) / (GlobalVariables.CHARGING_SPEED_DCFC * numL3);
 	}
 
-	public int getID() {
-		return this.ID;
-	}
-
-	public void setCoord(Coordinate coord) {
-		this.coord = coord;
-	}
-
-	public Coordinate getCoord() {
-		return this.coord;
-	}
-	
-    public void setClosestRoad(int r, boolean goDest) {
-		if(goDest) this.closestArrivalRoad = r;
-		else this.closestDepartureRoad = r;
-	}
-	
-	public Integer getClosestRoad(boolean goDest) {
-		if(goDest) return this.closestArrivalRoad;
-		return this.closestDepartureRoad;
-	}
-	
-	public double getDistToRoad(boolean goDest) {
-		if (goDest) return distToArrivalRoad;
-		else return distToDepartureRoad;
-	}
-
-	public void setDistToRoad(double distToRoad, boolean goDest) {
-		if (goDest) this.distToArrivalRoad = distToRoad; 
-		else this.distToDepartureRoad = distToRoad;
-	}
-	
 	public double getPrice(int chargerType) {
 		switch(chargerType) {
 		  case ChargingStation.L2:
@@ -355,7 +360,7 @@ public class ChargingStation {
 			  return Double.MAX_VALUE;
 		}
 	}
-	
+
 	public boolean setPrice(int chargerType, double chargingPrice) {
 		switch(chargerType) {
 		  case ChargingStation.L2:
@@ -369,6 +374,22 @@ public class ChargingStation {
 			  return false;
 		}
 	}
+
+	public double getPriceL2() { return this.priceL2; }
+	public double getPriceL3() { return this.priceL3; }
+
+	// --- Queue and occupancy counts ---
+
+	public int getPendingEVCount() { return this.toAddChargingEV.size(); }
+	public int getPendingBusCount() { return this.toAddChargingBus.size(); }
+	public int getQueuedL2Count() { return this.queueChargingL2.size(); }
+	public int getQueuedL3Count() { return this.queueChargingL3.size(); }
+	public int getQueuedBusCount() { return this.queueChargingBus.size(); }
+	public int getChargingL2Count() { return this.chargingVehicleL2.size(); }
+	public int getChargingL3Count() { return this.chargingVehicleL3.size(); }
+	public int getChargingBusCount() { return this.chargingBus.size(); }
+
+	// --- Runtime reset and snapshot access ---
 
 	public void clearRuntimeState() {
 		this.queueChargingL2.clear();
@@ -388,8 +409,7 @@ public class ChargingStation {
 		this.numChargedCar.set(0);
 		this.numChargedBus.set(0);
 	}
-	
-	/* Getters and setters for save/load support */
+
 	public Random getRandom() { return this.rand; }
 	public void setRandom(Random r) { this.rand = r; }
 	public LinkedList<ElectricVehicle> getQueueL2() { return this.queueChargingL2; }
@@ -398,14 +418,4 @@ public class ChargingStation {
 	public ArrayList<ElectricVehicle> getChargingL2() { return this.chargingVehicleL2; }
 	public ArrayList<ElectricVehicle> getChargingL3() { return this.chargingVehicleL3; }
 	public ArrayList<ElectricBus> getChargingBus() { return this.chargingBus; }
-	public int getPendingEVCount() { return this.toAddChargingEV.size(); }
-	public int getPendingBusCount() { return this.toAddChargingBus.size(); }
-	public int getQueuedL2Count() { return this.queueChargingL2.size(); }
-	public int getQueuedL3Count() { return this.queueChargingL3.size(); }
-	public int getQueuedBusCount() { return this.queueChargingBus.size(); }
-	public int getChargingL2Count() { return this.chargingVehicleL2.size(); }
-	public int getChargingL3Count() { return this.chargingVehicleL3.size(); }
-	public int getChargingBusCount() { return this.chargingBus.size(); }
-	public double getPriceL2() { return this.priceL2; }
-	public double getPriceL3() { return this.priceL3; }
 }

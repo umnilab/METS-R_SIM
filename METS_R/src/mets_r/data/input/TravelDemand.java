@@ -14,22 +14,25 @@ import java.util.*;
 import org.json.simple.JSONObject;
 import org.json.simple.parser.JSONParser;
 
-/**
- * Read hourly demand into treemap with origin, destination zone indexes as the keys
- **/
-
+/** Loads private trips in hourly chunks and provides passenger demand by zone pair. */
 public class TravelDemand {
+	// --- Constants ---
+
 	private static final int DEFAULT_WAITING_THRESHOLD_SECONDS = 10 * 60;
+
+	// --- Private fields ---
+	// Private trips are indexed by minute, origin zone and vehicle ID.
 
 	private TreeMap<Integer, TreeMap<Integer, TreeMap<Integer, Integer>>> privateEVTravelDemandByOrigin;
 	private TreeMap<Integer, TreeMap<Integer, TreeMap<Integer, Integer>>> privateGVTravelDemandByOrigin;
 	private TreeMap<Integer, ArrayList<Double>> privateEVProfile;
-	
-	private TreeMap<Integer, TreeMap<Integer, ArrayList<Double>>> publicTravelDemand; // The outer key is the origin and the
-																				// inner key is the destination
-	private List<Integer> waitingThreshold;
+
+	// Public demand and sharing rates use origin, destination and hour.
+	private TreeMap<Integer, TreeMap<Integer, ArrayList<Double>>> publicTravelDemand;
 	private TreeMap<Integer, TreeMap<Integer, ArrayList<Double>>> sharePercentage;
-	
+	private List<Integer> waitingThreshold;
+
+	// Lookahead lines stay with their readers until the next chunk includes them.
 	private BufferedReader privateEVTripReader;
 	private BufferedReader privateGVTripReader;
 	private BufferedReader privateEVProfileReader;
@@ -38,9 +41,11 @@ public class TravelDemand {
 	private boolean privateEVTripReaderExhausted;
 	private boolean privateGVTripReaderExhausted;
 	private volatile boolean privateDemandActive;
-	
+
 	private volatile boolean closed = false;
 	private int hour;
+
+	// --- Demand reader lifecycle ---
 
 	public TravelDemand() {
 		ContextCreator.logger.info("Read demand.");
@@ -61,7 +66,23 @@ public class TravelDemand {
 		
 		hour = 0;
 	}
-	
+
+	public void close() {
+		closed = true;
+		closePrivateTripReaders();
+	}
+
+	private void closePrivateTripReaders() {
+		try {
+			if (this.privateEVTripReader != null) this.privateEVTripReader.close();
+			if (this.privateGVTripReader != null) this.privateGVTripReader.close();
+		} catch (IOException e) {
+			ContextCreator.logger.warn("Failed to close private-demand input", e);
+		}
+	}
+
+	// --- Hourly private trip loading ---
+
 	public void readPrivateDemandFile() {
 		try {
 			privateEVTripReader = new BufferedReader(new FileReader(GlobalVariables.EV_DEMAND_FILE));
@@ -113,38 +134,6 @@ public class TravelDemand {
 		
 	}
 
-	@SuppressWarnings("unchecked")
-	public void readPublicDemandFile() {
-		JSONParser parser = new JSONParser();
-		try {
-			Object obj;
-			try (FileReader demandReader =
-					new FileReader(GlobalVariables.RH_DEMAND_FILE)) {
-				obj = parser.parse(demandReader);
-			}
-			JSONObject jsonObject = (JSONObject) obj;
-
-			for (String OD : (Set<String>) jsonObject.keySet()) {
-				ArrayList<Double> value = parseHourlyValues(
-						jsonObject.get(OD), OD, false);
-				int[] od = parseODKey(OD);
-				int originInd = od[0];
-				int destInd = od[1];
-
-				if (!publicTravelDemand.containsKey(originInd)) {
-					publicTravelDemand.put(originInd, new TreeMap<Integer, ArrayList<Double>>());
-				}
-
-				publicTravelDemand.get(originInd).put(destInd, value);
-			}
-			
-		} catch (Exception e) {
-			throw new IllegalStateException(
-					"Failed to load ride-hailing demand from "
-							+ GlobalVariables.RH_DEMAND_FILE, e);
-		}
-	}
-	
 	public void loadPrivateDemandChunk() { // For loading the next hour demand
 		if (closed || !privateDemandActive) return; // stale or exhausted call
 		// Add the logger
@@ -223,6 +212,20 @@ public class TravelDemand {
 				Integer.parseInt(result[2]) + 1, Integer.parseInt(result[3]) + 1);
 	}
 
+	private static class PrivateTripRecord {
+		final int vehicleID;
+		final int timeIndex;
+		final int origin;
+		final int dest;
+
+		PrivateTripRecord(int vehicleID, int timeIndex, int origin, int dest) {
+			this.vehicleID = vehicleID;
+			this.timeIndex = timeIndex;
+			this.origin = origin;
+			this.dest = dest;
+		}
+	}
+
 	private void addPrivateDemand(TreeMap<Integer, TreeMap<Integer, TreeMap<Integer, Integer>>> demandByTimeAndOrigin,
 			int timeIndex, int vid, int origin, int dest) {
 		if (!demandByTimeAndOrigin.containsKey(timeIndex)) {
@@ -240,7 +243,127 @@ public class TravelDemand {
 			int earliestTimeToKeep) {
 		demandByTimeAndOrigin.headMap(earliestTimeToKeep).clear();
 	}
-	
+
+	private void updatePrivateDemandActive() {
+		this.privateDemandActive = !this.privateEVTripReaderExhausted || !this.privateGVTripReaderExhausted
+				|| !this.privateEVTravelDemandByOrigin.isEmpty() || !this.privateGVTravelDemandByOrigin.isEmpty();
+		if (!this.privateDemandActive) {
+			closePrivateTripReaders();
+		}
+	}
+
+	// --- Private demand and EV profiles ---
+
+	public boolean hasPrivateDemandAtTime(int timeIndex) {
+		if (!privateDemandActive) return false;
+		synchronized (this) {
+			return this.privateEVTravelDemandByOrigin.containsKey(timeIndex)
+					|| this.privateGVTravelDemandByOrigin.containsKey(timeIndex);
+		}
+	}
+
+	public boolean hasAnyPrivateDemand() {
+		return this.privateDemandActive;
+	}
+
+	public Map<Integer, Integer> getPrivateEVTravelDemand(int timeIndex, int originID) {
+		return getPrivateTravelDemandByOrigin(this.privateEVTravelDemandByOrigin, timeIndex, originID);
+	}
+
+	public Map<Integer, Integer> getPrivateGVTravelDemand(int timeIndex, int originID) {
+		return getPrivateTravelDemandByOrigin(this.privateGVTravelDemandByOrigin, timeIndex, originID);
+	}
+
+	private synchronized Map<Integer, Integer> getPrivateTravelDemandByOrigin(
+			TreeMap<Integer, TreeMap<Integer, TreeMap<Integer, Integer>>> demandByTimeAndOrigin,
+			int timeIndex, int originID) {
+		TreeMap<Integer, TreeMap<Integer, Integer>> demandAtTime = demandByTimeAndOrigin.get(timeIndex);
+		if (demandAtTime == null) {
+			return Collections.emptyMap();
+		}
+		TreeMap<Integer, Integer> demandAtOrigin = demandAtTime.remove(originID);
+		if (demandAtOrigin == null) {
+			return Collections.emptyMap();
+		}
+		if (demandAtTime.isEmpty()) {
+			demandByTimeAndOrigin.remove(timeIndex);
+			updatePrivateDemandActive();
+		}
+		return demandAtOrigin;
+	}
+
+	public ArrayList<Double> getPrivateEVProfile(int vehID){
+		if(privateEVProfile.containsKey(vehID))
+			return privateEVProfile.get(vehID);
+		else
+			return null;
+	}
+
+	// --- Public demand, sharing and waiting limits ---
+
+	@SuppressWarnings("unchecked")
+	public void readPublicDemandFile() {
+		JSONParser parser = new JSONParser();
+		try {
+			Object obj;
+			try (FileReader demandReader =
+					new FileReader(GlobalVariables.RH_DEMAND_FILE)) {
+				obj = parser.parse(demandReader);
+			}
+			JSONObject jsonObject = (JSONObject) obj;
+
+			for (String OD : (Set<String>) jsonObject.keySet()) {
+				ArrayList<Double> value = parseHourlyValues(
+						jsonObject.get(OD), OD, false);
+				int[] od = parseODKey(OD);
+				int originInd = od[0];
+				int destInd = od[1];
+
+				if (!publicTravelDemand.containsKey(originInd)) {
+					publicTravelDemand.put(originInd, new TreeMap<Integer, ArrayList<Double>>());
+				}
+
+				publicTravelDemand.get(originInd).put(destInd, value);
+			}
+
+		} catch (Exception e) {
+			throw new IllegalStateException(
+					"Failed to load ride-hailing demand from "
+							+ GlobalVariables.RH_DEMAND_FILE, e);
+		}
+	}
+
+	@SuppressWarnings("unchecked")
+	public void readSharePercentFile() {
+		JSONParser parser = new JSONParser();
+		try {
+			Object obj;
+			try (FileReader shareReader =
+					new FileReader(GlobalVariables.RH_SHARE_PERCENTAGE)) {
+				obj = parser.parse(shareReader);
+			}
+			JSONObject jsonObject = (JSONObject) obj;
+
+			for (String OD : (Set<String>) jsonObject.keySet()) {
+				ArrayList<Double> value = parseHourlyValues(
+						jsonObject.get(OD), OD, true);
+				int[] od = parseODKey(OD);
+				int originInd = od[0];
+				int destInd = od[1];
+
+				if (!sharePercentage.containsKey(originInd)) {
+					sharePercentage.put(originInd, new TreeMap<Integer, ArrayList<Double>>());
+				}
+
+				sharePercentage.get(originInd).put(destInd, value);
+			}
+		} catch (Exception e) {
+			throw new IllegalStateException(
+					"Failed to load ride-sharing percentages from "
+							+ GlobalVariables.RH_SHARE_PERCENTAGE, e);
+		}
+	}
+
 	public void readWaitTimeFile() {
 		File dataFile = new File(GlobalVariables.RH_WAITING_TIME);
 		CSVReader csvreader = null;
@@ -288,121 +411,6 @@ public class TravelDemand {
 			}
 		}
 	}
-	
-	@SuppressWarnings("unchecked")
-	public void readSharePercentFile() {
-		JSONParser parser = new JSONParser();
-		try {
-			Object obj;
-			try (FileReader shareReader =
-					new FileReader(GlobalVariables.RH_SHARE_PERCENTAGE)) {
-				obj = parser.parse(shareReader);
-			}
-			JSONObject jsonObject = (JSONObject) obj;
-
-			for (String OD : (Set<String>) jsonObject.keySet()) {
-				ArrayList<Double> value = parseHourlyValues(
-						jsonObject.get(OD), OD, true);
-				int[] od = parseODKey(OD);
-				int originInd = od[0];
-				int destInd = od[1];
-
-				if (!sharePercentage.containsKey(originInd)) {
-					sharePercentage.put(originInd, new TreeMap<Integer, ArrayList<Double>>());
-				}
-
-				sharePercentage.get(originInd).put(destInd, value);
-			}
-		} catch (Exception e) {
-			throw new IllegalStateException(
-					"Failed to load ride-sharing percentages from "
-							+ GlobalVariables.RH_SHARE_PERCENTAGE, e);
-		}
-	}
-	
-	public Map<Integer, Integer> getPrivateEVTravelDemand(int timeIndex, int originID) {
-		return getPrivateTravelDemandByOrigin(this.privateEVTravelDemandByOrigin, timeIndex, originID);
-	}
-	
-	public ArrayList<Double> getPrivateEVProfile(int vehID){
-		if(privateEVProfile.containsKey(vehID))
-			return privateEVProfile.get(vehID);
-		else
-			return null;
-	}
-	
-	public Map<Integer, Integer> getPrivateGVTravelDemand(int timeIndex, int originID) {
-		return getPrivateTravelDemandByOrigin(this.privateGVTravelDemandByOrigin, timeIndex, originID);
-	}
-
-	public boolean hasPrivateDemandAtTime(int timeIndex) {
-		if (!privateDemandActive) return false;
-		synchronized (this) {
-			return this.privateEVTravelDemandByOrigin.containsKey(timeIndex)
-					|| this.privateGVTravelDemandByOrigin.containsKey(timeIndex);
-		}
-	}
-
-	public boolean hasAnyPrivateDemand() {
-		return this.privateDemandActive;
-	}
-
-	private void updatePrivateDemandActive() {
-		this.privateDemandActive = !this.privateEVTripReaderExhausted || !this.privateGVTripReaderExhausted
-				|| !this.privateEVTravelDemandByOrigin.isEmpty() || !this.privateGVTravelDemandByOrigin.isEmpty();
-		if (!this.privateDemandActive) {
-			closePrivateTripReaders();
-		}
-	}
-
-	private synchronized Map<Integer, Integer> getPrivateTravelDemandByOrigin(
-			TreeMap<Integer, TreeMap<Integer, TreeMap<Integer, Integer>>> demandByTimeAndOrigin,
-			int timeIndex, int originID) {
-		TreeMap<Integer, TreeMap<Integer, Integer>> demandAtTime = demandByTimeAndOrigin.get(timeIndex);
-		if (demandAtTime == null) {
-			return Collections.emptyMap();
-		}
-		TreeMap<Integer, Integer> demandAtOrigin = demandAtTime.remove(originID);
-		if (demandAtOrigin == null) {
-			return Collections.emptyMap();
-		}
-		if (demandAtTime.isEmpty()) {
-			demandByTimeAndOrigin.remove(timeIndex);
-			updatePrivateDemandActive();
-		}
-		return demandAtOrigin;
-	}
-	
-	public double getPublicTravelDemand(int originID, int destID, int hour) {
-		if (publicTravelDemand.containsKey(originID)) {
-			if (publicTravelDemand.get(originID).containsKey(destID)) {
-				ArrayList<Double> values = publicTravelDemand.get(originID).get(destID);
-				if (hour >= 0 && hour < values.size()) {
-					return values.get(hour);
-				}
-
-			}
-		}
-		return 0d;
-	}
-	
-	public double getSharableRate(int originID, int destID, int hour) {
-		TreeMap<Integer, ArrayList<Double>> destinations = sharePercentage.get(originID);
-		if (destinations != null) {
-			ArrayList<Double> values = destinations.get(destID);
-			if (values != null && hour >= 0 && hour < values.size()) {
-				return values.get(hour);
-			}
-		}
-		return 0d;
-	}
-	
-	public int getWaitingThreshold(int hour) {
-		if (hour >= 0 && waitingThreshold.size() > hour) {
-			return waitingThreshold.get(hour);
-		}
-		return DEFAULT_WAITING_THRESHOLD_SECONDS;
-	}
 
 	private static int[] parseODKey(String key) {
 		if (key == null) throw new IllegalArgumentException("Null OD key");
@@ -449,31 +457,36 @@ public class TravelDemand {
 		return values;
 	}
 
-	private static class PrivateTripRecord {
-		final int vehicleID;
-		final int timeIndex;
-		final int origin;
-		final int dest;
+	// --- Hourly passenger demand queries ---
 
-		PrivateTripRecord(int vehicleID, int timeIndex, int origin, int dest) {
-			this.vehicleID = vehicleID;
-			this.timeIndex = timeIndex;
-			this.origin = origin;
-			this.dest = dest;
+	public double getPublicTravelDemand(int originID, int destID, int hour) {
+		if (publicTravelDemand.containsKey(originID)) {
+			if (publicTravelDemand.get(originID).containsKey(destID)) {
+				ArrayList<Double> values = publicTravelDemand.get(originID).get(destID);
+				if (hour >= 0 && hour < values.size()) {
+					return values.get(hour);
+				}
+
+			}
 		}
-	}
-	
-	public void close() {
-		closed = true;
-		closePrivateTripReaders();
+		return 0d;
 	}
 
-	private void closePrivateTripReaders() {
-		try {
-			if (this.privateEVTripReader != null) this.privateEVTripReader.close();
-			if (this.privateGVTripReader != null) this.privateGVTripReader.close();
-		} catch (IOException e) {
-			ContextCreator.logger.warn("Failed to close private-demand input", e);
+	public double getSharableRate(int originID, int destID, int hour) {
+		TreeMap<Integer, ArrayList<Double>> destinations = sharePercentage.get(originID);
+		if (destinations != null) {
+			ArrayList<Double> values = destinations.get(destID);
+			if (values != null && hour >= 0 && hour < values.size()) {
+				return values.get(hour);
+			}
 		}
+		return 0d;
+	}
+
+	public int getWaitingThreshold(int hour) {
+		if (hour >= 0 && waitingThreshold.size() > hour) {
+			return waitingThreshold.get(hour);
+		}
+		return DEFAULT_WAITING_THRESHOLD_SECONDS;
 	}
 }
