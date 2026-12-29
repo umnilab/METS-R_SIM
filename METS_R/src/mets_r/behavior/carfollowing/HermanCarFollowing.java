@@ -5,7 +5,7 @@ import mets_r.behavior.CarFollowingBehavior;
 import mets_r.mobility.Vehicle;
 import mets_r.mobility.Vehicle.FollowingLeader;
 
-/** Uses time headway to select emergency braking, free flow or a response to relative speed. */
+/** MITSIM headway regimes with a METS-R stopping constraint applied in every regime. */
 public final class HermanCarFollowing implements CarFollowingBehavior {
 	@Override
 	public String name() {
@@ -15,6 +15,11 @@ public final class HermanCarFollowing implements CarFollowingBehavior {
 	@Override
 	public double acceleration(Vehicle ego, FollowingLeader front) {
 		if (front == null) return ego.calcFreeFlowRate();
+		double request = clampAcceleration(ego, headwayResponse(ego, front));
+		return limitForStopping(ego, front, request);
+	}
+
+	private static double headwayResponse(Vehicle ego, FollowingLeader front) {
 		double acc;
 		double space = Math.max(0, front.gap());
 		double headway = space / Math.max(0.000005, ego.currentSpeed());
@@ -63,5 +68,39 @@ public final class HermanCarFollowing implements CarFollowingBehavior {
 			}
 		}
 		return acc;
+	}
+
+	/**
+	 * H_UPPER can put a stationary queue in free flow well inside the braking distance.
+	 * Keep the requested acceleration only if we can still stop after taking this step.
+	 */
+	private double limitForStopping(Vehicle ego, FollowingLeader front, double request) {
+		double dt = GlobalVariables.SIMULATION_STEP_SIZE;
+		double v = ego.currentSpeed();
+		double next = v + request * dt;
+		if (next <= 0) return request;
+
+		// Never count on the leader braking less strongly than the follower. A leader
+		// with better brakes can stop sooner, even if its usual deceleration is small.
+		double brake = -maxDeceleration(ego);
+		if (brake <= 0) return -brake;
+		double leaderBrake = Math.max(brake, Math.max(front.maxDeceleration(), -front.acceleration()));
+		double space = front.gap() - Math.max(0, GlobalVariables.HERMAN_MIN_GAP)
+				+ front.speed() * front.speed() / (2 * leaderBrake);
+
+		// Vehicle.move integrates the average of the two endpoint speeds, including
+		// the last step to zero. After paying v*dt/2, the remaining distance divided
+		// by dt must cover w + (w - dv) + ... for all positive terms, starting at
+		// the chosen next speed w. The integral plus the first term bounds this sum.
+		double budget = space / dt - v / 2;
+		double dv = brake * dt;
+		if (budget >= next * (1 + next / (2 * dv))) return request;
+		if (budget <= 0) return Math.max(-brake, -v / dt);
+
+		// Invert the arithmetic sum. With n positive terms, the largest budget
+		// before adding another term is dv * n * (n + 1) / 2.
+		double n = Math.max(1, Math.ceil(Math.sqrt(0.25 + 2 * budget / dv) - 0.5));
+		double safeSpeed = budget / n + (n - 1) * dv / 2;
+		return Math.max(-brake, Math.min(request, (safeSpeed - v) / dt));
 	}
 }

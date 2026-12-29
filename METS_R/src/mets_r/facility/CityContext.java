@@ -15,6 +15,7 @@ import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
 import java.util.Queue;
+import java.util.function.Predicate;
 
 import org.geotools.referencing.GeodeticCalculator;
 
@@ -1736,28 +1737,7 @@ public class CityContext extends ModelContext<Object> {
 				return this.coordOrigRoad_KeyCoord.get(coord);
 			}
 			else {
-				GeometryFactory geomFac = new GeometryFactory();
-				Geography<?> roadGeography = ContextCreator.getRoadGeography();
-				// Use a buffer for efficiency
-				Point point = geomFac.createPoint(coord);
-				Geometry buffer = point.buffer(GlobalVariables.SEARCHING_BUFFER);
-				double minDist = Double.MAX_VALUE;
-				Road nearestRoad = null;
-		
-				// Nearest road was found based on distance from junction
-				int num_tried = 0;
-				while (nearestRoad == null && num_tried < 5) {
-					for (Road road : roadGeography.getObjectsWithin(buffer.getEnvelopeInternal(), Road.class)) {
-						double thisDist = this.getDistance(coord, road.getStartCoord());
-						if ((thisDist < minDist || (thisDist == minDist && road.getID() < nearestRoad.getID())) && road.canBeOrigin() && road != excludedRoad) { 
-							minDist = thisDist;
-							nearestRoad = road;
-						}
-					}
-					num_tried += 1;
-					buffer = point.buffer((num_tried + 1) * GlobalVariables.SEARCHING_BUFFER);
-				}
-				
+				Road nearestRoad = findOriginRoad(coord, road -> road != excludedRoad);
 				if (nearestRoad == null) {
 					ContextCreator.logger.error(
 							"CityContext: findRoadAtCoordinates (Coordinate coord, boolean " + toDest+ "): ERROR: couldn't find a road at these coordinates:\n\t"
@@ -1769,6 +1749,27 @@ public class CityContext extends ModelContext<Object> {
 				return nearestRoad;
 			}
 		}
+	}
+
+	/** The road with the nearest start that can be an origin and is usable for the caller, or null. */
+	public Road findOriginRoad(Coordinate coord, Predicate<Road> usable) {
+		Geography<?> roadGeography = ContextCreator.getRoadGeography();
+		Point point = new GeometryFactory().createPoint(coord);
+		double minDist = Double.MAX_VALUE;
+		Road nearestRoad = null;
+		// Use a buffer for efficiency
+		for (int i = 1; nearestRoad == null && i <= 5; i++) {
+			Geometry buffer = point.buffer(i * GlobalVariables.SEARCHING_BUFFER);
+			for (Road road : roadGeography.getObjectsWithin(buffer.getEnvelopeInternal(), Road.class)) {
+				double thisDist = this.getDistance(coord, road.getStartCoord());
+				if ((thisDist < minDist || (thisDist == minDist && road.getID() < nearestRoad.getID()))
+						&& road.canBeOrigin() && usable.test(road)) {
+					minDist = thisDist;
+					nearestRoad = road;
+				}
+			}
+		}
+		return nearestRoad;
 	}
 
 	public void clearRoadLookupCaches() {

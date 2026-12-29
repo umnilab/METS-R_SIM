@@ -60,13 +60,6 @@ public final class AhmedLaneChanging implements LaneChangingBehavior {
 	// --- Required and discretionary moves ---
 
 	private static void mandatoryChange(Vehicle ego, Lane target) {
-		if (ego.isWithinNoLaneChangingArea()) {
-			ego.laneChange.nosing = false;
-			if (ego.isLaneClear(target)) {
-				ego.changeLane(target);
-			}
-			return;
-		}
 		double newDistance = ego.distanceInNewLane(target);
 		Vehicle lead = ego.leadVehicle(target, newDistance);
 		Vehicle lag = ego.lagVehicle(target, newDistance);
@@ -75,7 +68,8 @@ public final class AhmedLaneChanging implements LaneChangingBehavior {
 			if (ego.changeLane(target)) {
 				ego.laneChange.nosing = false;
 			}
-		} else if (ego.distFraction() < GlobalVariables.critDisFraction) {
+		} else if (ego.distFraction() < GlobalVariables.critDisFraction
+				|| ego.getDistanceToNextJunction() < ego.laneChangeRoom()) {
 			ego.laneChange.nosing = true;
 		}
 	}
@@ -106,30 +100,55 @@ public final class AhmedLaneChanging implements LaneChangingBehavior {
 
 	// --- Nosing and yielding ---
 
-	/** Follows the leader in the target lane, and asks a follower that is too close to make room. */
+	/** Follows the leader in the target lane, and asks the follower there to make room if it can. */
 	private static double nosing(Vehicle ego) {
 		Lane target = ego.tempLane();
 		if (target == null) return Double.POSITIVE_INFINITY;
 		double newDistance = ego.distanceInNewLane(target);
 		Vehicle lead = ego.leadVehicle(target, newDistance);
 		Vehicle lag = ego.lagVehicle(target, newDistance);
-		if (lag != null) {
-			double gap = ego.lagGap(lag, newDistance);
-			if (gap < mandatoryLagGap(ego, lag, newDistance)) {
-				lag.laneChange.accelerationAdvice = Math.min(lag.laneChange.accelerationAdvice,
-						followAcrossLanes(lag, ego, gap));
-			}
+		// Two level vehicles that need each other's lane would both follow the other.
+		// The one with the lower ID goes first, as in LC2013.
+		Vehicle level = isLevelSwap(ego, lead, newDistance) ? lead : isLevelSwap(ego, lag, newDistance) ? lag : null;
+		if (level != null) {
+			boolean first = ego.getID() < level.getID();
+			lead = first ? null : level;
+			lag = first ? level : null;
+		}
+		if (lag != null && canStopBehind(ego, lag, newDistance)) {
+			lag.laneChange.accelerationAdvice = Math.min(lag.laneChange.accelerationAdvice,
+					followAcrossLanes(lag, ego, ego.lagGap(lag, newDistance)));
 		}
 		return lead == null ? Double.POSITIVE_INFINITY
 				: followAcrossLanes(ego, lead, ego.leadGap(lead, newDistance));
 	}
 
-	/** Car following behind a vehicle in the adjacent lane, with no more than MITSIM's
-	 * normal braking for that speed (Table C.4). */
+	/** Rounding can put a level vehicle on either side, so it may be found as leader or follower. */
+	private static boolean isLevelSwap(Vehicle ego, Vehicle other, double newDistance) {
+		return other != null && Math.abs(other.getDistanceToNextJunction() - newDistance) < 1e-6
+				&& other.tempLane() == ego.getLane();
+	}
+
+	/**
+	 * Whether nosing is feasible: with normal braking the follower ends up behind this vehicle,
+	 * which may still move up to the junction. Otherwise the follower has to pass first. If both
+	 * waited side by side, neither could move.
+	 */
+	private static boolean canStopBehind(Vehicle ego, Vehicle lag, double remaining) {
+		double room = Math.max(0.0, remaining - GlobalVariables.NO_LANECHANGING_LENGTH);
+		double speed = lag.currentSpeed();
+		return ego.lagGap(lag, remaining) + room - 0.5 * speed * speed / normalBraking(lag) >= GlobalVariables.MIN_LAG;
+	}
+
+	/** Car following behind a vehicle in the adjacent lane, with no more than normal braking. */
 	private static double followAcrossLanes(Vehicle ego, Vehicle front, double gap) {
+		return Math.max(-normalBraking(ego), ego.calcCarFollowingRate(front, gap));
+	}
+
+	/** MITSIM's normal braking for the current speed (Table C.4). */
+	private static double normalBraking(Vehicle ego) {
 		double speed = ego.currentSpeed();
-		double normalBraking = speed > 12.2 ? 1.46 : speed > 6.1 ? 2.04 : 2.38;
-		return Math.max(-normalBraking, ego.calcCarFollowingRate(front, gap));
+		return speed > 12.2 ? 1.46 : speed > 6.1 ? 2.04 : 2.38;
 	}
 
 	// --- Minimum lead and lag gaps in meters (equations 3.19 and 3.20, Table C.10) ---

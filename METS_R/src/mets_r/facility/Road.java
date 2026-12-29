@@ -893,19 +893,6 @@ public class Road {
 		return best;
 	}
 
-	/** Return any other vehicle currently reserving the supplied lane. */
-	public synchronized Vehicle getLaneChangeReservationBlocker(
-			Lane targetLane, Vehicle requester) {
-		if (targetLane == null || targetLane.getRoad() != this) return null;
-		TreeMap<Integer, Vehicle> laneReservations =
-				this.laneChangeReservations.get(targetLane.getID());
-		if (laneReservations == null) return null;
-		for (Vehicle candidate : laneReservations.values()) {
-			if (candidate != null && candidate != requester) return candidate;
-		}
-		return null;
-	}
-
 	private synchronized ArrayList<Vehicle> activeLaneChangeVehicles() {
 		TreeMap<Integer, Vehicle> vehiclesByID = new TreeMap<Integer, Vehicle>();
 		for (TreeMap<Integer, Vehicle> laneReservations : this.laneChangeReservations.values()) {

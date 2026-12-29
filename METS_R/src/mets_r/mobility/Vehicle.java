@@ -39,10 +39,9 @@ import org.geotools.api.referencing.operation.TransformException;
  * {@code LANE_CHANGING_MODEL} in Data.properties.
  *
  * Car-following models:
- * - {@code HERMAN}: the original METS-R car-following formulation. It uses
- *   power-law acceleration/deceleration terms based on speed difference,
- *   spacing, and the locally calibrated alpha/beta/gamma parameters. This is
- *   the most compact model and preserves historical METS-R behavior.
+ * - {@code HERMAN}: a headway-based model with a power-law response to
+ *   relative speed and spacing. METS-R limits its acceleration when the
+ *   requested next speed would leave too little distance to stop.
  * - {@code KRAUSS}: a SUMO-style collision-avoidance model. It selects a
  *   next-step speed from free-flow desire, acceleration limits, safe velocity,
  *   tau, minGap, driver imperfection sigma, and normal/apparent/emergency
@@ -885,9 +884,8 @@ public class Vehicle {
 			fallbackCoord = excludedRoad.getStartCoord();
 		}
 		if (fallbackCoord == null) return null;
-		Road nearbyRoad = ContextCreator.getCityContext().findRoadAtCoordinates(
-				fallbackCoord, false, excludedRoad);
-		return isDeparturableRoad(nearbyRoad) ? nearbyRoad : null;
+		return ContextCreator.getCityContext().findOriginRoad(fallbackCoord,
+				road -> road != excludedRoad && isDeparturableRoad(road));
 	}
 
 	private boolean requeueFromDeparturableRoadForReroute(String source) {
@@ -918,12 +916,25 @@ public class Vehicle {
 	/** Try the preferred departure lane, then the other lanes on the road until one admits this vehicle. */
 	public boolean enterNetwork(Road road) {
 		Lane preferred = selectAccessibleDepartureLane(road);
-		if (enterNetwork(road, preferred, EntryMode.AUTOMATIC)) return true;
+		if (!isNeededForLaneChange(road, preferred) && enterNetwork(road, preferred, EntryMode.AUTOMATIC)) return true;
 		if (road == null || this.isOnRoad()) return false;
 		// A queue belongs to the road. A full preferred lane must not hide an
 		// available lane; each alternative still passes all normal entry checks.
 		for (Lane candidate : road.getLanes()) {
-			if (candidate != preferred && enterNetwork(road, candidate, EntryMode.AUTOMATIC)) return true;
+			if (candidate != preferred && !isNeededForLaneChange(road, candidate)
+					&& enterNetwork(road, candidate, EntryMode.AUTOMATIC)) return true;
+		}
+		return false;
+	}
+
+	/**
+	 * Whether a vehicle on this short road still has to change into the lane. A vehicle departing
+	 * there may need the opposite change, and the two would not have the room to exchange lanes.
+	 */
+	private boolean isNeededForLaneChange(Road road, Lane lane) {
+		if (lane == null || lane.getLength() >= this.laneChangeRoom()) return false;
+		for (Vehicle other = road.firstVehicle(); other != null; other = other.macroTrailing()) {
+			if (!other.isInCorrectLane() && other.tempLane() == lane) return true;
 		}
 		return false;
 	}
@@ -1815,6 +1826,7 @@ public class Vehicle {
 		}
 		Lane bestCandidate = null;
 		boolean bestCanReachFollowingRoad = false;
+		int bestCrampedLaneChanges = Integer.MAX_VALUE;
 		long bestTotalLaneChanges = Long.MAX_VALUE;
 		int bestFollowingRoadLaneChanges = Integer.MAX_VALUE;
 		int bestCurrentRoadLaneChanges = Integer.MAX_VALUE;
@@ -1833,6 +1845,8 @@ public class Vehicle {
 			boolean canReachFollowingRoad = followingRoad == null
 					|| followingRoadLaneChanges != Integer.MAX_VALUE;
 			int effectiveFollowingChanges = followingRoad == null ? 0 : followingRoadLaneChanges;
+			int crampedLaneChanges = this.crampedLaneChanges(currentRoadLaneChanges, sourceLane)
+					+ (followingRoad == null ? 0 : this.crampedLaneChangesAfter(candidate, 1));
 			long totalLaneChanges = canReachFollowingRoad
 					? (long) currentRoadLaneChanges + effectiveFollowingChanges
 					: Long.MAX_VALUE;
@@ -1846,6 +1860,8 @@ public class Vehicle {
 				better = true;
 			} else if (canReachFollowingRoad != bestCanReachFollowingRoad) {
 				better = canReachFollowingRoad;
+			} else if (crampedLaneChanges != bestCrampedLaneChanges) {
+				better = crampedLaneChanges < bestCrampedLaneChanges;
 			} else if (totalLaneChanges != bestTotalLaneChanges) {
 				better = totalLaneChanges < bestTotalLaneChanges;
 			} else if (effectiveFollowingChanges != bestFollowingRoadLaneChanges) {
@@ -1861,6 +1877,7 @@ public class Vehicle {
 			if (better) {
 				bestCandidate = candidate;
 				bestCanReachFollowingRoad = canReachFollowingRoad;
+				bestCrampedLaneChanges = crampedLaneChanges;
 				bestTotalLaneChanges = totalLaneChanges;
 				bestFollowingRoadLaneChanges = effectiveFollowingChanges;
 				bestCurrentRoadLaneChanges = currentRoadLaneChanges;
@@ -1868,6 +1885,39 @@ public class Vehicle {
 			}
 		}
 		return bestCandidate;
+	}
+
+	/** Length that a lane change needs if someone is alongside: two vehicles in a row, as in SUMO. */
+	public double laneChangeRoom() {
+		return 2.0 * (this.length() + GlobalVariables.NO_LANECHANGING_LENGTH);
+	}
+
+	/** Lane changes that do not fit on this road. Two vehicles could block each other there. */
+	private int crampedLaneChanges(int changes, Lane lane) {
+		return Math.max(0, changes - (int) (lane.getLength() / this.laneChangeRoom()));
+	}
+
+	/**
+	 * Lane changes that will not fit after entering a road of the route in this lane.
+	 * On a road without room for any change it is too late to prepare for the next one,
+	 * so look past such roads.
+	 */
+	private int crampedLaneChangesAfter(Lane entry, int roadIndex) {
+		if (roadIndex + 1 >= this.roadPath.size()) return 0;
+		Road entryRoad = entry.getRoad();
+		boolean lookFurther = entry.getLength() < this.laneChangeRoom();
+		int best = Integer.MAX_VALUE;
+		for (Lane exit : entryRoad.getLanes()) {
+			int cramped = this.crampedLaneChanges(
+					Math.abs(entryRoad.getLaneIndex(entry) - entryRoad.getLaneIndex(exit)), entry);
+			if (cramped >= best) continue;
+			for (Lane successor : this.roadPath.get(roadIndex + 1).getLanes()) {
+				if (!this.isDirectLaneTransition(exit, successor)) continue;
+				best = Math.min(best, cramped
+						+ (lookFurther ? this.crampedLaneChangesAfter(successor, roadIndex + 1) : 0));
+			}
+		}
+		return best == Integer.MAX_VALUE ? 0 : best;
 	}
 
 	private int laneChangesNeededOnCurrentRoad(Lane sourceLane, Lane nextRoadLane) {
@@ -2381,15 +2431,22 @@ public class Vehicle {
 	}
 
 	/** Kinematics by value so a worker never dereferences another road's moving vehicle.
-	 * Gap is signed at a lane entrance and nonnegative at a following vehicle. */
-	public record FollowingLeader(double gap, double speed, double acceleration, double deceleration) {
+	 * Gap is signed at a lane entrance and nonnegative at a following vehicle.
+	 * Normal and maximum deceleration are both positive magnitudes in m/s². */
+	public record FollowingLeader(double gap, double speed, double acceleration, double deceleration,
+			double maxDeceleration) {
+		public FollowingLeader(double gap, double speed, double acceleration, double deceleration) {
+			this(gap, speed, acceleration, deceleration, deceleration);
+		}
+
 		private FollowingLeader aheadBy(double distance) {
-			return new FollowingLeader(Math.max(0.0, distance + gap), speed, acceleration, deceleration);
+			return new FollowingLeader(Math.max(0.0, distance + gap), speed, acceleration, deceleration, maxDeceleration);
 		}
 	}
 
 	public FollowingLeader followingLeader(double gap) {
-		return new FollowingLeader(gap, currentSpeed_, accRate_, Math.max(0.1, -effectiveNormalDeceleration()));
+		return new FollowingLeader(gap, currentSpeed_, accRate_, Math.max(0.1, -effectiveNormalDeceleration()),
+				Math.max(0.1, -effectiveMaxDeceleration()));
 	}
 
 	/**
@@ -2799,20 +2856,6 @@ public class Vehicle {
 	public boolean isWithinNoLaneChangingArea() {
 		return this.getLane() != null && Double.isFinite(this.distance_)
 				&& this.distance_ <= this.mandatoryLaneChangePreparationDistance();
-	}
-
-	/**
-	 * A lane is clear only when it has no physical occupant.
-	 * Active lane changes count as occupants even though their vehicles remain in
-	 * their source-lane lists until the physical maneuver completes.
-	 */
-	public boolean isLaneClear(Lane targetLane) {
-		Road targetRoad = targetLane == null ? null : targetLane.getRoad();
-		return targetRoad != null
-				&& targetLane.nVehicles() == 0
-				&& targetLane.firstVehicle() == null
-				&& targetLane.lastVehicle() == null
-				&& targetRoad.getLaneChangeReservationBlocker(targetLane, this) == null;
 	}
 
 	/** Begin a physical lane-change maneuver; lane-list membership swaps at completion. */
@@ -3432,15 +3475,37 @@ public class Vehicle {
 	}
 
 	// Two vehicles preparing opposite lane changes can hold each other indefinitely.
-	// Only request early recovery when the actual lane can serve the same route.
+	// Only request early recovery when the actual lane can serve the same route,
+	// or when the road is too short for them to exchange lanes.
 	private boolean canRecoverBlockedLaneChange() {
-		if (this.stuckTime * GlobalVariables.SIMULATION_STEP_SIZE < BLOCKED_LANE_CHANGE_WAIT_SECONDS
-				|| this.getLane().firstVehicle() != this || this.road.getControlType() == Road.COSIM
-				|| !this.pathStartsWithCurrentAnd(this.nextRoad_)) return false;
+		if (!this.isBlockedAtLaneFront() || !this.pathStartsWithCurrentAnd(this.nextRoad_)) return false;
 		for (Lane successor : this.nextRoad_.getLanes()) {
 			if (this.isFeasibleRecoveryTransition(successor)) return true;
 		}
-		return false;
+		return this.mustGiveUpLaneExchange();
+	}
+
+	private boolean isBlockedAtLaneFront() {
+		return this.stuckTime * GlobalVariables.SIMULATION_STEP_SIZE >= BLOCKED_LANE_CHANGE_WAIT_SECONDS
+				&& this.getLane().firstVehicle() == this && this.road.getControlType() != Road.COSIM;
+	}
+
+	/**
+	 * Whether this vehicle and the one beside it need each other's lane on a road too short for that,
+	 * and this one has to take another route: the one in front, or the one with the lower ID if they
+	 * are level. If that one has found no other route, the other one has to.
+	 */
+	private boolean mustGiveUpLaneExchange() {
+		Lane target = this.tempLane();
+		if (target == null || !this.isBlockedAtLaneFront()) return false;
+		Vehicle other = target.firstVehicle();
+		if (other == null || other.tempLane() != this.getLane() || !other.isBlockedAtLaneFront()) return false;
+		// The road has to hold the vehicles, and then leave them the room for a lane change.
+		double needed = (this.length() + this.laneChangeRoom() + other.length() + other.laneChangeRoom()) / 2;
+		if (Math.min(this.getLane().getLength(), target.getLength()) >= needed) return false;
+		double ahead = other.distance_ - this.distanceInNewLane(target);
+		return other.missedLaneRecoveryInitialAttempted
+				|| (Math.abs(ahead) < 1e-6 ? this.getID() < other.getID() : ahead > 0);
 	}
 
 	private boolean hasIncompleteMandatoryLaneChange() {
@@ -4205,24 +4270,29 @@ public class Vehicle {
 
 		boolean recovered = false;
 		boolean roadPatienceAttempted = false;
+		boolean givesUpExchange = missedLaneRequested && this.mustGiveUpLaneExchange();
+		Road previousNextRoad = this.nextRoad_;
 		if (roadPatienceRequested
 				&& this.isRoadTraversalPatienceDepletedAtLaneFront()
 				&& this.destRoad_ != null
 				&& !this.roadPatienceRecoveryResolved) {
 			roadPatienceAttempted = true;
 			this.roadPatienceLastRecoveryTick = ContextCreator.getCurrentTick();
-			Road previousNextRoad = this.nextRoad_;
 			recovered = this.installBestReroutedSuccessor(this.legalSuccessorLanes(),
 					this.nextRoad_, true, 1.2 * this.length(), recoveryPathCache);
 			if (recovered) {
-				ContextCreator.logger.warn("STUCK_VEHICLE_REROUTED" + stuckVehicleDetails()
-						+ " previousNextRoad=" + Road.label(previousNextRoad));
 				this.roadPatienceRecoveryResolved = true;
 				this.latchRoadTraversalRecovery();
 			}
 		}
-		if (missedLaneRequested && !recovered) {
+		// Patience can run out before the vehicle asks for this itself. Try the exits of its own
+		// lane, blocked or not, before the fallback below takes it off the road.
+		if ((missedLaneRequested || roadPatienceAttempted) && !recovered) {
 			recovered = this.performMissedLaneTransitionRecovery(recoveryPathCache);
+		}
+		if (recovered && (roadPatienceAttempted || givesUpExchange) && this.nextRoad_ != previousNextRoad) {
+			ContextCreator.logger.warn("STUCK_VEHICLE_REROUTED" + stuckVehicleDetails()
+					+ " previousNextRoad=" + Road.label(previousNextRoad));
 		}
 		if (roadPatienceAttempted && !recovered
 				&& this.isRoadTraversalPatienceDepletedAtLaneFront()
@@ -4273,7 +4343,8 @@ public class Vehicle {
 				|| this.road.getNumberOfLanes() <= 1
 				|| this.getNextLane() == null
 				|| this.getNextLane().getRoad() != this.nextRoad_
-				|| !this.currentRoadHasLaneConnectingTo(this.getNextLane());
+				|| !this.currentRoadHasLaneConnectingTo(this.getNextLane())
+				|| this.mustGiveUpLaneExchange();
 		boolean finalAttempt = this.isRoadTraversalPatienceDepletedAtLaneFront();
 		if (!noRemainingLaneChangeOpportunity && !finalAttempt) {
 			return false;
@@ -4549,7 +4620,9 @@ public class Vehicle {
 			if (successorRoad == null || successorRoad == excludedRoad) {
 				continue;
 			}
-			if (requireEntranceGap && this.entranceGap(successor) < requiredGap) {
+			// An empty lane is free even if it is shorter than the required gap.
+			if (requireEntranceGap && this.entranceGap(successor)
+					< Math.min(requiredGap, successor.getLength())) {
 				continue;
 			}
 			Lane current = bestLaneBySuccessorRoad.get(successorRoad.getID());

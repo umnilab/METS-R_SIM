@@ -29,6 +29,7 @@ connections on `NETWORK_LISTEN_PORT = 51671`. Assign a different port to each co
 | `RH_DEMAND_FACTOR` | Multiplier for ride-hailing demand. |
 | `EV_BATTERY`, `TAXI_BATTERY`, `BUS_BATTERY` | Battery capacities in kWh for private EVs, taxis and buses. |
 | `CAR_FOLLOWING_MODEL` | Select `HERMAN`, `KRAUSS`, `IDM`, `WIEDEMANN74` or `WIEDEMANN99`. |
+| `HERMAN_MIN_GAP` | Bumper clearance in metres for [predictive stopping](driver-models.md#predictive-stopping-for-herman). Defaults to 2.5 when omitted. Applies only to `HERMAN`. |
 | `LANE_CHANGING_MODEL` | Select `AHMED` or `LC2013`. |
 | `K_SHORTEST_PATH` | With `true`, drivers choose among the `K_VALUE` fastest routes by a logit model with scale `THETA_LOGIT` (per second). With `false`, they take the fastest route. |
 

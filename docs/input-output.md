@@ -58,14 +58,24 @@ such as `agg_output/4000_40/`. Use the CSV headers for exact field names.
 | `UnfinishedTripLog` | Trips still active when the simulation ends. |
 
 When investigating a long trip, search the simulator log for `STUCK_VEHICLE_`.
-After a vehicle exhausts `MAX_ROAD_TRAVERSAL_PATIENCE`, the simulator can
-choose a different next road (`STUCK_VEHICLE_REROUTED`), queue the vehicle
-to depart again (`STUCK_VEHICLE_REQUEUED`), or take it off the road if no
-departure is possible (`STUCK_VEHICLE_QUARANTINED`). A quarantined vehicle
-has no recorded arrival. The warnings include the tick, vehicle and road IDs,
-and the current standstill duration. Moving more than one millimeter in a
-tick resets that duration. Once the vehicle reaches the threshold, it remains
-eligible for intervention at the front of its lane on that road.
+After a vehicle exhausts `MAX_ROAD_TRAVERSAL_PATIENCE`, the simulator takes the
+first of these steps that is possible:
+
+1. It chooses a different next road that the vehicle's own lane leads to
+   (`STUCK_VEHICLE_REROUTED`). If that road is full, the vehicle waits for it.
+2. It queues the vehicle to depart again (`STUCK_VEHICLE_REQUEUED`), from the last
+   road on its way that is long enough for a departure, or else the nearest one.
+3. It takes the vehicle off the road (`STUCK_VEHICLE_QUARANTINED`). A quarantined
+   vehicle has no recorded arrival.
+
+`STUCK_VEHICLE_REROUTED` can also appear after only 30 seconds, when two vehicles
+need each other's lane on a road too short for that. See
+[Short roads](driver-models.md#short-roads).
+
+The warnings include the tick, vehicle and road IDs, and the current standstill
+duration. Moving more than one millimeter in a tick resets that duration. Once
+the vehicle reaches the threshold, it remains eligible for intervention at the
+front of its lane on that road.
 
 A private EV that charges after its trip has ended drives back to its destination.
 `EVLog` records both legs with `tripType` 4 (charging), and the `arrivedPrivateEVTrip`

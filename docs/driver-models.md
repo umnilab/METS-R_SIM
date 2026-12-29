@@ -35,12 +35,23 @@ accept smaller gaps close to the junction.
 | Distance term | none | `MLCgamma` | 2.691e-4 per m² | 2.5e-5 per ft² |
 
 A driver who needs to change but finds no gap starts nosing once less than
-`critDisFraction` of the road is left. The nosing driver follows the leader
-in the target lane as well as its own leader, and asks a follower that is
-too close to make room. The follower then treats the nosing vehicle as an
-additional leader. For this, neither driver brakes harder than MITSIM's normal
-rate: 2.38 m/s² up to 6.1 m/s, 2.04 m/s² up to 12.2 m/s and 1.46 m/s² above
-that. Both still brake as hard as their own leader requires.
+`critDisFraction` of the road is left, or less than the
+[room for a lane change](#short-roads). The nosing driver follows the leader
+in the target lane as well as its own leader. The follower in that lane yields:
+it treats the nosing vehicle as an additional leader. For this, neither driver
+brakes harder than MITSIM's normal rate: 2.38 m/s² up to 6.1 m/s, 2.04 m/s² up
+to 12.2 m/s and 1.46 m/s² above that. Both still brake as hard as their own
+leader requires.
+
+The follower yields only while nosing is feasible. MITSIM decides this from the
+speeds. METS-R uses the positions, because a vehicle in the wrong lane has to
+stop before the junction: with normal braking, the follower must be able to stop
+behind the farthest point that the nosing vehicle can still reach. Otherwise the
+follower passes first.
+
+Two vehicles exactly side by side may each need the other's lane. The thesis
+does not say which of them noses and which one yields. In METS-R the vehicle
+with the lower ID goes first, as in LC2013.
 
 METS-R uses [its own rules](configuration.md) to decide when a driver looks
 for a gap. It leaves out MITSIM's probabilities of attempting a required change
@@ -107,11 +118,40 @@ longer than usual only below about 2.3 m/s.
 - A vehicle that is short of road slows down, so that the changes its route
   still needs fit into the road that is left. On a very short road it
   therefore steers more sharply than the S-curve.
+- A vehicle in a lane that does not lead to its next road stops
+  `NO_LANECHANGING_LENGTH` (2.5 m) plus 0.1 m before the junction and waits
+  there for a gap. If none comes within `MAX_ROAD_TRAVERSAL_PATIENCE`, it takes
+  [another route](input-output.md#aggregate-reports) through an exit of its own
+  lane.
 - Within 1 m of the end of its lane, a vehicle no longer starts a change. If
   the lane does not lead to its next road, it takes another route from there.
 
 SUMO has a similar option, `lcMaxSpeedLatStanding = 0`. In SUMO 1.18, a change
 that has started still continues at 0.5 m/s while the vehicle stands.
+
+### Short roads
+
+Two vehicles side by side can exchange lanes only after one of them has moved
+ahead by its length and a gap. METS-R therefore counts on
+2 × (vehicle length + `NO_LANECHANGING_LENGTH`) of road for each lane change,
+the distance that SUMO uses at standstill. That is 16 m for a 5.5 m car. Where
+the road is shorter, both models avoid lane changes:
+
+- If the route needs another lane soon, the driver changes on a road with enough
+  room, before or after the short one. This comes before making as few changes
+  as possible.
+- A vehicle that departs on a short road leaves a lane free if another vehicle on
+  that road still has to change into it.
+
+Some networks still force a change on a short road. Two 5.5 m cars that stand
+side by side can exchange lanes there if about 10 m (`AHMED`) or 14 m (`LC2013`)
+are left to the junction. With less road, they block each other.
+
+On roads shorter than one vehicle length plus the distance above (21.5 m for
+5.5 m cars), such a block ends early. Once both vehicles have stood still for
+30 seconds, the one in front takes another route, or the one with the lower ID
+if they are level. If its lane leads to no other route, the other vehicle takes
+one instead. If neither can, they wait for `MAX_ROAD_TRAVERSAL_PATIENCE`.
 
 ## Car following
 
@@ -121,7 +161,7 @@ of METS-R. The comparisons below concern native driving on a level road.
 
 | Model | Decision and interpretation |
 | --- | --- |
-| `HERMAN` | The [Gazis–Herman–Rothery response](https://link.springer.com/article/10.1007/s13676-014-0045-5) with the headway regimes and coefficients of MITSIM ([Yang 1997](https://dspace.mit.edu/handle/1721.1/10360), pages 62–63). It applies between `H_LOWER` and `H_UPPER`. Acceleration and braking have separate coefficients. The response is instantaneous, with no explicit delayed stimulus history. Drivers ignore a leader beyond `H_UPPER`, so they often brake too late for a standing queue. |
+| `HERMAN` | Between `H_LOWER` and `H_UPPER` the driver uses a [Gazis–Herman–Rothery response](https://link.springer.com/article/10.1007/s13676-014-0045-5) with separate coefficients for acceleration and braking. The headway regimes come from MITSIM ([Yang 1997](https://dspace.mit.edu/handle/1721.1/10360), pages 62–63). METS-R uses the current stimulus without an explicit reaction delay and applies a [predictive stopping constraint](#predictive-stopping-for-herman) in all three regimes. |
 | `KRAUSS` | [Ballistic safe speed](https://github.com/eclipse-sumo/sumo/blob/v1_18_0/src/microsim/cfmodels/MSCFModel.cpp#L784-L906) uses the gap after subtracting `KRAUSS_MIN_GAP`, the leader's stopping distance and the follower's headway. [Driver imperfection](https://github.com/eclipse-sumo/sumo/blob/v1_18_0/src/microsim/cfmodels/MSCFModel_Krauss.cpp#L63-L142) is sampled once per action interval. Safety limits still apply every tick. A positive interval in seconds rounds to a whole number of simulation steps. The effective headway is at least the configured interval and simulation step. |
 | `IDM` | The [Intelligent Driver Model](https://github.com/eclipse-sumo/sumo/blob/v1_18_0/src/microsim/cfmodels/MSCFModel_IDM.cpp#L168-L211) uses desired headway, speed difference and physical spacing. `IDM_DELTA` governs free acceleration and `IDM_STEPPING` selects the integration substep. The vehicle's brake limit, 4 m/s² by default, bounds extreme requests. SUMO allows 9 m/s² in an emergency. |
 | `WIEDEMANN74` | [Perception thresholds](https://github.com/eclipse-sumo/sumo/blob/main/src/microsim/cfmodels/MSCFModel_Wiedemann.cpp#L130-L172) distinguish closing, following, opening and emergency behavior. METS-R samples AX and the BX driver factor once per vehicle. Its following band reaches `WIEDEMANN74_FOLLOWING_DISTANCE_FACTOR` × BX, which is 1.1 in the sample configuration and 1.5 in SUMO. |
@@ -134,11 +174,57 @@ one simulation step, so it does not set the normal following gap. A positive
 configuration. The models are adaptations. No Vissim equivalence has been
 established.
 
+### Predictive stopping for HERMAN
+
+**Why the check is needed.** Above `H_UPPER`, HERMAN requests free-flow
+acceleration. At 30 m/s the sample threshold of 1.36 s puts a stopped queue
+in the following regime only within 40.8 m. Braking at the vehicle's maximum
+of 4 m/s² already takes 112.5 m on a level road, even with an immediate
+reaction. Increasing the threshold alone can still leave too little room
+because the response to a distant leader can be weak.
+
+**What METS-R adds.** The [HERMAN implementation](../METS_R/src/mets_r/behavior/carfollowing/HermanCarFollowing.java)
+first calculates the usual free-flow, following or emergency response.
+When a leader is present, it checks whether the follower could take that
+step and then brake to a stop if the leader began braking immediately.
+It keeps the driver's request if it fits, otherwise it reduces the next
+speed to the highest feasible value. This check is a METS-R extension.
+The original headway thresholds and response coefficients are unchanged.
+
+The available distance is the current bumper gap minus `HERMAN_MIN_GAP`
+plus the leader's stopping distance, `leaderSpeed² / (2 × leaderBrake)`.
+For a conservative estimate, `leaderBrake` is the greatest of the two
+vehicles' grade-adjusted maximum braking rates and any stronger braking
+already observed from the leader. All braking rates here are positive
+magnitudes. A stationary leader contributes zero distance.
+
+The follower uses the same distance calculation as `Vehicle.move()`.
+For step duration `dt`, current speed `v`, proposed next speed `w` and
+maximum braking rate `b`, the distance through the final stop is
+
+```text
+dt × (v/2 + w + max(0, w − b × dt) + max(0, w − 2 × b × dt) + …)
+```
+
+Each step covers the average of its starting and ending speeds times
+`dt`, including the step that ends at zero. The code solves this sum
+directly. It does not simulate future ticks. If a cut-in or a newly visible
+queue leaves too little space even for maximum braking, the vehicle brakes
+as hard as it can. The existing movement limit can still intervene.
+
+**Regression case.** With a stationary leader initially 400 m ahead, a
+follower cruising at 30 m/s and 0.2 s steps, braking previously began at
+40 m and the movement limit forced a stop at zero clearance. With the
+sample settings, braking begins at 118 m and the car stops 2.5 m behind
+the leader without exceeding 4 m/s². The constraint can change trajectories
+and queue lengths in existing HERMAN runs.
+
 ## Changes to the sample settings
 
 | Setting | Earlier | Current | Meaning |
 | --- | ---: | ---: | --- |
 | `CAR_FOLLOWING_MODEL` | `HERMAN` | `IDM` | Default car-following model. |
+| `HERMAN_MIN_GAP` | Unset | 2.5 | Bumper clearance in metres reserved when stopping. Older files default to 2.5 m. Zero removes the clearance allowance and keeps the stopping check active. |
 | `MIN_LEAD`, `MIN_LAG` | 3, 5 | 0.9144, 1.524 | Smallest gaps for a required `AHMED` change, converted from feet. |
 | `minLeadDLC`, `minLagDLC` | 0.05, 0.05 | 0.9144, 1.524 | The same for an optional change. |
 | `MLCgamma` | 2.5e-5 | 2.691e-4 | The published constant per m² instead of per ft². |

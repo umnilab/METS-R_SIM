@@ -212,6 +212,7 @@ public class GlobalVariables {
 	// --- Car-following parameters ---
 
 	// For the Herman car following model
+	public static double HERMAN_MIN_GAP = loadDoubleConfig("HERMAN_MIN_GAP", 2.5);
 	public static float ALPHA_DEC = Float.valueOf(loadConfig("ALPHA_DEC"));
 	public static float BETA_DEC = Float.valueOf(loadConfig("BETA_DEC"));
 	public static float GAMMA_DEC = Float.valueOf(loadConfig("GAMMA_DEC"));
