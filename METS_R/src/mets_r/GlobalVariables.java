@@ -282,8 +282,8 @@ public class GlobalVariables {
 
 	// --- Vehicle movement and co-simulation ---
 
-	public static double MIN_LEAD = Float.valueOf(loadConfig("MIN_LEAD"));; // (m/sec)
-	public static double MIN_LAG = Float.valueOf(loadConfig("MIN_LAG"));; // (m/sec)
+	public static double MIN_LEAD = Float.valueOf(loadConfig("MIN_LEAD")); // meters
+	public static double MIN_LAG = Float.valueOf(loadConfig("MIN_LAG")); // meters
 	public static float DEFAULT_VEHICLE_WIDTH = Float.valueOf(loadConfig("DEFAULT_VEHICLE_WIDTH")); // meters
 	public static float DEFAULT_VEHICLE_LENGTH = Float.valueOf(loadConfig("DEFAULT_VEHICLE_LENGTH")); // meters
 	public static float NO_LANECHANGING_LENGTH = Float.valueOf(loadConfig("NO_LANECHANGING_LENGTH")); // meters
@@ -308,15 +308,15 @@ public class GlobalVariables {
 
 	// --- Lane change parameters ---
 
-	// Parameters for Ahmed (1999) mandatory lane changing
+	// Gaps for mandatory AHMED lane changes, from MITSIM (Yang 1997)
 	public static double betaLeadMLC01 = Float.valueOf(loadConfig("betaLeadMLC01"));
 	public static double betaLeadMLC02 = Float.valueOf(loadConfig("betaLeadMLC02"));
 	public static double betaLagMLC01 = Float.valueOf(loadConfig("betaLagMLC01"));
 	public static double betaLagMLC02 = Float.valueOf(loadConfig("betaLagMLC02"));
-	public static double MLCgamma = Float.valueOf(loadConfig("MLCgamma"));;
+	public static double MLCgamma = Float.valueOf(loadConfig("MLCgamma")); // per square meter
 	public static double critDisFraction = Float.valueOf(loadConfig("critDisFraction"));
 
-	// Parameters for Ahmed (1999) discretionary lane changing
+	// Gaps for discretionary AHMED lane changes, from MITSIM (Yang 1997)
 	public static double betaLeadDLC01 = Float.valueOf(loadConfig("betaLeadDLC01"));
 	public static double betaLeadDLC02 = Float.valueOf(loadConfig("betaLeadDLC02"));
 	public static double betaLagDLC01 = Float.valueOf(loadConfig("betaLagDLC01"));

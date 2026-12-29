@@ -6,9 +6,12 @@ import mets_r.facility.Lane;
 import mets_r.mobility.Vehicle;
 
 /**
- * Lane changing after Ahmed (1999). Required changes accept smaller gaps near
- * the end of the road; a vehicle that finds none noses in while the follower
- * yields. Other changes happen only on the first half of the road.
+ * Gap acceptance, nosing and yielding from MITSIM (Yang 1997, section 3.9.4).
+ * The name is historical: Ahmed (1999) describes a different, probabilistic model.
+ * Required changes accept smaller gaps near the end of the road; a vehicle that
+ * finds none noses in while the follower yields. METS-R itself decides when to
+ * look for a change. Passing is limited to the first half of the road. Only the
+ * first quarter allows a temporary detour into a lane serving a different turn.
  */
 public final class AhmedLaneChanging implements LaneChangingBehavior {
 	// --- Lane change and speed decisions ---
@@ -21,32 +24,37 @@ public final class AhmedLaneChanging implements LaneChangingBehavior {
 	@Override
 	public void decide(Vehicle ego) {
 		double remaining = ego.distFraction();
-		if (remaining < 0.5
-				|| ego.getDistanceToNextJunction() <= ego.mandatoryLaneChangePreparationDistance()) {
-			Lane target = ego.isInCorrectLane() ? null : ego.tempLane();
+		// On short approaches start looking for a gap one maneuver duration
+		// before the mandatory hold. Longer roads retain the halfway trigger.
+		boolean aligned = ego.isInCorrectLane();
+		if (remaining < 0.5 || ego.getDistanceToNextJunction()
+				<= (aligned ? 1 : 2) * ego.mandatoryLaneChangePreparationDistance()) {
+			Lane target = aligned ? null : ego.tempLane();
 			if (target != null) {
 				mandatoryChange(ego, target);
 			}
 		} else if (remaining < 1.0) {
-			// First quarter of the road: any lane. Second quarter: lanes that lead to the next road.
-			boolean anyLane = remaining > 0.75;
 			double draw = ego.getRandomCarFollow().nextDouble();
-			Lane target = findBetterLane(ego, !anyLane);
-			if (target != null && draw < (anyLane ? GlobalVariables.LANE_CHANGING_PROB_PART1
+			Lane target = findBetterLane(ego, remaining > 0.75);
+			if (target != null && draw < (remaining > 0.75 ? GlobalVariables.LANE_CHANGING_PROB_PART1
 					: GlobalVariables.LANE_CHANGING_PROB_PART2)) {
 				discretionaryChange(ego, target);
 			}
 		}
 	}
 
+	/** Nosing and yielding only add to the braking for the vehicle's own leader. */
 	@Override
-	public boolean controlsSpeed(Vehicle ego) {
-		return ego.laneChange.nosing || ego.laneChange.yielding;
-	}
-
-	@Override
-	public double acceleration(Vehicle ego) {
-		return ego.laneChange.nosing ? nosing(ego) : yielding(ego);
+	public double limit(Vehicle ego, double acceleration) {
+		LaneChangeState state = ego.laneChange;
+		double limit = Math.min(acceleration, state.accelerationAdvice);
+		// The nosing vehicle repeats its request in every tick.
+		state.accelerationAdvice = Double.POSITIVE_INFINITY;
+		if (state.nosing) {
+			state.nosing = false;
+			limit = Math.min(limit, nosing(ego));
+		}
+		return limit;
 	}
 
 	// --- Required and discretionary moves ---
@@ -62,8 +70,8 @@ public final class AhmedLaneChanging implements LaneChangingBehavior {
 		double newDistance = ego.distanceInNewLane(target);
 		Vehicle lead = ego.leadVehicle(target, newDistance);
 		Vehicle lag = ego.lagVehicle(target, newDistance);
-		if ((lead == null || ego.leadGap(lead, newDistance) >= mandatoryLeadGap(ego, lead, target))
-				&& (lag == null || ego.lagGap(lag, newDistance) >= mandatoryLagGap(ego, lag, target))) {
+		if ((lead == null || ego.leadGap(lead, newDistance) >= mandatoryLeadGap(ego, lead, newDistance))
+				&& (lag == null || ego.lagGap(lag, newDistance) >= mandatoryLagGap(ego, lag, newDistance))) {
 			if (ego.changeLane(target)) {
 				ego.laneChange.nosing = false;
 			}
@@ -83,69 +91,61 @@ public final class AhmedLaneChanging implements LaneChangingBehavior {
 	}
 
 	/** The least occupied of this lane and its neighbors. Ties draw from the lanes' generators. */
-	private static Lane findBetterLane(Vehicle ego, boolean mustReachNextRoad) {
+	private static Lane findBetterLane(Vehicle ego, boolean allowTemporary) {
 		Lane current = ego.getLane();
 		if (ego == current.firstVehicle()) return null; // nobody to overtake
 		Lane left = ego.leftLane();
 		Lane right = ego.rightLane();
-		if (mustReachNextRoad) {
-			if (left != null && !left.isConnectToLane(ego.getNextLane())) left = null;
-			if (right != null && !right.isConnectToLane(ego.getNextLane())) right = null;
-		}
+		if (!ego.canChangeLaneVoluntarily(left, allowTemporary)) left = null;
+		if (!ego.canChangeLaneVoluntarily(right, allowTemporary)) right = null;
 		if (left == null && right == null) return null;
-		Lane neighbor = left == null ? right : right == null ? left : left.betterLane(right);
+		// Keep the lower index first so Ahmed's tie-breaking random stream is unchanged.
+		Lane neighbor = left == null ? right : right == null ? left : right.betterLane(left);
 		return current.betterLane(neighbor);
 	}
 
 	// --- Nosing and yielding ---
 
-	/** Slows down for a gap in the target lane, and asks a close follower there to yield. */
+	/** Follows the leader in the target lane, and asks a follower that is too close to make room. */
 	private static double nosing(Vehicle ego) {
-		double acc = 0;
 		Lane target = ego.tempLane();
-		if (target != null) {
-			double newDistance = ego.distanceInNewLane(target);
-			Vehicle lead = ego.leadVehicle(target, newDistance);
-			Vehicle lag = ego.lagVehicle(target, newDistance);
-			if (lag != null && ego.lagGap(lag, newDistance) < GlobalVariables.MIN_LAG) {
-				lag.laneChange.yielding = true;
-			}
-			if (lead != null && ego.leadGap(lead, newDistance) < mandatoryLeadGap(ego, lead, target)) {
-				if (ego.currentSpeed() > 12.2f) acc = -1.47f;
-				else if (ego.currentSpeed() > 6.1f) acc = -2.04f;
-				else acc = -2.4f;
-			} else {
-				Vehicle front = ego.leading();
-				acc = front != null ? ego.calcCarFollowingRate(front) : ego.calcFreeFlowRate();
+		if (target == null) return Double.POSITIVE_INFINITY;
+		double newDistance = ego.distanceInNewLane(target);
+		Vehicle lead = ego.leadVehicle(target, newDistance);
+		Vehicle lag = ego.lagVehicle(target, newDistance);
+		if (lag != null) {
+			double gap = ego.lagGap(lag, newDistance);
+			if (gap < mandatoryLagGap(ego, lag, newDistance)) {
+				lag.laneChange.accelerationAdvice = Math.min(lag.laneChange.accelerationAdvice,
+						followAcrossLanes(lag, ego, gap));
 			}
 		}
-		ego.laneChange.nosing = false;
-		return acc;
+		return lead == null ? Double.POSITIVE_INFINITY
+				: followAcrossLanes(ego, lead, ego.leadGap(lead, newDistance));
 	}
 
-	private static double yielding(Vehicle ego) {
-		ego.laneChange.yielding = false;
-		if (ego.currentSpeed() > 24.3f) return -2.44f;
-		if (ego.currentSpeed() > 18.3f) return -2.6f;
-		if (ego.currentSpeed() > 12.2f) return -2.74f;
-		if (ego.currentSpeed() > 6.1f) return -2.9f;
-		return -3.05f;
+	/** Car following behind a vehicle in the adjacent lane, with no more than MITSIM's
+	 * normal braking for that speed (Table C.4). */
+	private static double followAcrossLanes(Vehicle ego, Vehicle front, double gap) {
+		double speed = ego.currentSpeed();
+		double normalBraking = speed > 12.2 ? 1.46 : speed > 6.1 ? 2.04 : 2.38;
+		return Math.max(-normalBraking, ego.calcCarFollowingRate(front, gap));
 	}
 
-	// --- Minimum lead and lag gaps in meters ---
+	// --- Minimum lead and lag gaps in meters (equations 3.19 and 3.20, Table C.10) ---
 
-	private static double mandatoryLeadGap(Vehicle ego, Vehicle lead, Lane target) {
+	private static double mandatoryLeadGap(Vehicle ego, Vehicle lead, double remaining) {
 		return Math.max(GlobalVariables.MIN_LEAD, GlobalVariables.MIN_LEAD
 				+ (GlobalVariables.betaLeadMLC01 * ego.currentSpeed()
 						+ GlobalVariables.betaLeadMLC02 * (ego.currentSpeed() - lead.currentSpeed()))
-						* (1 - Math.exp(-GlobalVariables.MLCgamma * ego.distFraction() * target.getLength())));
+						* (1 - Math.exp(-GlobalVariables.MLCgamma * remaining * remaining)));
 	}
 
-	private static double mandatoryLagGap(Vehicle ego, Vehicle lag, Lane target) {
+	private static double mandatoryLagGap(Vehicle ego, Vehicle lag, double remaining) {
 		return Math.max(GlobalVariables.MIN_LAG, GlobalVariables.MIN_LAG
-				+ (GlobalVariables.betaLagMLC01 * ego.currentSpeed()
-						+ GlobalVariables.betaLagMLC02 * (ego.currentSpeed() - lag.currentSpeed()))
-						* (1 - Math.exp(-GlobalVariables.MLCgamma * ego.distFraction() * target.getLength())));
+				+ (GlobalVariables.betaLagMLC01 * lag.currentSpeed()
+						+ GlobalVariables.betaLagMLC02 * (lag.currentSpeed() - ego.currentSpeed()))
+						* (1 - Math.exp(-GlobalVariables.MLCgamma * remaining * remaining)));
 	}
 
 	private static double discretionaryLeadGap(Vehicle ego, Vehicle lead) {
@@ -158,7 +158,7 @@ public final class AhmedLaneChanging implements LaneChangingBehavior {
 	private static double discretionaryLagGap(Vehicle ego, Vehicle lag) {
 		return lag == null ? Math.max(GlobalVariables.minLagDLC, 0)
 				: Math.max(GlobalVariables.minLagDLC, GlobalVariables.minLagDLC
-						+ GlobalVariables.betaLagDLC01 * ego.currentSpeed()
-						+ GlobalVariables.betaLagDLC02 * (ego.currentSpeed() - lag.currentSpeed()));
+						+ GlobalVariables.betaLagDLC01 * lag.currentSpeed()
+						+ GlobalVariables.betaLagDLC02 * (lag.currentSpeed() - ego.currentSpeed()));
 	}
 }

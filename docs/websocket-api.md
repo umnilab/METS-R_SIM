@@ -88,6 +88,8 @@ When a queue releases a vehicle onto a physical road, its front starts one vehic
 length into the lane. A 5 m car entering a 100 m lane has 95 m remaining.
 During a crossing, the front enters the next segment at its upstream boundary.
 Native queued departures still require 1.2 vehicle lengths of entrance clearance.
+The rear of a vehicle that is leaving the lane counts, even after its front has
+entered the next segment.
 A controlled physical origin must fit at least the vehicle itself. An explicit
 controlled trip request with no suitable lane returns `NO_DEPARTURE_LANE`.
 These checks apply to new departures. Through traffic can span several segments.

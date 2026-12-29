@@ -14,11 +14,10 @@ public final class HermanCarFollowing implements CarFollowingBehavior {
 
 	@Override
 	public double acceleration(Vehicle ego, FollowingLeader front) {
-		// An absent leader gives an unbounded gap and selects free flow.
+		if (front == null) return ego.calcFreeFlowRate();
 		double acc;
-		double space = front == null ? Double.MAX_VALUE : front.gap();
-		double speed = ego.currentSpeed() == 0f ? 0.00001f : ego.currentSpeed();
-		double headway = 2.0f * space / (speed + ego.currentSpeed()); // time headway
+		double space = Math.max(0, front.gap());
+		double headway = space / Math.max(0.000005, ego.currentSpeed());
 		double hupper, hlower;
 
 		double AlphaDec = GlobalVariables.ALPHA_DEC;
@@ -57,7 +56,8 @@ public final class HermanCarFollowing implements CarFollowingBehavior {
 			if (dv < 0) {
 				acc = dv * AlphaDec *  Math.pow(ego.currentSpeed(), BetaDec) /  (Math.pow(space, GammaDec));
 			} else if (dv > 0) {
-				acc = dv * AlphaAcc *  Math.pow(ego.currentSpeed(), BetaAcc) /  (Math.pow(space, GammaAcc));
+				acc = dv * AlphaAcc * Math.pow(Math.max(1e-5, ego.currentSpeed()), BetaAcc)
+						/ Math.pow(space, GammaAcc);
 			} else { // uniform speed
 				acc = 0.0f;
 			}

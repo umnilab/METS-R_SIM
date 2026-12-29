@@ -23,11 +23,10 @@ public final class IdmCarFollowing implements CarFollowingBehavior {
 		double leaderSpeed = front == null ? desiredSpeed : Math.max(0.0, front.speed());
 		double gap = front == null ? 1.0e6 : front.gap();
 		double idmSpeed = idmNextSpeed(ego, gap, ego.currentSpeed(), leaderSpeed, desiredSpeed, front != null);
-		double freeFlowSpeed = Math.max(0.0, ego.currentSpeed() + ego.calcFreeFlowRate() * step);
-		double targetSpeed = Math.min(Math.min(idmSpeed, freeFlowSpeed), desiredSpeed);
-		double acc = (Math.max(0.0, targetSpeed) - ego.currentSpeed()) / step;
-
-		return clampAcceleration(ego, acc);
+		// The IDM exponent and slope already govern free acceleration. Reapplying
+		// the legacy fourth-power curve here overrides a configured IDM_DELTA.
+		double acc = (idmSpeed - ego.currentSpeed()) / step;
+		return clampAcceleration(ego, Math.min(acc, ego.roadAccelerationLimit()));
 	}
 
 	/** Split the tick into substeps and shrink the remaining gap only while closing on the leader. */

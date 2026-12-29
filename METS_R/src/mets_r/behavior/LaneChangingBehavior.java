@@ -12,17 +12,7 @@ public interface LaneChangingBehavior extends Behavior {
 	/** Start a safe maneuver or record advice for the acceleration phase. */
 	void decide(Vehicle ego);
 
-	/** Whether acceleration(ego) replaces car following in this tick. */
-	default boolean controlsSpeed(Vehicle ego) {
-		return false;
-	}
-
-	/** Acceleration (m/s2) while controlsSpeed(ego) is true. */
-	default double acceleration(Vehicle ego) {
-		throw new UnsupportedOperationException(name() + " does not control speed");
-	}
-
-	/** Lowers the chosen acceleration (m/s2) if a lane change calls for it. */
+	/** Lowers the car-following acceleration (m/s2) if a lane change calls for it. */
 	default double limit(Vehicle ego, double acceleration) {
 		return acceleration;
 	}

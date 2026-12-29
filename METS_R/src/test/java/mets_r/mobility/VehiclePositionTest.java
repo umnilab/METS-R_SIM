@@ -34,6 +34,8 @@ import mets_r.behavior.Behaviors;
 import mets_r.behavior.CarFollowingBehavior;
 import mets_r.behavior.ChargingVehicleBehavior;
 import mets_r.behavior.charging.PrivateCharging;
+import mets_r.behavior.lanechanging.AhmedLaneChanging;
+import mets_r.behavior.lanechanging.Lc2013LaneChanging;
 import mets_r.communication.BSMDataStream;
 import mets_r.facility.ChargingStation;
 import mets_r.facility.ChargingStationContext;
@@ -240,6 +242,87 @@ class VehiclePositionTest {
 		assertX(5, car.getFrontCoord());
 	}
 
+	/** A 9.9 m lane with two exits, each behind a 2 m connector. */
+	private void shortenLaneWithTwoExits() {
+		lane.setCoords(new Coordinate[] { at(90.1, 0), at(95, 0), at(100, 0) });
+		lane.setLength(9.9);
+		makeDownstreamRoad(100);
+		Road turn = new Road(30, 100);
+		ContextCreator.getRoadContext().put(turn.getID(), turn);
+		turn.setCoords(addLane(turn, 301, 102, 0, 100).getCoords());
+		turn.setUpStreamJunction(1);
+		ContextCreator.getJunctionContext().get(1).addDownStreamRoad(turn.getID());
+		road.addDownStreamRoad(turn.getID());
+		lane.addDownStreamLane(301);
+		ContextCreator.getRoadContext().rebuildConnectorTopology();
+	}
+
+	@ParameterizedTest
+	@CsvSource({"201, false", "301, false", "201, true", "301, true"})
+	void queuedCarWaitsWhileALeavingCarsRearIsStillOnTheLane(int exit, boolean controlled) {
+		shortenLaneWithTwoExits();
+		Lane receiving = ContextCreator.getLaneContext().get(exit);
+		Vehicle leaving = approaching(new Vehicle(Vehicle.GV, 0, 5.5), lane, receiving.getRoad(), 0);
+		assertTrue(leaving.executeRoadTransition(receiving, receiving.getRoad()));
+		double connector = leaving.getLane().getLength();
+		assertNull(lane.lastVehicle());
+		if (controlled) road.setControlType(Road.COSIM);
+		Vehicle queued = new Vehicle(Vehicle.GV, 0, 5.5);
+		BooleanSupplier enter = () -> controlled ? queued.enterNetworkByControl(road, lane)
+				: queued.enterNetwork(road, lane);
+		assertEquals(4.4, queued.entranceGap(lane), EPS);
+		assertFalse(enter.getAsBoolean(), "the leaving car is on the connector");
+		leaving.updateCoordByDx(10);
+		assertTrue(leaving.changeRoad());
+		assertSame(receiving, leaving.getLane());
+		assertEquals(4.4 + connector, queued.entranceGap(lane), EPS);
+		assertFalse(enter.getAsBoolean(), "its rear reaches back over the connector");
+		leaving.updateCoordByDx(0.3);
+		assertTrue(enter.getAsBoolean(), "1.2 vehicle lengths are free");
+		assertEquals(1.2, ContextCreator.getCityContext().getDistance(
+				queued.getFrontCoord(), leaving.getRearCoord()), 1e-2);
+	}
+
+	@Test
+	void queuedCarUsesTheReportedPoseOfALeavingCoSimCar() {
+		shortenLaneWithTwoExits();
+		Lane receiving = ContextCreator.getLaneContext().get(201);
+		Vehicle leaving = approaching(new Vehicle(Vehicle.GV, 0, 5.5), lane, receiving.getRoad(), 0);
+		assertTrue(leaving.executeRoadTransition(receiving, receiving.getRoad()));
+		leaving.getRoad().setControlType(Road.COSIM);
+		Vehicle queued = new Vehicle(Vehicle.GV, 0, 5.5);
+		leaving.synchronizeAuthoritativeCoSimObservation(null, null, null, at(101.5, 0), 90, 1);
+		assertFalse(queued.enterNetwork(road, lane));
+		leaving.synchronizeAuthoritativeCoSimObservation(null, null, null, at(102.5, 0), 90, 1);
+		assertTrue(queued.enterNetwork(road, lane));
+	}
+
+	// Before, a car starting from rest faced 29 degrees off its lane after one step.
+	@ParameterizedTest
+	@CsvSource({"0, 3", "0, 1", "0.3, 0", "0.6, 0", "1, 0", "6, 0", "15, 0"})
+	void changingCarKeepsItsRearBetweenTheLaneCenters(double speed, double acceleration) {
+		GlobalVariables.SIMULATION_STEP_SIZE = 0.2f;
+		Lane target = addLane(road, 102, 0, 3.5, 100);
+		Vehicle car = new Vehicle(Vehicle.GV, 0, 5.5);
+		car.setState(Vehicle.PRIVATE_TRIP);
+		assertTrue(car.enterNetwork(road, lane));
+		car.setSpeed(speed);
+		assertTrue(car.changeLane(target));
+		double largestTurn = 0;
+		for (int step = 1; car.isLaneChanging(); step++) {
+			car.controlVehicleAcc(acceleration);
+			car.calcAccState();
+			car.move();
+			double turn = 90 - car.getBearing();
+			if (step == 1) assertEquals(0, turn, 1, "first step");
+			double rear = car.getRearCoord().y * METERS_PER_DEGREE;
+			assertTrue(rear > -0.01 && rear < 3.51, "rear at " + rear + " m in step " + step);
+			largestTurn = Math.max(largestTurn, turn);
+		}
+		assertTrue(largestTurn > 5, "the car still turns toward the target lane");
+		assertEquals(90, car.getBearing(), EPS);
+	}
+
 	@Test
 	void gapsUseBumpersOnTheProjectedLaneAndTeleportKeepsExplicitDistance() {
 		Lane target = addLane(road, 102, 0, 3.5, 80);
@@ -260,8 +343,9 @@ class VehiclePositionTest {
 		assertEquals(8, car.gapDistance(leader), EPS);
 	}
 
+	// Before, a standing car slid 3.5 m sideways into the next lane.
 	@Test
-	void stationaryLaneChangeKeepsBodyAndSnapshotFacingDownstream() {
+	void standingCarStaysInItsLaneUntilItDrives() {
 		Lane target = addLane(road, 102, 0, 3.5, 100);
 		Vehicle car = new Vehicle(Vehicle.GV, 0, 5);
 		car.setState(Vehicle.PRIVATE_TRIP);
@@ -269,20 +353,140 @@ class VehiclePositionTest {
 		assertTrue(car.changeLane(target));
 		assertFalse(new Vehicle(Vehicle.GV, 0, 5).enterNetwork(road, target));
 		Coordinate start = car.getCurrentCoord();
-		for (int i = 0; i < 100 && car.isLaneChanging(); i++) {
+		for (int i = 0; i < 100; i++) {
 			car.move();
+			assertTrue(start.equals3D(car.getCurrentCoord()));
 			assertEquals(90, car.getBearing(), EPS);
 			assertEquals(90, car.getSnapshotBearing(start.x, start.y, car.getCurrentCoord()), EPS);
-			assertX(5, car.getFrontCoord());
-			assertX(0, car.getRearCoord());
 		}
-		assertSame(target, car.getLane());
+		finishManeuver(car, target);
 		assertEquals(3.5, car.getFrontCoord().y * METERS_PER_DEGREE, EPS);
-		assertEquals(95, car.getDistanceToNextJunction(), EPS);
+		assertEquals(90, car.getBearing(), EPS);
 	}
 
 	@Test
-	void restoredLaneChangeFacesDownstreamWhileCreepingAndFollowsMotionAtSpeed() {
+	void carThatStopsHalfwayWaitsThereAtItsAngle() throws Exception {
+		GlobalVariables.SIMULATION_STEP_SIZE = 0.2f;
+		installVehicleContext();
+		Lane target = addLane(road, 102, 0, 3.5, 100);
+		Vehicle car = new Vehicle(Vehicle.GV, 0, 5.5);
+		car.setState(Vehicle.PRIVATE_TRIP);
+		road.teleportVehicle(car, lane, 60);
+		assertTrue(car.changeLane(target));
+		car.setSpeed(2);
+		for (int i = 0; i < 10; i++) car.move();
+		Coordinate stop = car.getCurrentCoord();
+		double bearing = car.getBearing();
+		assertEquals(1.75, stop.y * METERS_PER_DEGREE, 0.1);
+		assertTrue(bearing > 70 && bearing < 80, "bearing " + bearing);
+		car.setSpeed(0);
+		for (int i = 0; i < 100; i++) {
+			car.move();
+			assertTrue(stop.equals3D(car.getCurrentCoord()));
+			assertEquals(bearing, car.getBearing(), EPS);
+		}
+
+		// Loading a checkpoint first puts the car straight in its lane.
+		var saved = mets_r.SnapshotUtil.snapshotVehicle(car);
+		double remaining = car.getDistanceToNextJunction();
+		finishManeuver(car, target);
+		car.leaveNetwork();
+		Vehicle loaded = new Vehicle(Vehicle.GV, 0, 5.5);
+		loaded.setState(Vehicle.PRIVATE_TRIP);
+		road.teleportVehicle(loaded, lane, remaining);
+		assertEquals(90, loaded.getBearing(), EPS);
+		var load = mets_r.SnapshotUtil.class.getDeclaredMethod("restoreLaneChangeStates",
+				ArrayList.class, java.util.HashMap.class);
+		load.setAccessible(true);
+		load.invoke(null, new ArrayList<>(List.of(saved)),
+				new java.util.HashMap<>(java.util.Map.of(car.getID(), loaded)));
+		assertEquals(0, ContextCreator.getCityContext().getDistance(stop, loaded.getCurrentCoord()), 1e-3);
+		assertEquals(bearing, loaded.getBearing(), EPS);
+		finishManeuver(loaded, target);
+	}
+
+	@ParameterizedTest
+	@CsvSource({"0.3", "0.6", "2", "5", "15"})
+	void laneChangeTakesBothRoadAndTime(double speed) {
+		GlobalVariables.SIMULATION_STEP_SIZE = 0.2f;
+		Lane target = addLane(road, 102, 0, 3.5, 100);
+		Vehicle car = new Vehicle(Vehicle.GV, 0, 5.5);
+		car.setState(Vehicle.PRIVATE_TRIP);
+		road.teleportVehicle(car, lane, 90);
+		assertTrue(car.changeLane(target));
+		while (car.isLaneChanging()) {
+			car.setSpeed(speed);
+			moveWithoutSliding(car);
+		}
+		double curve = Math.sqrt(3.5 * (4 * 5.5 - 3.5)); // turning radius of one car length
+		assertEquals(Math.max(curve, 3.5 * speed), 90 - car.getDistanceToNextJunction(), speed * 0.2 + EPS);
+	}
+
+	// Before, this car raced to the stop line and slid across while standing there.
+	@Test
+	void fastCarOnAShortRoadSlowsDownToChangeLanes() {
+		GlobalVariables.SIMULATION_STEP_SIZE = 0.2f;
+		Lane target = addLane(road, 102, 0, 3.5, 100);
+		Vehicle car = new Vehicle(Vehicle.GV, 0, 5.5);
+		car.setState(Vehicle.PRIVATE_TRIP);
+		road.teleportVehicle(car, lane, 9);
+		car.setSpeed(12);
+		assertTrue(car.changeLane(target));
+		int steps = 0;
+		for (; car.isLaneChanging(); steps++) moveWithoutSliding(car);
+		assertTrue(steps * 0.2 > 3.5 - EPS, "the change keeps its normal duration");
+		assertSame(target, car.getLane());
+	}
+
+	@Test
+	void requiredChangesShareTheRoadThatIsLeft() {
+		GlobalVariables.SIMULATION_STEP_SIZE = 0.2f;
+		ParallelLanes pair = parallelLanes();
+		Lane outer = addLane(road, 103, 0, 7, 100);
+		outer.getDownStreamLanes().clear();
+		pair.adjacent().getDownStreamLanes().clear();
+		ContextCreator.getRoadContext().rebuildConnectorTopology();
+		Vehicle car = approaching(outer, pair.straight().getRoad(), 14);
+		car.assignNextLane();
+		assertTrue(car.changeLane(pair.adjacent()));
+		finishManeuver(car, pair.adjacent());
+		assertEquals(7, car.getDistanceToNextJunction(), 0.5, "half of the road is left for the second change");
+		assertTrue(car.changeLane(lane));
+		finishManeuver(car, lane);
+		assertTrue(car.isInCorrectLane());
+	}
+
+	@Test
+	void carAtTheStopLineUsesItsOwnLaneInsteadOfSliding() {
+		installVehicleContext();
+		ParallelLanes pair = parallelLanes();
+		Road next = pair.straight().getRoad();
+		Road turn = turnAfterStraightLane(pair);
+		Vehicle car = approaching(pair.adjacent(), next, 0.5);
+		car.setRoadPath(new ArrayList<>(List.of(road, next, turn)));
+		car.assignNextLane();
+		assertSame(pair.straight(), car.getNextLane(), "only this lane feeds the following turn directly");
+		assertFalse(car.changeLane(lane), "no road left to steer across");
+		car.move();
+		assertTrue(car.performDeferredRoadRecovery(new java.util.HashMap<>()));
+		assertSame(pair.otherStraight(), car.getNextLane());
+		assertTrue(car.isInCorrectLane());
+	}
+
+	@Test
+	void olderCheckpointAtTheStopLineFinishesItsLaneChange() {
+		Lane target = addLane(road, 102, 0, 3.5, 100);
+		Vehicle car = new Vehicle(Vehicle.GV, 0, 5);
+		car.setState(Vehicle.PRIVATE_TRIP);
+		road.teleportVehicle(car, lane, 0);
+		assertTrue(car.restoreLaneChangeManeuver(target, 1.5, 4, 3.5));
+		car.move();
+		assertFalse(car.isLaneChanging());
+		assertSame(target, car.getLane());
+	}
+
+	@Test
+	void restoredLaneChangeFollowsItsMotionAtAnySpeed() {
 		Lane target = addLane(road, 102, 0, 3.5, 100);
 		Vehicle car = new Vehicle(Vehicle.GV, 0, 5);
 		car.setState(Vehicle.PRIVATE_TRIP);
@@ -291,7 +495,7 @@ class VehiclePositionTest {
 		assertEquals(90, car.getBearing(), EPS);
 		car.setSpeed(0.05);
 		car.move();
-		assertEquals(90, car.getBearing(), 1.0);
+		assertTrue(car.getBearing() > 75 && car.getBearing() < 90);
 		assertX(40.025, car.getFrontCoord());
 		Coordinate previous = car.getFrontCoord();
 		car.setSpeed(10);
@@ -468,9 +672,530 @@ class VehiclePositionTest {
 
 	private void finishManeuver(Vehicle car, Lane expected) {
 		assertTrue(car.isLaneChanging());
-		for (int i = 0; i < 100 && car.isLaneChanging(); i++) car.move();
+		for (int i = 0; i < 100 && car.isLaneChanging(); i++) {
+			car.setSpeed(3);
+			car.move();
+		}
 		assertFalse(car.isLaneChanging());
 		assertSame(expected, car.getLane());
+	}
+
+	// The normal S-curve of a car crosses the lanes at up to 33 degrees.
+	private void moveWithoutSliding(Vehicle car) {
+		Coordinate before = car.getCurrentCoord();
+		car.move();
+		double forward = (car.getCurrentCoord().x - before.x) * METERS_PER_DEGREE;
+		double sideways = (car.getCurrentCoord().y - before.y) * METERS_PER_DEGREE;
+		assertTrue(forward > 0 && sideways <= 0.7 * forward, sideways + " m sideways in " + forward + " m");
+	}
+
+	// As in a real departure, the first turn becomes known only during admission.
+	private Vehicle departingFor(Road destination) {
+		Vehicle car = new Vehicle(Vehicle.GV, 0, 5) {
+			@Override public void rerouteAndSetNextRoad() {
+				assertTrue(updateRoute(new ArrayList<>(List.of(getRoad(), destination))));
+			}
+		};
+		car.setDestRoad(destination);
+		return car;
+	}
+
+	private Lane addTurnLane(int length) {
+		Road turn = new Road(30, 100);
+		ContextCreator.getRoadContext().put(turn.getID(), turn);
+		Lane exit = addLane(turn, 301, 102, 3.5, 100);
+		road.addDownStreamRoad(turn.getID());
+		Lane adjacent = addLane(road, 102, 0, 3.5, length);
+		adjacent.getDownStreamLanes().clear();
+		adjacent.addDownStreamLane(exit.getID());
+		ContextCreator.getRoadContext().rebuildConnectorTopology();
+		return adjacent;
+	}
+
+	@Test
+	void simultaneousDeparturesTakeTheirOwnTurnsWithoutSwappingLanes() {
+		Road straight = makeDownstreamRoad(100).getRoad();
+		Lane adjacent = addTurnLane(36);
+		Vehicle turning = departingFor(ContextCreator.getRoadContext().get(30));
+		Vehicle through = departingFor(straight);
+		assertTrue(turning.enterNetwork(road));
+		assertSame(adjacent, turning.getLane());
+		assertTrue(turning.isInCorrectLane());
+		assertEquals(31, turning.getDistanceToNextJunction(), EPS);
+		assertEquals(131, turning.getDistToTravel(), EPS);
+		assertEquals(3.5, turning.getFrontCoord().y * METERS_PER_DEGREE, EPS);
+		assertTrue(turning.getCurrentCoord().equals3D(turning.getpreviousEpochCoord()));
+		assertTrue(through.enterNetwork(road));
+		assertSame(lane, through.getLane());
+		assertTrue(through.isInCorrectLane());
+		assertSame(through, lane.firstVehicle());
+		assertSame(turning, adjacent.firstVehicle());
+		assertSame(turning, road.firstVehicle());
+		assertSame(through, road.lastVehicle());
+		assertEquals(1, lane.nVehicles());
+		assertEquals(1, adjacent.nVehicles());
+	}
+
+	@Test
+	void turnPreferenceDoesNotOverrideAnOccupiedEntranceOrAnExplicitLane() {
+		makeDownstreamRoad(100);
+		Lane adjacent = addTurnLane(36);
+		Road turn = ContextCreator.getRoadContext().get(30);
+		Vehicle controlled = departingFor(turn);
+		assertTrue(controlled.enterNetworkByControl(road, lane));
+		assertSame(lane, controlled.getLane());
+		controlled.leaveNetwork();
+		Vehicle explicit = departingFor(turn);
+		assertTrue(explicit.enterNetwork(road, lane));
+		assertSame(lane, explicit.getLane());
+		explicit.leaveNetwork();
+		Vehicle blocker = new Vehicle(Vehicle.GV, 0, 5);
+		assertTrue(blocker.enterNetwork(road, adjacent));
+		Vehicle car = departingFor(turn);
+		assertTrue(car.enterNetwork(road));
+		assertSame(lane, car.getLane());
+		assertSame(blocker, adjacent.firstVehicle());
+		assertFalse(car.isInCorrectLane());
+		new AhmedLaneChanging().decide(car);
+		assertFalse(car.isLaneChanging(), "the two vehicles overlap at the entrance");
+	}
+
+	@Test
+	void firstQuarterPassingRequiresAnAccessibleExit() {
+		ParallelLanes pair = parallelLanes();
+		road.teleportVehicle(new Vehicle(Vehicle.GV, 0, 5), lane, 65);
+		Vehicle car = approaching(lane, pair.straight().getRoad(), 85);
+		car.assignNextLane();
+		Lane passing = pair.adjacent();
+		passing.getDownStreamLanes().clear();
+		AhmedLaneChanging model = new AhmedLaneChanging();
+		float probability = GlobalVariables.LANE_CHANGING_PROB_PART1;
+		try {
+			GlobalVariables.LANE_CHANGING_PROB_PART1 = 1;
+			model.decide(car);
+			assertFalse(car.isLaneChanging(), "the empty lane has no exit");
+			passing.addDownStreamLane(pair.straight().getID());
+			ContextCreator.getRoadContext().rebuildConnectorTopology();
+			LaneAccessControl.configure(pair.straight().getID(), LaneAccessControl.BUS, List.of(), 0);
+			model.decide(car);
+			assertFalse(car.isLaneChanging(), "the exit is restricted");
+			LaneAccessControl.configure(pair.straight().getID(), LaneAccessControl.ALL, List.of(), 0);
+			model.decide(car);
+			finishManeuver(car, passing);
+			assertTrue(car.isInCorrectLane());
+		} finally {
+			GlobalVariables.LANE_CHANGING_PROB_PART1 = probability;
+			LaneAccessControl.reset();
+		}
+	}
+
+	@Test
+	void keepingRightPreservesThePreparedTurn() {
+		ParallelLanes pair = parallelLanes();
+		Road next = pair.straight().getRoad();
+		Vehicle car = approaching(pair.adjacent(), next, 85);
+		car.setRoadPath(new ArrayList<>(List.of(road, next, turnAfterStraightLane(pair))));
+		pair.straight().getDownStreamLanes().remove(Integer.valueOf(301));
+		pair.otherStraight().addDownStreamLane(301);
+		ContextCreator.getRoadContext().rebuildConnectorTopology();
+		car.assignNextLane();
+		car.setDesiredSpeed(10);
+		Lc2013LaneChanging model = new Lc2013LaneChanging();
+		double keepRight = GlobalVariables.LC2013_KEEP_RIGHT_PARAM;
+		double acceptance = GlobalVariables.LC2013_KEEP_RIGHT_ACCEPTANCE_TIME;
+		try {
+			GlobalVariables.LC2013_KEEP_RIGHT_PARAM = 1;
+			GlobalVariables.LC2013_KEEP_RIGHT_ACCEPTANCE_TIME = 0;
+			for (int i = 0; i < 12; i++) model.decide(car);
+			assertFalse(car.isLaneChanging(), "only the selected downstream lane feeds the turn");
+			lane.addDownStreamLane(pair.otherStraight().getID());
+			ContextCreator.getRoadContext().rebuildConnectorTopology();
+			for (int i = 0; i < 12 && !car.isLaneChanging(); i++) model.decide(car);
+			finishManeuver(car, lane);
+			assertSame(pair.otherStraight(), car.getNextLane());
+		} finally {
+			GlobalVariables.LC2013_KEEP_RIGHT_PARAM = keepRight;
+			GlobalVariables.LC2013_KEEP_RIGHT_ACCEPTANCE_TIME = acceptance;
+		}
+	}
+
+	@Test
+	void requiredChangesCanStartEarlyAndCrossAnIntermediateLane() {
+		ParallelLanes pair = parallelLanes();
+		Lane outer = addLane(road, 103, 0, 7, 100);
+		outer.getDownStreamLanes().clear();
+		pair.adjacent().getDownStreamLanes().clear();
+		ContextCreator.getRoadContext().rebuildConnectorTopology();
+		Vehicle car = approaching(outer, pair.straight().getRoad(), 85);
+		car.assignNextLane();
+		AhmedLaneChanging model = new AhmedLaneChanging();
+		car.setSpeed(2);
+		model.decide(car);
+		assertFalse(car.isLaneChanging(), "the turn is still far away at this speed");
+		car.setSpeed(10);
+		model.decide(car);
+		finishManeuver(car, pair.adjacent());
+		assertFalse(car.isInCorrectLane());
+		car.setSpeed(15);
+		model.decide(car);
+		finishManeuver(car, lane);
+		assertTrue(car.isInCorrectLane());
+	}
+
+	@ParameterizedTest
+	@CsvSource({"85,1", "60,2"})
+	void passingCanSelectAnotherReceivingLaneOnTheSameRoad(double remaining, int quarter) {
+		ParallelLanes pair = parallelLanes();
+		road.teleportVehicle(new Vehicle(Vehicle.GV, 0, 5), lane, remaining - 20);
+		Vehicle car = approaching(lane, pair.straight().getRoad(), remaining);
+		car.assignNextLane();
+		assertSame(pair.straight(), car.getNextLane());
+		float first = GlobalVariables.LANE_CHANGING_PROB_PART1;
+		float second = GlobalVariables.LANE_CHANGING_PROB_PART2;
+		try {
+			GlobalVariables.LANE_CHANGING_PROB_PART1 = quarter == 1 ? 1 : 0;
+			GlobalVariables.LANE_CHANGING_PROB_PART2 = quarter == 2 ? 1 : 0;
+			new AhmedLaneChanging().decide(car);
+			assertSame(pair.straight(), car.getNextLane(), "preview must not change the route");
+			finishManeuver(car, pair.adjacent());
+			assertSame(pair.otherStraight(), car.getNextLane());
+			assertTrue(car.isInCorrectLane());
+		} finally {
+			GlobalVariables.LANE_CHANGING_PROB_PART1 = first;
+			GlobalVariables.LANE_CHANGING_PROB_PART2 = second;
+		}
+	}
+
+	@Test
+	void temporaryPassingNeedsTimeToReturnAndAnAccessibleExit() {
+		Road next = makeDownstreamRoad(100).getRoad();
+		Lane passing = addTurnLane(36);
+		Vehicle car = approaching(lane, next, 85);
+		car.assignNextLane();
+		passing.setSpeed(10);
+		assertFalse(car.canChangeLaneVoluntarily(passing, true), "a stopped car could accelerate");
+		passing.setSpeed(2);
+		assertTrue(car.canChangeLaneVoluntarily(passing, true));
+		assertFalse(car.canChangeLaneVoluntarily(passing, false));
+		car.setSpeed(10);
+		assertFalse(car.canChangeLaneVoluntarily(passing, true));
+		car.setSpeed(0);
+		try {
+			LaneAccessControl.configure(301, LaneAccessControl.BUS, List.of(), 0);
+			assertFalse(car.canChangeLaneVoluntarily(passing, true));
+		} finally {
+			LaneAccessControl.reset();
+		}
+	}
+
+	@Test
+	void ahmedCanPassInATurnLaneAndReturnBeforeTheJunction() {
+		Road straight = makeDownstreamRoad(100).getRoad();
+		Lane passing = addTurnLane(100);
+		passing.setSpeed(10);
+		road.teleportVehicle(new Vehicle(Vehicle.GV, 0, 5), lane, 65);
+		Vehicle car = approaching(lane, straight, 85);
+		car.assignNextLane();
+		AhmedLaneChanging model = new AhmedLaneChanging();
+		float probability = GlobalVariables.LANE_CHANGING_PROB_PART1;
+		try {
+			GlobalVariables.LANE_CHANGING_PROB_PART1 = 1;
+			model.decide(car);
+			finishManeuver(car, passing);
+			assertFalse(car.isInCorrectLane());
+			assertSame(straight, car.getNextRoad());
+			car.updateCoordByDx(45);
+			car.setSpeed(0);
+			model.decide(car);
+			finishManeuver(car, lane);
+			assertTrue(car.isInCorrectLane());
+			assertEquals(List.of(road, straight), car.getRoadPath());
+		} finally {
+			GlobalVariables.LANE_CHANGING_PROB_PART1 = probability;
+		}
+	}
+
+	// Critical gaps from Yang (1997), equations 3.19 and 3.20 with Table C.10, in meters.
+	@ParameterizedTest
+	@CsvSource({
+		"lag,   5, 1.524", "lag,  10, 3.024", "lag,  15, 5.774", "lag, 20, 8.524",
+		"lead,  5, 2.164", "lead, 10, 1.414", "lead, 15, 0.914"
+	})
+	void ahmedOptionalChangesUseThePublishedGaps(String side, double otherSpeed, double critical) {
+		ParallelLanes pair = parallelLanes();
+		road.teleportVehicle(new Vehicle(Vehicle.GV, 0, 5), lane, 65);
+		Vehicle car = approaching(lane, pair.straight().getRoad(), 85);
+		car.assignNextLane();
+		car.setSpeed(10);
+		float probability = GlobalVariables.LANE_CHANGING_PROB_PART1;
+		try {
+			GlobalVariables.LANE_CHANGING_PROB_PART1 = 1;
+			checkCriticalGap(car, pair.adjacent(), side, otherSpeed, critical);
+		} finally {
+			GlobalVariables.LANE_CHANGING_PROB_PART1 = probability;
+		}
+	}
+
+	// The speed terms fade toward the junction: 42% remain at 45 m and 22% at 30 m.
+	@ParameterizedTest
+	@CsvSource({
+		"45, 10, lag,  5, 1.524", "45, 10, lag, 10, 2.154", "45, 10, lag, 20, 4.465", "45, 10, lead, 5, 1.440",
+		"30,  5, lag,  5, 1.685", "30,  5, lag, 10, 2.277", "30,  5, lag, 15, 2.868"
+	})
+	void ahmedRequiredChangesUseThePublishedGaps(double remaining, double speed, String side,
+			double otherSpeed, double critical) {
+		makeDownstreamRoad(100);
+		Lane turnLane = addTurnLane(100);
+		Vehicle car = approaching(lane, ContextCreator.getRoadContext().get(30), remaining);
+		car.assignNextLane();
+		car.setSpeed(speed);
+		checkCriticalGap(car, turnLane, side, otherSpeed, critical);
+	}
+
+	private void checkCriticalGap(Vehicle car, Lane target, String side, double otherSpeed, double critical) {
+		AhmedLaneChanging model = new AhmedLaneChanging();
+		int direction = side.equals("lag") ? 1 : -1;
+		for (double gap : new double[] {critical - 0.01, critical + 0.01}) {
+			Vehicle other = new Vehicle(Vehicle.GV, 0, 5);
+			road.teleportVehicle(other, target, car.getDistanceToNextJunction() + direction * (5 + gap));
+			other.setSpeed(otherSpeed);
+			model.decide(car);
+			assertEquals(gap > critical, car.isLaneChanging(), side + " gap of " + gap + " m");
+			if (!car.isLaneChanging()) other.leaveNetwork();
+		}
+	}
+
+	@Test
+	void ahmedNosingAddsToTheBrakingForTheVehiclesOwnLeader() {
+		makeDownstreamRoad(100);
+		Lane turnLane = addTurnLane(100);
+		Vehicle car = approaching(lane, ContextCreator.getRoadContext().get(30), 45);
+		car.assignNextLane();
+		Vehicle lead = new Vehicle(Vehicle.GV, 0, 5);
+		Vehicle lag = new Vehicle(Vehicle.GV, 0, 5);
+		road.teleportVehicle(lead, turnLane, 39); // each bumper is one meter from the car's
+		road.teleportVehicle(lag, turnLane, 51);
+		for (Vehicle v : List.of(car, lead, lag)) v.setSpeed(10);
+		AhmedLaneChanging model = new AhmedLaneChanging();
+		model.decide(car);
+		assertFalse(car.isLaneChanging());
+		assertTrue(car.laneChange.nosing);
+		// Normal braking is 2.04 m/s^2 between 6.1 and 12.2 m/s (Table C.4).
+		assertEquals(-2.04, model.limit(car, 1), EPS);
+		assertEquals(-2.04, model.limit(lag, 1), EPS);
+		assertEquals(1, model.limit(lag, 1), "a request to yield lasts one step");
+		model.decide(car);
+		assertEquals(-4, model.limit(car, -4), "the car ahead in the current lane still counts");
+		assertEquals(-4, model.limit(lag, -4), "the follower still brakes for its own leader");
+	}
+
+	@Test
+	void keepRightCountsAllLanesNeededToReachALaterTurn() {
+		ParallelLanes pair = parallelLanes();
+		Road next = pair.straight().getRoad();
+		Road third = turnAfterStraightLane(pair);
+		Road last = new Road(40, 100);
+		ContextCreator.getRoadContext().put(last.getID(), last);
+		Lane exit = addLane(last, 401, 306, 7, 100);
+		Lane outer = addLane(road, 103, 0, 7, 100);
+		outer.getDownStreamLanes().clear();
+		outer.addDownStreamLane(203);
+		Lane receiving = addLane(next, 203, 102, 7, 100);
+		receiving.addDownStreamLane(303);
+		pair.otherStraight().addDownStreamLane(302);
+		addLane(third, 302, 204, 3.5, 100);
+		addLane(third, 303, 204, 7, 100).addDownStreamLane(exit.getID());
+		third.addDownStreamRoad(last.getID());
+		ContextCreator.getRoadContext().rebuildConnectorTopology();
+		road.setSpeedLimit(6);
+		Vehicle car = approaching(pair.adjacent(), next, 54);
+		car.setRoadPath(new ArrayList<>(List.of(road, next, third, last)));
+		car.assignNextLane();
+		car.setSpeed(6);
+		car.setDesiredSpeed(6);
+		assertTrue(car.canChangeLaneVoluntarily(lane, false));
+		// Each of the two right lanes continues 254 m. The left lane reaches
+		// the turn. One left change needs 135 m, two would already need 270 m.
+		Lc2013LaneChanging model = new Lc2013LaneChanging();
+		for (int i = 0; i < 15; i++) model.decide(car);
+		assertFalse(car.isLaneChanging());
+		// Once the rightmost path reaches the same turn, keeping right is valid.
+		ContextCreator.getLaneContext().get(301).addDownStreamLane(exit.getID());
+		ContextCreator.getRoadContext().rebuildConnectorTopology();
+		for (int i = 0; i < 15 && !car.isLaneChanging(); i++) model.decide(car);
+		assertSame(lane, car.getLaneChangeTargetLane());
+	}
+
+	@Test
+	void lc2013StartsTheRequiredMergeAtTheReferenceDistance() {
+		// SUMO 1.18.0, 0.2 s, lane 1 ends at 996 m. A 5 m car with
+		// a 2.5 m minimum gap reaches the first urgent step at 113 m.
+		GlobalVariables.SIMULATION_STEP_SIZE = 0.2f;
+		road = new Road(40, 996);
+		ContextCreator.getRoadContext().put(road.getID(), road);
+		lane = addLane(road, 401, 0, 0, 996);
+		road.setCoords(lane.getCoords());
+		Lane left = addLane(road, 402, 0, 3.2, 996);
+		left.getDownStreamLanes().clear();
+		Road next = makeDownstreamRoad(1000).getRoad();
+		next.getLane(0).setCoords(new Coordinate[]{at(1000, 0), at(2000, 0)});
+		next.setCoords(next.getLane(0).getCoords());
+		ContextCreator.getJunctionContext().get(1).setCoord(at(998, 0));
+		ContextCreator.getRoadContext().rebuildConnectorTopology();
+		road.setSpeedLimit(10);
+		Vehicle car = approaching(left, next, 981);
+		car.assignNextLane();
+		car.setSpeed(10);
+		car.setDesiredSpeed(10);
+		var model = new Lc2013LaneChanging();
+		// The SUMO merge fixture disables the independent keep-right motive.
+		double keepRight = GlobalVariables.LC2013_KEEP_RIGHT_PARAM;
+		try {
+			GlobalVariables.LC2013_KEEP_RIGHT_PARAM = 0;
+			for (int i = 0; i < 434; i++) {
+				model.decide(car);
+				assertFalse(car.isLaneChanging());
+				car.updateCoordByDx(2);
+				car.setSpeed(10);
+			}
+			model.decide(car);
+			assertEquals(113, car.getDistanceToNextJunction(), EPS);
+			assertSame(lane, car.getLaneChangeTargetLane());
+		} finally {
+			GlobalVariables.LC2013_KEEP_RIGHT_PARAM = keepRight;
+		}
+	}
+
+	@Test
+	void lc2013UsesPhysicalDirectionAndApproachSpeedForStrategicChanges() {
+		Road next = makeDownstreamRoad(100).getRoad();
+		Lane left = addTurnLane(100);
+		Vehicle car = approaching(left, next, 85);
+		car.assignNextLane();
+		assertSame(lane, car.rightLane());
+		assertNull(car.leftLane());
+		assertSame(lane, car.tempLane());
+		Lc2013LaneChanging model = new Lc2013LaneChanging();
+		car.setSpeed(5);
+		car.setDesiredSpeed(10);
+		model.decide(car);
+		assertFalse(car.isLaneChanging(), "85 m exceeds 5 m/s times 10 s plus two vehicle spaces");
+		car.setSpeed(8);
+		model.decide(car);
+		assertSame(lane, car.getLaneChangeTargetLane());
+	}
+
+	@Test
+	void lc2013GivesOneDriverSpaceWhenTwoVehiclesNeedToExchangeLanes() {
+		Road next = makeDownstreamRoad(100).getRoad();
+		Lane left = addTurnLane(100);
+		Vehicle first = approaching(left, next, 14);
+		Vehicle second = approaching(lane, ContextCreator.getRoadContext().get(30), 14);
+		first.assignNextLane();
+		second.assignNextLane();
+		first.setDesiredSpeed(10);
+		second.setDesiredSpeed(10);
+		assertSame(lane, first.tempLane());
+		assertSame(left, second.tempLane());
+		Lc2013LaneChanging model = new Lc2013LaneChanging();
+		model.prepare(road);
+		model.decide(first);
+		model.decide(second);
+		assertFalse(first.isLaneChanging());
+		assertFalse(second.isLaneChanging());
+		assertEquals(1, model.limit(first, 1));
+		assertEquals(0, model.limit(second, 1));
+		first.updateCoordByDx(8);
+		first.setSpeed(0);
+		model.prepare(road);
+		model.decide(first);
+		assertSame(lane, first.getLaneChangeTargetLane());
+	}
+
+	@Test
+	void lc2013DoesNotStopThroughTrafficBesideAnImmovableMerger() {
+		Road next = makeDownstreamRoad(100).getRoad();
+		Lane left = addTurnLane(100);
+		Vehicle merging = approaching(left, next, 2.6);
+		Vehicle through = approaching(lane, next, 7.59);
+		merging.assignNextLane();
+		through.assignNextLane();
+		Lc2013LaneChanging model = new Lc2013LaneChanging();
+		model.prepare(road);
+		model.decide(merging);
+		assertFalse(merging.isLaneChanging());
+		assertSame(through, merging.lagVehicle(lane, 2.6));
+		assertEquals(1, model.limit(through, 1));
+	}
+
+	@Test
+	void lc2013AccumulatesSpeedGainOverTimeAndRestoresItAfterReload() {
+		GlobalVariables.SIMULATION_STEP_SIZE = 0.2f;
+		ParallelLanes pair = parallelLanes();
+		road.setSpeedLimit(10);
+		Vehicle ahead = new Vehicle(Vehicle.GV, 0, 5);
+		road.teleportVehicle(ahead, lane, 75);
+		Vehicle car = approaching(lane, pair.straight().getRoad(), 85);
+		car.assignNextLane();
+		car.setDesiredSpeed(10);
+		assertSame(pair.adjacent(), car.leftLane());
+		assertNull(car.rightLane());
+		Lc2013LaneChanging model = new Lc2013LaneChanging();
+		model.decide(car);
+		assertFalse(car.isLaneChanging());
+		assertTrue(car.laneChange.speedGainLeft > 0);
+		assertEquals(0, car.laneChange.speedGainRight);
+		var state = new java.util.HashMap<String, Object>();
+		car.saveDrivingState(state);
+		car.laneChange.leaveRoad();
+		assertEquals(0, car.laneChange.speedGainLeft);
+		car.restoreDrivingState(state);
+		model.decide(car);
+		ahead.updateCoordByDx(10); // leaves the road needed to pull out
+		finishManeuver(car, pair.adjacent());
+		assertEquals(0, car.laneChange.speedGainLeft);
+	}
+
+	@Test
+	void lc2013SpeedGainCanUseAParallelExitButCannotEnterADeadEnd() {
+		ParallelLanes pair = parallelLanes();
+		road.teleportVehicle(new Vehicle(Vehicle.GV, 0, 5), lane, 65);
+		Vehicle car = approaching(lane, pair.straight().getRoad(), 85);
+		car.assignNextLane();
+		car.setDesiredSpeed(10);
+		Lc2013LaneChanging model = new Lc2013LaneChanging();
+		double gain = GlobalVariables.LC2013_SPEED_GAIN_PARAM;
+		double time = GlobalVariables.LC2013_SPEED_GAIN_REMAIN_TIME;
+		double keep = GlobalVariables.LC2013_KEEP_RIGHT_PARAM;
+		try {
+			GlobalVariables.LC2013_KEEP_RIGHT_PARAM = 0;
+			GlobalVariables.LC2013_SPEED_GAIN_PARAM = 10;
+			GlobalVariables.LC2013_SPEED_GAIN_REMAIN_TIME = 0;
+			pair.adjacent().getDownStreamLanes().clear();
+			model.decide(car);
+			assertFalse(car.isLaneChanging());
+			pair.adjacent().addDownStreamLane(pair.otherStraight().getID());
+			model.decide(car);
+			finishManeuver(car, pair.adjacent());
+			assertSame(pair.otherStraight(), car.getNextLane());
+		} finally {
+			GlobalVariables.LC2013_KEEP_RIGHT_PARAM = keep;
+			GlobalVariables.LC2013_SPEED_GAIN_PARAM = gain;
+			GlobalVariables.LC2013_SPEED_GAIN_REMAIN_TIME = time;
+		}
+	}
+
+	@Test
+	void randomFreeSpeedHasARelativeFloorAndStillHonorsRoundaboutCaps() {
+		lane.setSpeed(0.54839538);
+		assertEquals(0.27419769, lane.getRandomFreeSpeed(-1.091849244), 1e-9);
+		assertEquals(0.27419769, lane.getRandomFreeSpeed(-2), 1e-9);
+		assertEquals(0.44839538, lane.getRandomFreeSpeed(-0.2), 1e-9);
+		lane.setSpeed(0);
+		assertEquals(0, lane.getRandomFreeSpeed(-1));
+		road.setRoundaboutSpeedCap(2);
+		lane.setSpeed(10);
+		assertEquals(2, lane.getRandomFreeSpeed(-100));
 	}
 
 	@Test
@@ -491,7 +1216,7 @@ class VehiclePositionTest {
 		assertTrue(car.isInCorrectLane());
 		assertSame(next, car.getNextRoad());
 		assertSame(route, car.getRoadPath());
-		assertEquals(60, car.getDistanceToNextJunction(), EPS);
+		assertX(100 - car.getDistanceToNextJunction(), car.getFrontCoord());
 	}
 
 	@Test
@@ -560,13 +1285,15 @@ class VehiclePositionTest {
 		}
 	}
 
-	@Test
-	void exhaustedPatienceWithoutAFallbackDoesNotCreateAnArrival() {
+	@ParameterizedTest
+	@CsvSource({"true", "false"})
+	void exhaustedPatienceDoesNotCreateAnArrival(boolean hasCheckpoint) {
 		installVehicleContext();
 		Road next = connectTo(100).getRoad();
 		Vehicle car = approaching(lane, next, 1.0);
 		ContextCreator.getVehicleContext().registerPrivateGV(42, car);
 		car.setDestRoad(next);
+		if (hasCheckpoint) car.setLastDeparturableRoad(next);
 		car.assignNextLane();
 		car.restoreStuckState(GlobalVariables.MAX_ROAD_TRAVERSAL_PATIENCE, true, 0);
 		car.move();
@@ -574,6 +1301,7 @@ class VehiclePositionTest {
 		assertFalse(car.isOnRoad());
 		assertFalse(car.isReachDest());
 		assertNull(lane.firstVehicle());
+		assertEquals(hasCheckpoint, ContextCreator.getRoadContext().isEnteringVehicleRegistered(next, car));
 		assertSame(car, ContextCreator.getVehicleContext().getPrivateVehicle(42));
 	}
 
@@ -651,7 +1379,7 @@ class VehiclePositionTest {
 		assertTrue(car.assertNextLaneForCoSimInitialization(down, target));
 		Vehicle front = new Vehicle(Vehicle.GV, 0, 6);
 		down.teleportVehicle(front, merging ? addLane(down, 202, 102, 3.5, 100) : target, 99);
-		if (merging) assertTrue(front.restoreLaneChangeManeuver(target, 4 - dt / 2, 4, 3.5));
+		if (merging) assertTrue(front.restoreLaneChangeManeuver(target, 4, 4, 3.5)); // done in its next step
 		front.setState(Vehicle.PRIVATE_TRIP);
 		car.setState(Vehicle.PRIVATE_TRIP);
 		car.setSpeed(7);
@@ -1830,6 +2558,164 @@ class VehiclePositionTest {
 		assertTrue(observe(103, 0, PROJECT).get("releasedFromCoSim").getAsBoolean());
 		assertSame(target, car.getRoad());
 		assertX(103, car.getCurrentCoord());
+	}
+
+	@Nested
+	class FollowingModels {
+		private final double sigma = GlobalVariables.KRAUSS_SIGMA;
+		private final double action = GlobalVariables.KRAUSS_ACTION_STEP_LENGTH;
+		private final double delta = GlobalVariables.IDM_DELTA;
+		private Vehicle ego;
+
+		@BeforeEach
+		void initialize() {
+			GlobalVariables.SIMULATION_STEP_SIZE = 0.2f;
+			GlobalVariables.KRAUSS_SIGMA = 0;
+			GlobalVariables.KRAUSS_ACTION_STEP_LENGTH = 0;
+			ego = new Vehicle(Vehicle.GV, 0, 5);
+			ego.setDesiredSpeed(20);
+			ego.setSpeed(10);
+		}
+
+		@AfterEach
+		void resetParameters() {
+			GlobalVariables.KRAUSS_SIGMA = sigma;
+			GlobalVariables.KRAUSS_ACTION_STEP_LENGTH = action;
+			GlobalVariables.IDM_DELTA = delta;
+		}
+
+		// First speed increment from SUMO 1.18.0 FCD, ballistic steps at 0.2 s.
+		// Both vehicles have length 5, minGap 2.5, tau 1, accel 3, decel 4.5,
+		// emergencyDecel 9, sigma 0, speedFactor 1, maxSpeed 20 on a level road.
+		@ParameterizedTest
+		@CsvSource({
+			"10,10,12.6, 0.036313525, -0.140069915",
+			"10,10,14,   0.538803695,  0.420918365",
+			"10,10,16,   1.224179010,  0.981445310",
+			"10,10,20,   2.499694910,  1.640625000",
+			"10,10,30,   3.000000000,  2.291666665",
+			"10, 8,18,   0.538803695,  0.667140840",
+			"10,12,17,   3.000000000,  1.819946100",
+			" 5, 0,12,   0.999454525,  0.512133115",
+			" 0, 0, 5,   2.999142785,  2.250000000",
+			"10, 0,60,   3.000000000,  2.244464920",
+			"19,19,40,   3.000000000, -0.310237500"
+		})
+		void firstStepMatchesBallisticReference(double v, double leader, double gap, double krauss, double idm) {
+			ego.setSpeed(v);
+			var front = new Vehicle.FollowingLeader(gap, leader, 0, 4.5);
+			assertEquals(krauss, Behaviors.carFollowing("KRAUSS").acceleration(ego, front), 1e-7);
+			assertEquals(idm, Behaviors.carFollowing("IDM").acceleration(ego, front), 1e-7);
+		}
+
+		@ParameterizedTest
+		@CsvSource({"KRAUSS,334.498994933,10.000002881", "IDM,334.090055410,10.000000312"})
+		void thirtySecondsBehindAConstantSpeedLeader(String name, double position, double speed) {
+			// Same ballistic trace, this time through Vehicle's leader lookup,
+			// acceleration planning and movement rather than just the equations.
+			road = new Road(40, 1000);
+			ContextCreator.getRoadContext().put(road.getID(), road);
+			lane = addLane(road, 401, 0, 0, 1000);
+			road.setCoords(lane.getCoords());
+			Vehicle leader = new Vehicle(Vehicle.GV, 0, 5);
+			road.teleportVehicle(leader, lane, 948);
+			leader.setSpeed(10);
+			var model = Behaviors.carFollowing(name);
+			Vehicle car = new Vehicle(Vehicle.GV, 0, 5) {
+				@Override protected CarFollowingBehavior carFollowing() { return model; }
+			};
+			road.teleportVehicle(car, lane, 985);
+			car.setState(Vehicle.PRIVATE_TRIP);
+			car.setDesiredSpeed(20);
+			car.setSpeed(12);
+			for (int tick = 0; tick < 150; tick++) {
+				car.calcAccState();
+				car.move();
+				leader.updateCoordByDx(2);
+				leader.setSpeed(10);
+				assertTrue(car.gapDistance(leader) >= 2.5);
+			}
+			assertEquals(position, 1000 - car.getDistanceToNextJunction(), 1e-4);
+			assertEquals(speed, car.currentSpeed(), 1e-4);
+		}
+
+		@Test
+		void kraussRetainsAnActionAcrossReloadAndRechecksEmergencyBraking() {
+			GlobalVariables.KRAUSS_ACTION_STEP_LENGTH = 1;
+			GlobalVariables.KRAUSS_SIGMA = 0.5;
+			var model = Behaviors.carFollowing("KRAUSS");
+			double acc = model.acceleration(ego, null);
+			assertTrue(acc > 0 && acc < ego.baseMaxAcceleration());
+			var state = new java.util.HashMap<String, Object>();
+			ego.saveDrivingState(state);
+			Vehicle resumed = new Vehicle(Vehicle.GV, 0, 5);
+			resumed.setSpeed(10);
+			resumed.setDesiredSpeed(20);
+			resumed.restoreDrivingState(state);
+			assertEquals(acc, model.acceleration(resumed, null));
+			assertEquals(-9, model.acceleration(resumed, new Vehicle.FollowingLeader(2, 0, 0, 4.5)));
+			for (int i = 0; i < 2; i++) assertEquals(acc, model.acceleration(resumed, null));
+			assertNotEquals(acc, model.acceleration(resumed, null));
+		}
+
+		@Test
+		void idmUsesConfiguredFreeAccelerationExponent() {
+			GlobalVariables.IDM_DELTA = 6;
+			assertEquals(3 * (1 - Math.pow(0.5, 6)), Behaviors.carFollowing("IDM").acceleration(ego, null), EPS);
+		}
+
+		@Test
+		void hermanUsesSeparateCalibrationsForClosingAndOpening() {
+			var model = Behaviors.carFollowing("HERMAN");
+			assertEquals(-GlobalVariables.ALPHA_DEC * Math.pow(10, GlobalVariables.BETA_DEC)
+					/ Math.pow(10, GlobalVariables.GAMMA_DEC),
+					model.acceleration(ego, new Vehicle.FollowingLeader(10, 9, 0, 4.5)), EPS);
+			assertEquals(GlobalVariables.ALPHA_ACC * Math.pow(10, GlobalVariables.BETA_ACC)
+					/ Math.pow(10, GlobalVariables.GAMMA_ACC),
+					model.acceleration(ego, new Vehicle.FollowingLeader(10, 11, 0, 4.5)), EPS);
+			assertEquals(ego.calcFreeFlowRate(), model.acceleration(ego, null));
+		}
+
+		@Test
+		void wiedemann74RespondsToPerceptibleClosingInsideTheFollowingBand() {
+			var model = Behaviors.carFollowing("WIEDEMANN74");
+			double bx = (2 + 3 * ego.wiedemann74Z()) * Math.sqrt(10);
+			double gap = ego.wiedemann74Ax() + 1.05 * bx;
+			ego.setAccRate(0.2);
+			assertTrue(model.acceleration(ego, new Vehicle.FollowingLeader(gap, 10, 0, 4.5)) > 0);
+			assertTrue(model.acceleration(ego, new Vehicle.FollowingLeader(gap, 9, 0, 4.5)) < 0);
+		}
+
+		@Test
+		void wiedemann74KeepsItsOwnFollowingGapAtHighSpeed() {
+			// AX + BX is about 21 m at 30 m/s. The added collision limit must not
+			// stretch it toward the 30 m of a one-second reaction time.
+			var model = Behaviors.carFollowing("WIEDEMANN74");
+			ego.setDesiredSpeed(35);
+			ego.setSpeed(30);
+			ego.setAccRate(0.2);
+			double gap = ego.wiedemann74Ax() + 1.05 * (2 + 3 * ego.wiedemann74Z()) * Math.sqrt(30);
+			assertTrue(gap < 28);
+			assertTrue(model.acceleration(ego, new Vehicle.FollowingLeader(gap, 30, 0, 4.5)) >= 0);
+		}
+
+		@Test
+		void wiedemann99StartsBrakingForAStandingVehicleAtTheApproachThreshold() {
+			// SUMO 1.18.0 also starts 80 m away from 10 m/s. The rate is
+			// 0.5 v^2 / (gap - CC0 + 0.1).
+			var model = Behaviors.carFollowing("WIEDEMANN99");
+			assertTrue(model.acceleration(ego, new Vehicle.FollowingLeader(84, 0, 0, 4.5)) >= 0);
+			assertEquals(-50 / 77.6, model.acceleration(ego, new Vehicle.FollowingLeader(79, 0, 0, 4.5)), 1e-3);
+		}
+
+		@Test
+		void wiedemann99DistanceSensitivityUsesThePhysicalGapInHundredsOfMetres() {
+			var model = Behaviors.carFollowing("WIEDEMANN99");
+			ego.setAccRate(0.25);
+			// At 13 m the closing threshold is 0.35 + 11.44 * 0.13^2 = 0.5433 m/s.
+			assertTrue(model.acceleration(ego, new Vehicle.FollowingLeader(13, 9.5, 0, 4.5)) > 0);
+			assertTrue(model.acceleration(ego, new Vehicle.FollowingLeader(13, 9.4, 0, 4.5)) < 0);
+		}
 	}
 
 	private static final class W99Vehicle extends Vehicle {

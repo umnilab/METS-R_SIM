@@ -9,13 +9,17 @@ import mets_r.facility.Road;
 import mets_r.mobility.Vehicle;
 
 /**
- * Lane changing in the style of SUMO's LC2013. Reaching the next road, gaining
- * speed and keeping right compete as motives; the winner is carried out if the
- * gaps are safe. Otherwise the vehicles involved are advised to slow down.
+ * METS-R implementation of the LC2013 decision hierarchy (Erdmann, 2015).
+ * Lane reach, approaching speed and incentives follow SUMO's LC2013 model.
+ * Road-local reservations and acceleration advice handle physical maneuvers.
  */
 public final class Lc2013LaneChanging implements LaneChangingBehavior {
-	// --- Tick decisions and acceleration advice ---
-	// Clear advice once per road so later vehicles retain limits suggested by earlier decisions.
+	private static final double KEEP_RIGHT_SECONDS = 5;
+	private static final double MIN_GAIN_SPEED = 10;
+	private enum Motive { STRATEGIC, COOPERATIVE, SPEED_GAIN, KEEP_RIGHT }
+
+	private record Intent(Lane target, Motive motive, boolean urgent) {}
+	private record Option(Lane lane, double speed, double available, Vehicle leader) {}
 
 	@Override
 	public String name() {
@@ -24,6 +28,7 @@ public final class Lc2013LaneChanging implements LaneChangingBehavior {
 
 	@Override
 	public void prepare(Road road) {
+		// Front-to-back decisions may request a gap from a driver yet to decide.
 		for (Vehicle vehicle = road.firstVehicle(); vehicle != null; vehicle = vehicle.macroTrailing()) {
 			vehicle.laneChange.clearAdvice();
 		}
@@ -34,9 +39,7 @@ public final class Lc2013LaneChanging implements LaneChangingBehavior {
 		LaneChangeState state = ego.laneChange;
 		Intent intent = chooseIntent(ego);
 		if (intent == null) {
-			state.speedGainLeft = updatedMotivation(state.speedGainLeft, -1.0);
-			state.speedGainRight = updatedMotivation(state.speedGainRight, -1.0);
-			state.keepRight = updatedMotivation(state.keepRight, -1.0);
+			state.blockedTicks = 0;
 		} else if (isSafe(ego, intent) && ego.changeLane(intent.target)) {
 			state.blockedTicks = 0;
 		} else {
@@ -46,172 +49,214 @@ public final class Lc2013LaneChanging implements LaneChangingBehavior {
 
 	@Override
 	public double limit(Vehicle ego, double acceleration) {
-		double advice = ego.laneChange.accelerationAdvice;
-		return advice < acceleration ? advice : acceleration;
+		return Math.min(ego.laneChange.accelerationAdvice, acceleration);
 	}
 
 	private static void advise(Vehicle vehicle, double acceleration) {
-		if (acceleration < vehicle.laneChange.accelerationAdvice) {
-			vehicle.laneChange.accelerationAdvice = acceleration;
-		}
-	}
-
-	// --- Intent selection and route urgency ---
-
-	/** routeRequired: the vehicle needs the change to reach its next road. */
-	private record Intent(Lane target, boolean routeRequired, double score, boolean urgent) {
+		vehicle.laneChange.accelerationAdvice = Math.min(vehicle.laneChange.accelerationAdvice, acceleration);
 	}
 
 	private static Intent chooseIntent(Vehicle ego) {
-		Intent best = null;
-		Lane nextLane = ego.getNextLane();
-		if (nextLane != null) {
-			if (GlobalVariables.LC2013_REGULATORY_PARAM > 0 && !ego.getLane().isConnectToLane(nextLane)) {
-				best = better(best, routeIntent(ego, GlobalVariables.LC2013_REGULATORY_PARAM));
-			}
-			if (GlobalVariables.LC2013_STRATEGIC_PARAM >= 0 && !ego.isInCorrectLane()) {
-				best = better(best, routeIntent(ego, GlobalVariables.LC2013_STRATEGIC_PARAM));
-			}
-		}
+		LaneChangeState state = ego.laneChange;
+		double dt = GlobalVariables.SIMULATION_STEP_SIZE;
+		double speed = Math.max(0, ego.currentSpeed());
+		// Retain recent approach speed when a queue slows the vehicle.
+		state.approachSpeed = Math.max(speed, state.approachSpeed
+				+ Math.min(1, 0.1 * dt) * (speed - state.approachSpeed));
+		LaneContinuations plan = LaneContinuations.forVehicle(ego);
+		Lane current = ego.getLane();
 		Lane left = ego.leftLane();
 		Lane right = ego.rightLane();
-		best = better(best, speedGainIntent(ego, left, false));
-		best = better(best, speedGainIntent(ego, right, true));
-		return better(best, keepRightIntent(ego, right));
-	}
-
-	private static Intent better(Intent current, Intent candidate) {
-		if (candidate == null) return current;
-		return current == null || candidate.urgent && !current.urgent || candidate.score > current.score
-				? candidate : current;
-	}
-
-	private static Intent routeIntent(Vehicle ego, double weight) {
-		Lane target = ego.tempLane();
-		if (target == null) return null;
-		double lookahead = strategicLookahead(ego, target);
-		if (ego.getDistanceToNextJunction() > lookahead) return null;
-		double urgency = lookahead <= 0.0 ? 1.0
-				: Math.max(0.0, Math.min(1.0, 1.0 - ego.getDistanceToNextJunction() / lookahead));
-		return new Intent(target, true, weight * (1.0 + urgency), urgency >= 1.0);
-	}
-
-	private static double strategicLookahead(Vehicle ego, Lane target) {
-		double dynamic = Math.max(0.0, ego.currentSpeed())
-				* Math.max(GlobalVariables.SIMULATION_STEP_SIZE, GlobalVariables.LC2013_LOOKAHEAD_TIME)
-				* Math.max(0.0, GlobalVariables.LC2013_STRATEGIC_PARAM);
-		double configured = Math.max(0.0, GlobalVariables.LC2013_STRATEGIC_LOOKAHEAD);
-		double leftFactor = target == ego.leftLane() ? Math.max(0.0, GlobalVariables.LC2013_LOOKAHEAD_LEFT) : 1.0;
-		return Math.max(ego.mandatoryLaneChangePreparationDistance(), Math.max(dynamic, configured) * leftFactor);
-	}
-
-	// --- Speed gain and keeping right ---
-
-	private static Intent speedGainIntent(Vehicle ego, Lane candidate, boolean right) {
-		if (candidate == null || GlobalVariables.LC2013_SPEED_GAIN_PARAM <= 0) return null;
-		double newDistance = ego.distanceInNewLane(candidate);
-		double candidateSpeed = expectedSpeed(ego, candidate, newDistance, ego.leadVehicle(candidate, newDistance));
-		double remainingTime = Math.max(0.0, newDistance) / Math.max(0.1, candidateSpeed);
-		if (remainingTime < GlobalVariables.LC2013_SPEED_GAIN_REMAIN_TIME) return null;
-
-		double currentSpeed = expectedSpeed(ego, ego.getLane(), ego.getDistanceToNextJunction(), ego.leading());
-		double relativeGain = (candidateSpeed - currentSpeed) / Math.max(1.0, ego.getDesiredSpeed());
-		double asymmetry = right ? Math.max(0.01, GlobalVariables.LC2013_SPEED_GAIN_RIGHT) : 1.0;
-		double score = GlobalVariables.LC2013_SPEED_GAIN_PARAM * relativeGain * asymmetry;
-		LaneChangeState state = ego.laneChange;
-		if (right) {
-			state.speedGainRight = updatedMotivation(state.speedGainRight, score);
-			score += state.speedGainRight;
-		} else {
-			state.speedGainLeft = updatedMotivation(state.speedGainLeft, score);
-			score += state.speedGainLeft;
+		boolean aligned = ego.isInCorrectLane();
+		boolean strategic = GlobalVariables.LC2013_STRATEGIC_PARAM >= 0;
+		Lane best = aligned ? plan.best(ego) : ego.targetLane();
+		int offset = best == null ? 0 : ego.getRoad().getLaneIndex(best) - ego.getRoad().getLaneIndex(current);
+		if (strategic && offset != 0) {
+			Lane step = offset > 0 ? left : right;
+			double remaining = ego.getDistanceToNextJunction() + (aligned ? plan.beyond(current) : 0);
+			double usable = remaining - best.nVehicles() * lengthWithGap(ego);
+			double trigger = Math.abs(offset) * preparation(ego, offset > 0, state.approachSpeed);
+			// A future preference must not replace a controller's selected movement.
+			if (step != null && step.isAccessAllowed(ego.getAccessCategory())
+					&& (!aligned || ego.canChangeLaneVoluntarily(step, false))
+					&& (usable < trigger || (!aligned && remaining <= ego.mandatoryLaneChangePreparationDistance()))) {
+				return new Intent(step, Motive.STRATEGIC, true);
+			}
 		}
-		if (score <= GlobalVariables.LC2013_SPEED_GAIN_THRESHOLD) return null;
-		return new Intent(candidate, false, score, score >= GlobalVariables.LC2013_SPEED_GAIN_URGENCY);
+
+		Option l = option(ego, plan, left, true, best, offset);
+		Option r = option(ego, plan, right, false, best, offset);
+		double here = expectedSpeed(ego, current, ego.getDistanceToNextJunction(), ego.leading());
+		if (state.askedToYield && GlobalVariables.LC2013_COOPERATIVE_PARAM > 0) {
+			Option clear = faster(l, r);
+			if (clear != null && clear.speed >= here * (1 - Math.min(1, GlobalVariables.LC2013_COOPERATIVE_PARAM))) {
+				return new Intent(clear.lane, Motive.COOPERATIVE, false);
+			}
+		}
+
+		double gain = GlobalVariables.LC2013_SPEED_GAIN_PARAM;
+		if (gain > 0) {
+			state.speedGainLeft = accumulate(state.speedGainLeft, l, here, false, dt);
+			state.speedGainRight = accumulate(state.speedGainRight, r, here, true, dt);
+			double threshold = GlobalVariables.LC2013_SPEED_GAIN_THRESHOLD / gain;
+			double rightFactor = GlobalVariables.LC2013_SPEED_GAIN_RIGHT;
+			boolean goLeft = qualifies(l, ego, here, state.speedGainLeft, threshold);
+			boolean goRight = rightFactor > 0 && qualifies(r, ego, here, state.speedGainRight, threshold / rightFactor);
+			if (goLeft || goRight) {
+				boolean toLeft = goLeft && (!goRight || l.speed >= r.speed);
+				double motivation = toLeft ? state.speedGainLeft : state.speedGainRight;
+				return new Intent(toLeft ? left : right, Motive.SPEED_GAIN,
+						motivation > GlobalVariables.LC2013_SPEED_GAIN_URGENCY);
+			}
+		}
+		return keepRight(ego, r, here, dt);
 	}
 
-	private static Intent keepRightIntent(Vehicle ego, Lane right) {
-		if (right == null || GlobalVariables.LC2013_KEEP_RIGHT_PARAM <= 0) return null;
-		double newDistance = ego.distanceInNewLane(right);
-		double currentSpeed = expectedSpeed(ego, ego.getLane(), ego.getDistanceToNextJunction(), ego.leading());
-		double rightSpeed = expectedSpeed(ego, right, newDistance, ego.leadVehicle(right, newDistance));
-		double unobstructedTime = rightSpeed <= 0.1 ? 0.0
-				: Math.max(0.0, ego.getDistanceToNextJunction()) / rightSpeed;
-		double acceptanceTime = Math.max(0.0, GlobalVariables.LC2013_KEEP_RIGHT_ACCEPTANCE_TIME);
+	private static double lengthWithGap(Vehicle ego) {
+		return ego.length() + Math.max(0, GlobalVariables.KRAUSS_MIN_GAP);
+	}
+
+	/** Per-lane maneuver distance. The route search horizon is independent. */
+	private static double preparation(Vehicle ego, boolean left, double speed) {
+		double seconds = Math.max(0, GlobalVariables.LC2013_LOOKAHEAD_TIME);
+		double factor = left ? Math.max(0, GlobalVariables.LC2013_LOOKAHEAD_LEFT) : 1;
+		return speed * seconds * factor * GlobalVariables.LC2013_STRATEGIC_PARAM
+				+ 2 * lengthWithGap(ego);
+	}
+
+	private static Option option(Vehicle ego, LaneContinuations plan, Lane lane, boolean left, Lane best, int offset) {
+		if (lane == null || ego.isWithinNoLaneChangingArea()) return null;
+		double remaining = ego.distanceInNewLane(lane);
+		double available = remaining + plan.beyond(lane);
+		boolean strategic = GlobalVariables.LC2013_STRATEGIC_PARAM >= 0;
+		boolean away = left ? offset <= 0 : offset >= 0;
+		// Compare with the best route, even when both adjacent lanes run out
+		// at the same turn. Moving away adds an outward and a return maneuver.
+		// Allow for acceleration into a gap during the physical lane change.
+		double returnSpeed = Math.max(ego.laneChange.approachSpeed, ego.getDesiredSpeed());
+		double budget = (Math.abs(offset) + 2) * preparation(ego, !left, returnSpeed);
+		int queue = Math.max(0, ego.getLane().nVehicles() - 1);
+		if (best != null && best != ego.getLane()) queue = Math.max(queue, best.nVehicles());
+		boolean room = !strategic || available - queue * lengthWithGap(ego) > budget;
+		if (away && !room && best != null && plan.beyond(lane) < plan.beyond(best)) return null;
+		if (!ego.canChangeLaneVoluntarily(lane, room)) return null;
+		Vehicle front = ego.leadVehicle(lane, remaining);
+		return new Option(lane, expectedSpeed(ego, lane, remaining, front), available, front);
+	}
+
+	private static Option faster(Option left, Option right) {
+		if (left == null) return right;
+		return right == null || left.speed >= right.speed ? left : right;
+	}
+
+	/** Integrate once per decision, even when the threshold has not yet been reached. */
+	private static double accumulate(double previous, Option option, double speed, boolean right, double dt) {
+		if (option == null) return 0;
+		double difference = option.speed - speed;
+		if (difference < (right ? -5.0 / 3.6 : 0)) return previous * Math.pow(0.5, dt);
+		if (!right && difference == 0) return previous * Math.pow(0.8, dt);
+		return Math.max(0, previous + dt * difference / Math.max(MIN_GAIN_SPEED, option.speed));
+	}
+
+	private static boolean qualifies(Option option, Vehicle ego, double speed, double motivation, double threshold) {
+		return option != null && motivation > threshold && option.speed > speed
+				&& option.available > Math.max(0.1, ego.currentSpeed()) * GlobalVariables.LC2013_SPEED_GAIN_REMAIN_TIME;
+	}
+
+	private static Intent keepRight(Vehicle ego, Option right, double speed, double dt) {
 		LaneChangeState state = ego.laneChange;
-		if (rightSpeed + 0.1 < currentSpeed || unobstructedTime < acceptanceTime) {
-			state.keepRight = updatedMotivation(state.keepRight, -1.0);
+		double eagerness = GlobalVariables.LC2013_KEEP_RIGHT_PARAM * GlobalVariables.LC2013_REGULATORY_PARAM;
+		if (right == null || eagerness <= 0 || right.speed + 5.0 / 3.6 < speed) {
+			state.keepRight = 0;
 			return null;
 		}
-		double score = GlobalVariables.LC2013_KEEP_RIGHT_PARAM
-				* (1.0 + Math.min(1.0, unobstructedTime / Math.max(1.0, acceptanceTime + 1.0)));
-		state.keepRight = updatedMotivation(state.keepRight, score);
-		return new Intent(right, false, score + state.keepRight, false);
+		double vmax = Math.max(0.1, ego.getDesiredSpeed());
+		double factor = vmax / Math.max(0.1, ego.getRoad().getSpeedLimit());
+		double acceptance = GlobalVariables.LC2013_KEEP_RIGHT_ACCEPTANCE_TIME;
+		acceptance = factor * (acceptance < 0 ? 7 * Math.max(1, ego.currentSpeed()) : acceptance);
+		// Only count time actually available at full speed. Reserve the
+		// stopping distance at the end of the available lane.
+		double brake = KraussCarFollowing.kraussDecelMagnitude(ego);
+		double headway = KraussCarFollowing.kraussHeadwayTime();
+		double free = Math.max(0, right.available - vmax * (headway + 0.5 * vmax / brake));
+		double time = free / vmax;
+		if (right.leader != null && right.leader.currentSpeed() < vmax) {
+			double position = ego.distanceInNewLane(right.lane);
+			double safe = FollowingMath.secureGap(vmax, right.leader.currentSpeed(), brake,
+					apparentDecel(right.leader), headway, GlobalVariables.KRAUSS_MIN_GAP);
+			double gap = Math.max(0, ego.leadGap(right.leader, position) - safe);
+			time = Math.min(time, gap / (vmax - right.leader.currentSpeed()));
+		}
+		state.keepRight += dt * (acceptance == 0 ? 1 : Math.min(1, time / acceptance));
+		return state.keepRight * eagerness > KEEP_RIGHT_SECONDS + 1e-6
+				? new Intent(right.lane, Motive.KEEP_RIGHT, false) : null;
 	}
 
-	private static double updatedMotivation(double previous, double score) {
-		double step = Math.max(GlobalVariables.SIMULATION_STEP_SIZE, 0.1);
-		return score > 0.0 ? Math.min(1.0, previous + score * step) : Math.max(0.0, previous - 0.5 * step);
-	}
-
-	/** Speed (m/s) ego expects to reach in a lane behind the given leader, which may be null. */
 	private static double expectedSpeed(Vehicle ego, Lane lane, double distance, Vehicle leader) {
-		double laneSpeed = Math.min(ego.getDesiredSpeed(), lane.getRoad().getSpeedLimit());
-		if (leader == null) return laneSpeed;
-		double leaderDistance = leader.getDistanceOnLaneForSafety(lane);
-		if (!Double.isFinite(leaderDistance)) leaderDistance = leader.getDistanceToNextJunction();
-		double gap = Math.max(0.0, distance - leaderDistance - leader.length());
-		double lookahead = Math.max(GlobalVariables.SIMULATION_STEP_SIZE, GlobalVariables.LC2013_SPEED_GAIN_LOOKAHEAD);
-		return Math.min(laneSpeed, FollowingMath.safeFollowSpeed(ego.getDesiredSpeed(), gap, leader.currentSpeed(),
-				apparentDecel(leader), KraussCarFollowing.kraussDecelMagnitude(ego),
-				Math.max(KraussCarFollowing.kraussHeadwayTime(), lookahead), GlobalVariables.KRAUSS_MIN_GAP));
+		double limit = Math.min(ego.getDesiredSpeed(), lane.getRoad().getSpeedLimit());
+		if (leader == null) return limit;
+		double ahead = leader.getDistanceOnLaneForSafety(lane);
+		if (!Double.isFinite(ahead)) ahead = leader.getDistanceToNextJunction();
+		double gap = Math.max(0, distance - ahead - leader.length());
+		double tau = Math.max(KraussCarFollowing.kraussHeadwayTime(), GlobalVariables.LC2013_SPEED_GAIN_LOOKAHEAD);
+		return Math.min(limit, FollowingMath.safeFollowSpeed(limit, gap, leader.currentSpeed(),
+				apparentDecel(leader), KraussCarFollowing.kraussDecelMagnitude(ego), tau, GlobalVariables.KRAUSS_MIN_GAP));
 	}
 
-	// --- Gap acceptance and braking limits ---
-
-	/** Checks the gaps in the target lane. Advises ego, or the new follower, to slow down where that helps. */
+	/** Ask for a safe gap. A willingness to yield is not itself a gap. */
 	private static boolean isSafe(Vehicle ego, Intent intent) {
 		Lane target = intent.target;
-		if (intent.routeRequired && ego.isWithinNoLaneChangingArea()) return ego.isLaneClear(target);
-
-		double newDistance = ego.distanceInNewLane(target);
-		Vehicle lead = ego.leadVehicle(target, newDistance);
-		Vehicle lag = ego.lagVehicle(target, newDistance);
-		double assertive = Math.max(0.1, GlobalVariables.LC2013_ASSERTIVE
-				* (1.0 + Math.max(-0.5, Math.min(0.5, GlobalVariables.LC2013_IMPATIENCE))));
-		if (ego.laneChange.blockedTicks > 0) {
-			assertive *= 1.0 + Math.min(0.5, 0.05 * ego.laneChange.blockedTicks);
-		}
+		double distance = ego.distanceInNewLane(target);
+		Vehicle lead = ego.leadVehicle(target, distance);
+		Vehicle lag = ego.lagVehicle(target, distance);
+		double impatience = Math.max(-0.5, Math.min(0.5, GlobalVariables.LC2013_IMPATIENCE));
+		double assertive = Math.max(0.1, GlobalVariables.LC2013_ASSERTIVE * (1 + impatience));
 		double tau = Math.max(KraussCarFollowing.kraussHeadwayTime(), GlobalVariables.LC2013_HEADWAY_TIME);
 		double minGap = Math.max(GlobalVariables.KRAUSS_MIN_GAP, GlobalVariables.LC2013_MIN_GAP_LAT);
-
 		if (lead != null) {
-			double leadGap = ego.leadGap(lead, newDistance);
-			double egoDecel = KraussCarFollowing.kraussDecelMagnitude(ego);
-			double leadDecel = apparentDecel(lead);
-			if (leadGap < FollowingMath.secureGap(ego.currentSpeed(), lead.currentSpeed(), egoDecel,
-					leadDecel, tau, minGap) / assertive) {
-				double safeSpeed = FollowingMath.safeFollowSpeed(ego.getDesiredSpeed(), leadGap, lead.currentSpeed(),
-						leadDecel, egoDecel, tau, minGap);
-				advise(ego, (safeSpeed - ego.currentSpeed()) / Math.max(GlobalVariables.SIMULATION_STEP_SIZE, 0.1));
+			double gap = ego.leadGap(lead, distance);
+			double brake = KraussCarFollowing.kraussDecelMagnitude(ego);
+			if (gap < FollowingMath.secureGap(ego.currentSpeed(), lead.currentSpeed(), brake,
+					apparentDecel(lead), tau, minGap) / assertive) {
+				// In a reciprocal merge, the trailing driver opens a gap while
+				// the front driver advances. Equal longitudinal positions appear
+				// as a leader to both drivers, so break that tie consistently.
+				boolean ahead = lead.getDistanceToNextJunction() < distance - 1e-6
+						|| lead.getID() < ego.getID();
+				if (intent.urgent && !ego.isInCorrectLane() && (lead.isInCorrectLane() || ahead)) {
+					double safe = FollowingMath.safeFollowSpeed(ego.getDesiredSpeed(), gap, lead.currentSpeed(),
+							apparentDecel(lead), brake, tau, minGap);
+					advise(ego, (safe - ego.currentSpeed()) / GlobalVariables.SIMULATION_STEP_SIZE);
+				}
 				return false;
 			}
 		}
-
 		if (lag != null) {
-			double lagGap = ego.lagGap(lag, newDistance);
-			double lagDecel = KraussCarFollowing.kraussDecelMagnitude(lag);
-			double egoDecel = apparentDecel(ego);
-			if (lagGap < FollowingMath.secureGap(lag.currentSpeed(), ego.currentSpeed(), lagDecel,
-					egoDecel, tau, minGap) / assertive) {
-				double requiredDecel = FollowingMath.requiredFollowerDecel(lagGap, lag.currentSpeed(),
-						ego.currentSpeed(), egoDecel, tau, minGap);
-				double acceptedDecel = Math.max(0.0, GlobalVariables.LC2013_COOPERATIVE_PARAM)
-						* Math.max(GlobalVariables.LC2013_SAFE_DECEL, lagDecel);
-				boolean cooperative = requiredDecel <= acceptedDecel && (intent.urgent || intent.routeRequired
-						|| ego.getRandomCarFollow().nextDouble() < Math.min(1.0, GlobalVariables.LC2013_COOPERATIVE_PARAM));
-				if (!cooperative) return false;
-				advise(lag, -requiredDecel * Math.max(0.0, Math.min(1.0, GlobalVariables.LC2013_COOPERATIVE_SPEED)));
+			double gap = ego.lagGap(lag, distance);
+			double brake = KraussCarFollowing.kraussDecelMagnitude(lag);
+			double required = FollowingMath.secureGap(lag.currentSpeed(), ego.currentSpeed(), brake,
+					apparentDecel(ego), tau, minGap) / assertive;
+			if (gap < required) {
+				// A follower alongside our rear bumper cannot create a gap by
+				// braking if we are already at the mandatory hold point. Let it
+				// pass. Only negotiate when its reachable position is behind us.
+				double seconds = Math.max(tau, distance / Math.max(1, ego.currentSpeed()));
+				double speed = lag.currentSpeed();
+				double braking = Math.max(0.1, GlobalVariables.LC2013_SAFE_DECEL);
+				double timeBraking = Math.min(seconds, speed / braking);
+				double stoppingTravel = timeBraking * (speed - 0.5 * braking * timeBraking);
+				double advance = Math.min(ego.currentSpeed() * seconds,
+						Math.max(0, distance - ego.mandatoryLaneChangePreparationDistance()));
+				if (intent.urgent && gap + advance - stoppingTravel >= minGap
+						&& GlobalVariables.LC2013_COOPERATIVE_PARAM > 0) {
+					lag.laneChange.askedToYield = true;
+					double cooperation = Math.min(1, GlobalVariables.LC2013_COOPERATIVE_PARAM)
+							* Math.max(0, Math.min(1, GlobalVariables.LC2013_COOPERATIVE_SPEED));
+					double decel = Math.max(0, 2 * (required - gap + speed * seconds - advance)
+							/ (seconds * seconds));
+					advise(lag, -cooperation * Math.min(decel, Math.max(0, GlobalVariables.LC2013_SAFE_DECEL)));
+				}
+				return false;
 			}
 		}
 		return true;

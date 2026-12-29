@@ -277,6 +277,8 @@ public class RoadContext extends FacilityContext<Road> {
 	public synchronized void rebuildConnectorTopology() {
 		this.connectorTopologyLock.writeLock().lock();
 		try {
+		// A bulk edit may also have removed lane connections.
+		Lane.invalidateConnectivity();
 		ConnectorTopology previous = this.connectorTopology;
 		if (ContextCreator.getJunctionContext() == null) {
 			for (ConnectorRoad connector : previous.connectorsByMovement.values()) {

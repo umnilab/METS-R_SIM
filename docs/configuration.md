@@ -33,6 +33,29 @@ connections on `NETWORK_LISTEN_PORT = 51671`. Assign a different port to each co
 | `K_SHORTEST_PATH` | With `true`, drivers choose among the `K_VALUE` fastest routes by a logit model with scale `THETA_LOGIT` (per second). With `false`, they take the fastest route. |
 
 An unknown car-following or lane-changing model stops the run at startup.
+See [driver models and reference checks](driver-models.md) for the lane-changing
+rules, car-following assumptions and changes to sample settings.
+
+Automatic departures prefer a lane that serves the first turn when there is
+room to enter. For passing and keeping right, both models exclude lanes with
+no exit. A different receiving lane on the planned road is eligible when it
+also fits the following turn. The vehicle updates its receiving lane when
+the maneuver finishes.
+
+A temporary move into a lane serving a different road requires room to
+change out and back before the junction buffer. The estimate uses the
+larger of current speed, desired speed and the candidate lane's free speed.
+Drivers still check actual gaps before each move.
+
+`AHMED` permits temporary moves only in the first quarter of a road.
+`LANE_CHANGING_PROB_PART1` and `LANE_CHANGING_PROB_PART2` apply to optional
+changes in the first and second quarters. Required changes normally take
+priority halfway along the road, or earlier when the distance to the
+junction falls to twice the required preparation distance.
+
+The random free-speed draw has a lower bound of half the lane's free speed
+before applying any roundabout cap. Traffic, braking and signals can still
+bring vehicles to a complete stop.
 
 A controller can take over dispatching, repositioning or charging through
 `DISPATCHING_CONTROLLED_BY_CONTROL_APIS`, `REPOSITIONING_CONTROLLED_BY_CONTROL_APIS`

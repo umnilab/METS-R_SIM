@@ -57,6 +57,16 @@ such as `agg_output/4000_40/`. Use the CSV headers for exact field names.
 | `ChargerLog` | Waiting and charging durations and initial battery level. |
 | `UnfinishedTripLog` | Trips still active when the simulation ends. |
 
+When investigating a long trip, search the simulator log for `STUCK_VEHICLE_`.
+After a vehicle exhausts `MAX_ROAD_TRAVERSAL_PATIENCE`, the simulator can
+choose a different next road (`STUCK_VEHICLE_REROUTED`), queue the vehicle
+to depart again (`STUCK_VEHICLE_REQUEUED`), or take it off the road if no
+departure is possible (`STUCK_VEHICLE_QUARANTINED`). A quarantined vehicle
+has no recorded arrival. The warnings include the tick, vehicle and road IDs,
+and the current standstill duration. Moving more than one millimeter in a
+tick resets that duration. Once the vehicle reaches the threshold, it remains
+eligible for intervention at the front of its lane on that road.
+
 A private EV that charges after its trip has ended drives back to its destination.
 `EVLog` records both legs with `tripType` 4 (charging), and the `arrivedPrivateEVTrip`
 counters include the trip once. Earlier versions recorded the drive back as a private
@@ -72,6 +82,9 @@ To draw a centered vehicle symbol, offset the recorded point backward by half
 the vehicle length along its bearing. Use a metric projection or a geodetic
 offset for geographic coordinates. Lane distances use the network's logical
 length, which can differ from the measured length of the centerline.
+During a lane change the bearing follows the direction of travel, limited so
+that the rear bumper stays between the centers of the two lanes. A vehicle
+that stops during the change keeps its bearing.
 
 Set `ENABLE_DATA_COLLECTION = true` and `ENABLE_TRAJECTORY_BINARY_WRITE = true` for binary output.
 By default a timestamped subdirectory of `trajectory_output/` contains `manifest.json` and binary chunks.

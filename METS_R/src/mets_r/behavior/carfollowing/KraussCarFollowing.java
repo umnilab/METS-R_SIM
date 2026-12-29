@@ -5,8 +5,11 @@ import mets_r.behavior.CarFollowingBehavior;
 import mets_r.mobility.Vehicle;
 import mets_r.mobility.Vehicle.FollowingLeader;
 
-/** Bounds the next speed by braking distance, then applies a random reduction for driver imperfection. */
+/** Krauss with ballistic integration, matching the position update used by Vehicle.move(). */
 public final class KraussCarFollowing implements CarFollowingBehavior {
+	// SUMO reserves one millimetre when evaluating a ballistic stopping point.
+	private static final double STOPPING_MARGIN = 0.001;
+
 	@Override
 	public String name() {
 		return "KRAUSS";
@@ -14,53 +17,62 @@ public final class KraussCarFollowing implements CarFollowingBehavior {
 
 	@Override
 	public double acceleration(Vehicle ego, FollowingLeader front) {
-		if (front == null) {
-			return ego.calcFreeFlowRate();
-		}
-
-		double step = GlobalVariables.SIMULATION_STEP_SIZE;
-		double tau = kraussHeadwayTime();
+		double dt = GlobalVariables.SIMULATION_STEP_SIZE;
+		double v = ego.currentSpeed();
 		double decel = kraussDecelMagnitude(ego);
-		double emergencyDecel = kraussEmergencyDecelMagnitude(ego);
-		double rawGap = front.gap();
-		double leaderSpeed = Math.max(0.0, front.speed());
-		double leaderApparentDecel = FollowingMath.positiveOr(GlobalVariables.KRAUSS_APPARENT_DECEL, front.deceleration());
-		double safeSpeed = FollowingMath.safeFollowSpeed(ego.getDesiredSpeed(), rawGap, leaderSpeed, leaderApparentDecel,
-				decel, tau, GlobalVariables.KRAUSS_MIN_GAP);
-
-		double freeFlowSpeed = Math.max(0.0, ego.currentSpeed() + ego.calcFreeFlowRate() * step);
-		double maxNextSpeed = Math.max(0.0, ego.currentSpeed() + ego.maxAcceleration() * step);
-		double minNextSpeed = Math.max(0.0, ego.currentSpeed() - emergencyDecel * step);
-		double targetSpeed = Math.min(Math.min(Math.min(freeFlowSpeed, maxNextSpeed), safeSpeed),
-				Math.max(0.0, ego.getDesiredSpeed()));
-		if (GlobalVariables.KRAUSS_SIGMA > 0) {
-			double imperfection = GlobalVariables.KRAUSS_SIGMA * ego.baseMaxAcceleration() * ego.getRandomCarFollow().nextDouble() * step;
-			targetSpeed = Math.max(0.0, targetSpeed - imperfection);
+		double emergency = -maxDeceleration(ego);
+		double upper = Math.min(ego.baseMaxAcceleration() - Vehicle.GRAVITY * ego.getBodySlope(),
+				Math.min(ego.roadAccelerationLimit(), (ego.getDesiredSpeed() - v) / dt));
+		if (front != null) {
+			double apparent = FollowingMath.positiveOr(GlobalVariables.KRAUSS_APPARENT_DECEL, front.deceleration());
+			double gap = front.gap() - Math.max(0, GlobalVariables.KRAUSS_MIN_GAP);
+			double following = safeAcceleration(v, gap, Math.max(0, front.speed()), Math.max(0.1, apparent),
+					decel, emergency, kraussHeadwayTime(), STOPPING_MARGIN);
+			upper = Math.min(upper, following);
 		}
-		targetSpeed = Math.max(minNextSpeed, targetSpeed);
+		// Driver imperfection may consume comfortable braking reserve. It must
+		// never increase an already necessary emergency deceleration.
+		double minimum = Math.max(-emergency, Math.min(-decel, upper));
+		int ticks = Math.max(1, (int) Math.round(GlobalVariables.KRAUSS_ACTION_STEP_LENGTH / dt));
+		return ego.kraussAction(minimum, Math.max(minimum, upper),
+				Math.max(0, Math.min(1, GlobalVariables.KRAUSS_SIGMA)), ticks);
+	}
 
-		double acc = (targetSpeed - ego.currentSpeed()) / step;
-		return clampAcceleration(ego, acc);
+	/** Distance available to ego includes the leader's stopping distance.
+	 * Solve for a constant acceleration over tau, followed by normal braking. */
+	static double safeAcceleration(double v, double gap, double leader, double apparent, double brake,
+			double emergency, double tau, double margin) {
+		if (gap < 0) return -emergency;
+		double space = gap + leader * leader / (2 * Math.max(brake, apparent)) - margin;
+		if (space <= 0) return v > 0 ? -emergency : 0;
+		double a;
+		if (v * tau >= 2 * space) {
+			a = -v * v / (2 * space);
+		} else {
+			double half = brake * tau / 2;
+			double endSpeed = Math.sqrt(half * half + brake * (2 * space - tau * v)) - half;
+			a = (endSpeed - v) / tau;
+		}
+		if (a >= -brake || gap == 0) return Math.max(-emergency, a);
+		// If nominal braking no longer suffices, limit the excess braking to
+		// 120% of what is needed to avoid reaching the leader's stopping point.
+		double needed = v * v / (2 * gap + leader * leader / apparent);
+		if (needed > apparent) needed = (v * v - leader * leader) / (2 * gap);
+		return Math.max(-emergency, Math.max(a, -Math.max(brake, 1.2 * needed)));
 	}
 
 	@Override
 	public double maxDeceleration(Vehicle ego) {
-		return -kraussEmergencyDecelMagnitude(ego);
+		return -Math.max(kraussDecelMagnitude(ego), FollowingMath.positiveOr(
+				GlobalVariables.KRAUSS_EMERGENCY_DECEL, -ego.effectiveMaxDeceleration()));
 	}
 
-	/** Keep the reaction horizon at least as long as one action step. */
 	public static double kraussHeadwayTime() {
-		double actionStep = Math.max(GlobalVariables.SIMULATION_STEP_SIZE,
-				FollowingMath.positiveOr(GlobalVariables.KRAUSS_ACTION_STEP_LENGTH, GlobalVariables.SIMULATION_STEP_SIZE));
-		return Math.max(actionStep, FollowingMath.positiveOr(GlobalVariables.KRAUSS_TAU, actionStep));
+		double actionStep = Math.max(GlobalVariables.SIMULATION_STEP_SIZE, GlobalVariables.KRAUSS_ACTION_STEP_LENGTH);
+		return Math.max(actionStep, GlobalVariables.KRAUSS_TAU);
 	}
 
 	public static double kraussDecelMagnitude(Vehicle ego) {
 		return FollowingMath.positiveOr(GlobalVariables.KRAUSS_DECEL, Math.max(0.1, -ego.effectiveNormalDeceleration()));
-	}
-
-	private static double kraussEmergencyDecelMagnitude(Vehicle ego) {
-		return FollowingMath.positiveOr(GlobalVariables.KRAUSS_EMERGENCY_DECEL,
-				Math.max(kraussDecelMagnitude(ego), Math.max(0.1, -ego.effectiveMaxDeceleration())));
 	}
 }

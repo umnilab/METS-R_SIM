@@ -1633,13 +1633,15 @@ public class SnapshotUtil {
 					? toInt(vs.get("laneChangeTargetLaneIndex")) : -1;
 			Road road = vehicle.getRoad();
 			if (targetIndex < 0 || targetIndex >= road.getNumberOfLanes()) continue;
-			vehicle.restoreLaneChangeManeuver(road.getLane(targetIndex),
+			boolean restored = vehicle.restoreLaneChangeManeuver(road.getLane(targetIndex),
 					vs.containsKey("laneChangeElapsedSeconds")
 							? toDouble(vs.get("laneChangeElapsedSeconds")) : 0.0,
 					vs.containsKey("laneChangeDurationSeconds")
 							? toDouble(vs.get("laneChangeDurationSeconds")) : 0.0,
 					vs.containsKey("laneChangeLateralDistanceMeters")
 							? toDouble(vs.get("laneChangeLateralDistanceMeters")) : 0.0);
+			// Placing the vehicle on its lane straightened it, but it can be waiting at an angle.
+			if (restored && vs.containsKey("bearing")) vehicle.setBearing(toDouble(vs.get("bearing")));
 		}
 	}
 

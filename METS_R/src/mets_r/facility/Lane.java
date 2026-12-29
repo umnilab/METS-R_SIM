@@ -21,6 +21,7 @@ public class Lane {
 	// --- Constants ---
 
 	private static final AtomicLong ARC_GEOMETRY_EPOCH = new AtomicLong();
+	private static final AtomicLong CONNECTIVITY_EPOCH = new AtomicLong();
 
 	// --- Private fields ---
 
@@ -354,16 +355,26 @@ public class Lane {
 
 	// --- Connected lanes and turn geometry ---
 
+	public static long getConnectivityEpoch() {
+		return CONNECTIVITY_EPOCH.get();
+	}
+
+	static void invalidateConnectivity() {
+		CONNECTIVITY_EPOCH.incrementAndGet();
+	}
+
 	public ArrayList<Integer> getDownStreamLanes() {
 		return this.downStreamLanes;
 	}
 
 	public void addDownStreamLane(int l) {
 		if (l > 0) {
-			if (!this.downStreamLanes.contains(l))
+			if (!this.downStreamLanes.contains(l)) {
 				this.downStreamLanes.add(l);
-			else
+				invalidateConnectivity();
+			} else {
 				ContextCreator.logger.error("Cannot register the down stream lane since it is already added");
+			}
 		}
 	}
 
@@ -460,7 +471,9 @@ public class Lane {
 	// Wagner, P. (2012). Analyzing fluctuations in car-following. Transportation research part B: methodological, 46(10), 1384-1392.
 	// From Figure 2 and 4, it can be seen that when speed is less than 30 m/s the speed distribution follows a normal pdf with std around 0.5
 	public double getRandomFreeSpeed(double coef) {
-		double speed = Math.max(this.freeSpeed_ + coef * 0.5, 0);
+		// On slow roads the noise can exceed the mean. A near-zero draw would
+		// persist across the entire connector, where the driver does not resample.
+		double speed = Math.max(this.freeSpeed_ + coef * 0.5, Math.max(0.0, 0.5 * this.freeSpeed_));
 		Road owner = this.getRoad();
 		return owner == null ? speed : Math.min(speed, owner.getRoundaboutSpeedCap());
 	}
