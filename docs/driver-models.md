@@ -228,6 +228,10 @@ the road is shorter, both models avoid lane changes:
   METS-R, not from the thesis.
 - A vehicle that departs on a short road leaves a lane free if another vehicle on
   that road still has to change into it.
+- With `AHMED`, a vehicle that arrives at a short road waits at the stop line while
+  another vehicle on that road still has to change into its lane and has at least
+  1 m left to do so. The other one may have come from a road with a single lane,
+  where it could not prepare. In dense traffic it would otherwise find no gap.
 
 Some networks still force a change on a short road. Whether two vehicles can
 [exchange lanes](#exchanging-lanes) there depends only on the road that is left.

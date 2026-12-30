@@ -17,7 +17,8 @@ import mets_r.mobility.Vehicle;
  * a red light or a full road ahead delays the exchange without changing whether it fits.
  */
 public final class LaneExchange {
-	private static final double LEVEL = 1e-6; // meters
+	/** Two vehicles are level if their distances to the junction differ by less than this, in meters. */
+	static final double LEVEL = 1e-6;
 	private static final double MARGIN = 0.1; // meters left free on top of the accepted gap
 
 	private LaneExchange() {
@@ -27,12 +28,27 @@ public final class LaneExchange {
 
 	/** Settle who waits for whom on this road. Runs in every tick, before the lane change decisions. */
 	static void reserve(Road road, double acceptedGap) {
+		boolean hasNeighbors = road.getNumberOfLanes() > 1 && !(road instanceof ConnectorRoad);
+		long needLeft = 0, needRight = 0; // bit i stands for the vehicles in lane i
+		// This has to finish before the first new reservation, which can be for a vehicle farther back.
 		for (Vehicle vehicle = road.firstVehicle(); vehicle != null; vehicle = vehicle.macroTrailing()) {
 			vehicle.laneChange.stopWaiting();
+			Lane target = hasNeighbors ? requiredLane(vehicle) : null;
+			if (target == null) continue;
+			long lane = 1L << road.getLaneIndex(vehicle.getLane());
+			if (target == vehicle.leftLane()) needLeft |= lane;
+			else needRight |= lane;
 		}
-		if (road.getNumberOfLanes() < 2 || road instanceof ConnectorRoad) return;
+		// Bit i: lanes i and i + 1 both hold a vehicle that needs the other lane. The search for a partner
+		// can walk along the whole road, and on most roads there is no such pair of lanes.
+		long exchanges = needLeft & (needRight >>> 1);
+		if (exchanges == 0) return;
 		for (Vehicle ego = road.firstVehicle(); ego != null; ego = ego.macroTrailing()) {
-			Vehicle other = partner(ego);
+			Lane target = requiredLane(ego);
+			if (target == null) continue;
+			int lower = Math.min(road.getLaneIndex(ego.getLane()), road.getLaneIndex(target));
+			if ((exchanges >>> lower & 1) == 0) continue;
+			Vehicle other = partner(ego, target);
 			if (other == null) continue;
 			Vehicle first = firstToChange(ego, other, acceptedGap);
 			if (first == null) {
@@ -60,9 +76,7 @@ public final class LaneExchange {
 	}
 
 	/** The vehicle beside or next behind in the required lane, if it needs this vehicle's lane in return. */
-	private static Vehicle partner(Vehicle ego) {
-		Lane target = requiredLane(ego);
-		if (target == null) return null;
+	private static Vehicle partner(Vehicle ego, Lane target) {
 		double position = ego.distFraction() * target.getLength();
 		Vehicle lead = ego.leadVehicle(target, position);
 		if (lead != null && position - lead.getDistanceToNextJunction() < LEVEL
@@ -150,6 +164,6 @@ public final class LaneExchange {
 
 	/** MITSIM's normal braking for a speed (Yang 1997, Table C.4). */
 	private static double normalBraking(double speed) {
-		return speed > 12.2 ? 1.46 : speed > 6.1 ? 2.04 : 2.38;
+		return speed > 12.2 ? 1.46 : speed > 6.1 ? MergeApproach.BRAKING : 2.38;
 	}
 }

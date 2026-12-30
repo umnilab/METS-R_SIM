@@ -2,7 +2,6 @@ package mets_r.communication;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
@@ -108,26 +107,23 @@ class TeleportRequestContractTest {
 		assertTrue(CoSimMapMatcher.candidatesOnSegment(null, pose, 0.0,
 				connector, connector.getOrigID(), 0, null).isEmpty(), "connector rejects laneIndex");
 
-		List<Road> route = RouteContext.shortestPathRoute(connector, target, new Random(1L));
-		assertEquals(2, route.size());
-		assertSame(connector, route.getFirst());
-		assertSame(target, route.getLast());
+		assertEquals(List.of(connector, target), RouteContext.shortestPathRoute(connector, target, new Random(1L)));
 	}
 
 	private static Road physicalRoad(int id, double latitude) {
 		Road road = new Road(id);
-		road.setCoords(new ArrayList<>(List.of(
+		road.setCoords(new Coordinate[] {
 				new Coordinate(-86.0002, latitude, 0.0),
-				new Coordinate(-85.9998, latitude, 0.0))));
+				new Coordinate(-85.9998, latitude, 0.0) });
 		return road;
 	}
 
 	private static Lane addLane(int id, Road road, double longitude, double latitude) {
 		Lane lane = new Lane(id);
 		lane.setRoad(road.getID());
-		lane.setCoords(new ArrayList<>(List.of(
+		lane.setCoords(new Coordinate[] {
 				new Coordinate(longitude, latitude, 0.0),
-				new Coordinate(longitude, latitude + 0.0001, 0.0))));
+				new Coordinate(longitude, latitude + 0.0001, 0.0) });
 		lane.setGeometricLength(11.0);
 		lane.setLength(11.0);
 		road.addLane(lane);

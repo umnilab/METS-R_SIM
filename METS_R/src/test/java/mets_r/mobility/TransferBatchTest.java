@@ -5,9 +5,9 @@ import static org.junit.jupiter.api.Assertions.*;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Random;
-import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Test;
 
@@ -21,14 +21,14 @@ class TransferBatchTest {
 		for (int i = 0; i < 1500; i++) queue.add(new Transfer(rng.nextInt(4), rng.nextInt(100), i));
 		var expected = queue.stream().sorted(Comparator.comparingInt(Transfer::priority)
 				.thenComparingInt(Transfer::id)).toList();
-		var calls = new AtomicInteger();
+		var unranked = new HashSet<>(queue);
 		var batch = new VehicleContext.TransferBatch<Transfer>(t -> {
-			calls.incrementAndGet();
+			assertTrue(unranked.remove(t), () -> "priority read twice for " + t);
 			return t.priority();
 		}, Comparator.comparingInt(Transfer::id));
 		var moved = new ArrayList<Transfer>();
 		batch.process(queue, transfer -> {
-			assertEquals(expected.size(), calls.get());
+			if (moved.isEmpty()) assertTrue(unranked.isEmpty(), "transfer before all priorities were read");
 			moved.add(transfer);
 		});
 		assertEquals(expected, moved);
@@ -45,7 +45,7 @@ class TransferBatchTest {
 		}));
 		var moved = new ArrayList<Integer>();
 		batch.process(queue, moved::add);
-		batch.process(queue, moved::add);
 		assertEquals(List.of(1), moved);
+		batch.process(queue, i -> fail("repeated transfer " + i));
 	}
 }

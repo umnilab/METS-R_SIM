@@ -28,17 +28,22 @@ class SignalCalendarTest {
 	@BeforeEach
 	void initializeClock() {
 		GlobalVariables.SIMULATION_STEP_SIZE = 0.2f;
-		tick(0);
+		setTick(0);
 	}
 
 	@AfterEach
 	void restoreClock() {
 		GlobalVariables.SIMULATION_STEP_SIZE = stepSize;
-		tick(initialTick);
+		setTick(initialTick);
 	}
 
-	private static void tick(int tick) {
+	private static void setTick(int tick) {
 		ContextCreator.rebaseClock(tick, false);
+	}
+
+	private void stepAt(int tick) {
+		setTick(tick);
+		signals.stepDueSignals();
 	}
 
 	private static class CountingSignal extends Signal {
@@ -63,8 +68,7 @@ class SignalCalendarTest {
 			signal.restoreState(Signal.Green, 3, new ArrayList<>(List.of(4, 0, 7)));
 		}
 		for (int tick = 0; tick <= 100; tick += 5) {
-			tick(tick);
-			signals.stepDueSignals();
+			stepAt(tick);
 			reference.step();
 			assertEquals(reference.getState(), scheduled.getState());
 			assertEquals(reference.getNextUpdateTick(), scheduled.getNextUpdateTick());
@@ -79,28 +83,23 @@ class SignalCalendarTest {
 		signals.put(10, signal);
 		signals.stepDueSignals();
 		assertTrue(signal.setPhase(Signal.Green, 29));
-		tick(5);
-		signals.stepDueSignals();
+		stepAt(5);
 		assertEquals(Signal.Yellow, signal.getState());
 		assertEquals(20, signal.getNextUpdateTick());
 		assertTrue(signal.updatePhaseTiming(List.of(3, 1, 2)));
-		tick(10);
-		signals.stepDueSignals();
+		stepAt(10);
 		assertEquals(Signal.Red, signal.getState());
 		assertTrue(signal.setPhasePlan(List.of(20, 1, 3), Signal.Green, 0));
-		tick(20);
-		signals.stepDueSignals();
+		stepAt(20);
 		assertEquals(2, signal.calls, "postponed deadline must discard the stale entry");
 		assertTrue(signal.setPhasePlanInTicks(List.of(2, 1, 7), Signal.Green, 1));
-		tick(25);
-		signals.stepDueSignals();
+		stepAt(25);
 		assertEquals(Signal.Red, signal.getState());
 		assertEquals(29, signal.getNextUpdateTick());
-		tick(0);
+		setTick(0);
 		signal.restoreState(Signal.Green, 4, new ArrayList<>(List.of(7, 2, 3)));
 		signals.stepDueSignals();
-		tick(5);
-		signals.stepDueSignals();
+		stepAt(5);
 		assertEquals(Signal.Yellow, signal.getState());
 		assertEquals(6, signal.getNextUpdateTick());
 	}
@@ -113,8 +112,7 @@ class SignalCalendarTest {
 		signals.stepDueSignals();
 		signals.remove(1);
 		signals.put(1, replacement);
-		tick(150);
-		signals.stepDueSignals();
+		stepAt(150);
 		assertEquals(0, removed.calls);
 		assertEquals(1, replacement.calls);
 	}
@@ -138,8 +136,8 @@ class SignalCalendarTest {
 		assertTrue(blocking.setPhasePlanInTicks(List.of(5, 3, 8), Signal.Green, 0));
 		signals.put(1, editing);
 		signals.put(2, blocking);
-		tick(5);
-		var scan = new FutureTask<Void>(() -> { signals.stepDueSignals(); return null; });
+		setTick(5);
+		var scan = new FutureTask<Void>(signals::stepDueSignals, null);
 		Thread.ofPlatform().daemon().start(scan);
 		try {
 			assertTrue(entered.await(3, TimeUnit.SECONDS));
@@ -148,8 +146,7 @@ class SignalCalendarTest {
 			release.countDown();
 		}
 		scan.get(3, TimeUnit.SECONDS);
-		tick(10);
-		signals.stepDueSignals();
+		stepAt(10);
 		assertEquals(Signal.Yellow, editing.getState());
 		assertEquals(15, editing.getNextUpdateTick());
 	}

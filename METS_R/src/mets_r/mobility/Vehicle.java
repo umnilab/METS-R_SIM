@@ -972,6 +972,17 @@ public class Vehicle {
 		return false;
 	}
 
+	/**
+	 * Whether a vehicle has to wait before this short road until this one has changed into the lane. In heavy
+	 * traffic the lane would otherwise never be free long enough, and there may have been no earlier chance to
+	 * change, for example after a road with a single lane.
+	 */
+	private boolean goesFirstInto(Lane lane, Vehicle arriving) {
+		return Behaviors.laneChanging.looksPastShortRoads() && lane.getLength() < arriving.laneChangeRoom()
+				&& arriving.road.getControlType() != Road.COSIM && !this.isDormantOnRoad()
+				&& this.hasRoadToSteerAcross() && !this.isInCorrectLane() && this.tempLane() == lane;
+	}
+
 	/** Try only the specified lane. The same access, timing and spacing checks apply. */
 	public boolean enterNetwork(Road road, Lane lane) {
 		return enterNetwork(road, lane, EntryMode.SPECIFIED_LANE);
@@ -2869,7 +2880,7 @@ public class Vehicle {
 			for (ConnectorRoad.ConnectorPath path : connector.getPaths()) {
 				if (path.getTargetLane() != plane) continue;
 				Vehicle next = connector.nextVehicle(path);
-				if (next == null) continue;
+				if (next == null || next.getRoad() != connector && this.goesFirstInto(plane, next)) continue;
 				// COSIM may have only an authoritative pose and a stale lane distance.
 				double distance = next.getRoad().getControlType() == Road.COSIM
 						? ContextCreator.getCityContext().getDistance(next.getCurrentCoord(), plane.getStartCoord())
@@ -4165,6 +4176,12 @@ public class Vehicle {
 				return false;
 			}
 
+			for (Vehicle other = this.nextRoad_.firstVehicle(); other != null; other = other.macroTrailing()) {
+				if (!other.goesFirstInto(this.getNextLane(), this)) continue;
+				logStuckTransferFailure("YIELD_TO_LANE_CHANGE", nextJunction, signal, false, true,
+						this.getNextLane(), targetGapForDebug, requiredGap, null);
+				return false;
+			}
 			return this.executeRoadTransitionInternal(this.getNextLane(), this.nextRoad_,
 					plannedConnector, plannedConnectorPath);
 		}
@@ -6726,12 +6743,15 @@ public class Vehicle {
 		state.put("nextLaneRoadID", nextLane_ == null ? -1 : nextLane_.getRoad().getID());
 		state.put("nextLaneID", nextLane_ == null ? -1 : nextLane_.get().getID());
 		state.put("nextLaneFromRoute", nextLaneFromRoute_);
+		state.put("nextDistance", nextDistance_);
+		state.put("waypointsLeft", coordMap.size());
 	}
 
 	/** Apply after the route, active maneuver and connector have been reconstructed.
 	 * Older files keep the constructor's driver values and the reconstructed target. */
 	public void restoreDrivingState(Map<String, Object> state) {
 		laneChange.restoreMotivation(state);
+		restoreNextWaypoint(state);
 		kraussTicksLeft = state.get("kraussTicksLeft") instanceof Number ticks ? Math.max(0, ticks.intValue()) : 0;
 		kraussAcceleration = state.get("kraussAcceleration") instanceof Number acc
 				&& Double.isFinite(acc.doubleValue()) ? acc.doubleValue() : 0;
@@ -6753,6 +6773,29 @@ public class Vehicle {
 				&& state.get("nextLaneID") instanceof Number id && id.intValue() == nextRoad_.getLane(slot).getID()) {
 			setNextLaneTarget(nextRoad_.getLane(slot), Boolean.TRUE.equals(state.get("nextLaneFromRoute")));
 		}
+	}
+
+	/**
+	 * Placing a vehicle on its lane measures the distance to the next waypoint again. Rounding makes the
+	 * result differ slightly, and that can change a later decision, so the saved distance replaces it.
+	 * A lane change measures it again when it ends. Older files keep the measured distance.
+	 */
+	private void restoreNextWaypoint(Map<String, Object> state) {
+		if (this.getLane() == null || this.isLaneChanging()
+				|| !(state.get("nextDistance") instanceof Number next) || !(next.doubleValue() >= 0)
+				|| !(state.get("waypointsLeft") instanceof Number left)) return;
+		if (left.intValue() != this.coordMap.size()) {
+			// A vehicle that stands at a waypoint can have been placed on the other side of it.
+			List<Coordinate> waypoints = this.getLane().getCoords();
+			int first = waypoints.size() - left.intValue();
+			if (first < 1 || first >= waypoints.size()) return;
+			this.coordMap.clear();
+			this.coordMap.addAll(waypoints.subList(first, waypoints.size()));
+			this.currentSegmentIdx_ = first - 1;
+			this.currentLaneSlope_ = this.getLane().getSegmentSlope(first - 1);
+			this.updateBearingAndNextDistanceToCoordMap(this.getLane());
+		}
+		this.nextDistance_ = next.doubleValue();
 	}
 
 	/**

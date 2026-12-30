@@ -38,25 +38,30 @@ class TickScheduleTest {
 	@Test
 	void resetBootstrapsOnceAndRestoreResumesAfterTheSavedTick() {
 		GlobalVariables.SYNCHRONIZED = false;
-		GlobalVariables.SIMULATION_STOP_TIME = 18000;
-		rebaseClock(10501, false);
-		rebaseClock(9000, false);
-		for (int tick = 9001; tick <= 18000; tick++) {
+		int stop = 18000;
+		GlobalVariables.SIMULATION_STOP_TIME = stop;
+		// A checkpoint at the stop tick is already finished. Rewind and approach it again.
+		rebaseClock(stop, false);
+		assertFalse(advanceClock());
+		rebaseClock(stop - 2, false);
+		for (int tick = stop - 1; tick <= stop; tick++) {
 			assertTrue(advanceClock());
 			assertEquals(tick, getCurrentTick());
 		}
 		assertTrue(isStopDue());
 		assertFalse(advanceClock());
+
+		GlobalVariables.SYNCHRONIZED = true;
+		assertFalse(isStopDue());
+		assertTrue(advanceClock());
+		assertEquals(stop + 1, getCurrentTick());
+
+		GlobalVariables.SYNCHRONIZED = false;
 		rebaseClock(0, true);
 		assertTrue(advanceClock());
 		assertEquals(0, getCurrentTick());
 		assertTrue(advanceClock());
 		assertEquals(1, getCurrentTick());
-		rebaseClock(18000, false);
-		assertFalse(advanceClock());
-		GlobalVariables.SYNCHRONIZED = true;
-		assertFalse(isStopDue());
-		assertTrue(advanceClock());
 	}
 
 	@Test
@@ -66,17 +71,17 @@ class TickScheduleTest {
 		batch.add("c");
 		batch.add("d");
 		batch.remove("meta");
-		List<String> events = new ArrayList<>();
-		batch.step(4, id -> events.add(id + "1"), id -> events.add(id + "2"));
-		assertEquals(List.of("a1", "b1", "a2", "b2"), events);
-		events.clear();
-		batch.step(5, id -> events.add(id + "1"), id -> events.add(id + "2"));
-		assertEquals(List.of("a1", "b1", "a2", "b2", "c1", "c2", "d1", "d2"), events);
-		events.clear();
+		assertEquals(List.of("a1", "b1", "a2", "b2"), batchEvents(batch, 4));
+		assertEquals(List.of("a1", "b1", "a2", "b2", "c1", "c2", "d1", "d2"), batchEvents(batch, 5));
 		batch.remove("a");
 		batch.remove("d");
-		batch.step(6, id -> events.add(id + "1"), id -> events.add(id + "2"));
-		assertEquals(List.of("b1", "b2", "c1", "c2"), events);
+		assertEquals(List.of("b1", "b2", "c1", "c2"), batchEvents(batch, 6));
+	}
+
+	private static List<String> batchEvents(TickSchedule.SerialBatch<String> batch, int tick) {
+		List<String> events = new ArrayList<>();
+		batch.step(tick, id -> events.add(id + "1"), id -> events.add(id + "2"));
+		return events;
 	}
 
 	@Test
@@ -85,10 +90,10 @@ class TickScheduleTest {
 		rebaseClock(5, false);
 		ContextCreator simulation = new ContextCreator();
 		var task = new FutureTask<Void>(() -> {
-			simulation.waitForNextStepCommand();
-			assertTrue(advanceClock());
-			simulation.waitForNextStepCommand();
-			assertTrue(advanceClock());
+			for (int step = 0; step < 2; step++) {
+				simulation.waitForNextStepCommand();
+				assertTrue(advanceClock());
+			}
 			simulation.waitForNextStepCommand();
 			return null;
 		});

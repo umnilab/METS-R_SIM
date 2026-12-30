@@ -2,6 +2,8 @@ package mets_r.data.output;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import java.util.List;
+
 import org.junit.jupiter.api.Test;
 
 import mets_r.mobility.Vehicle;
@@ -21,19 +23,16 @@ class TickSnapshotEnergyTest {
 
 	@Test
 	void orderedReductionRoundsOnlyAfterAllVehiclesAreCounted() throws Throwable {
-		var forward = new TickSnapshot(10);
-		var reverse = new TickSnapshot(10);
 		// Each 1 is below the float resolution of 2^24. Summing as floats
 		// would lose both contributions when the largest vehicle arrives first.
-		for (int id = 1; id <= 3; id++) {
-			forward.logPrivateEV(ev(id, id == 1 ? 16_777_216 : 1));
-			reverse.logPrivateEV(ev(4 - id, id == 3 ? 16_777_216 : 1));
+		var vehicles = List.of(ev(1, 16_777_216), ev(2, 1), ev(3, 1));
+		for (var order : List.of(vehicles, vehicles.reversed())) {
+			var tick = new TickSnapshot(10);
+			order.forEach(tick::logPrivateEV);
+			finish(tick);
+			assertEquals(16_777_218f, tick.getPrivateEVEnergy());
+			assertEquals(2f, tick.getMeanSpeed());
 		}
-		finish(forward);
-		finish(reverse);
-		assertEquals(16_777_218f, forward.getPrivateEVEnergy());
-		assertEquals(forward.getPrivateEVEnergy(), reverse.getPrivateEVEnergy());
-		assertEquals(2f, forward.getMeanSpeed());
 	}
 
 	@Test

@@ -236,7 +236,7 @@ public final class Lc2013LaneChanging implements LaneChangingBehavior {
 				// as a leader to both drivers, so break that tie consistently.
 				// A front driver with a reservation for us waits until we have passed.
 				boolean ahead = lead.laneChange.waitsFor() != ego
-						&& (lead.getDistanceToNextJunction() < distance - 1e-6 || lead.getID() < ego.getID());
+						&& (lead.getDistanceToNextJunction() < distance - LaneExchange.LEVEL || lead.getID() < ego.getID());
 				if (intent.urgent && !ego.isInCorrectLane() && (lead.isInCorrectLane() || ahead)) {
 					double safe = FollowingMath.safeFollowSpeed(ego.getDesiredSpeed(), gap, lead.currentSpeed(),
 							apparentDecel(lead), brake, tau, minGap);

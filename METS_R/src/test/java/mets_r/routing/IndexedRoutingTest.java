@@ -9,6 +9,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 
 import org.jgrapht.alg.shortestpath.BidirectionalDijkstraShortestPath;
+import org.jgrapht.alg.shortestpath.DijkstraShortestPath;
 import org.junit.jupiter.api.Test;
 
 import mets_r.facility.Node;
@@ -54,7 +55,7 @@ class IndexedRoutingTest {
 	}
 
 	@Test
-	void vehicleRoutingRebuildsAfterTopologyChangesEvenAtSameSize() {
+	void routingViewAndIndexTrackWeightChangesAndSameSizeTopologyChanges() {
 		var graph = new SimWeightedGraph<Node, RoadEdge<Node>>();
 		Node a = new Node(1), b = new Node(2), c = new Node(3), d = new Node(4);
 		var direct = new RoadEdge<>(a, c, 1);
@@ -64,20 +65,32 @@ class IndexedRoutingTest {
 		graph.addEdge(ab);
 		graph.addEdge(bc);
 		var routing = new VehicleRouting(graph);
+		var search = new DijkstraShortestPath<>(graph.routingView());
+		assertEquals(List.of(a, c), search.getPath(a, c).getVertexList());
 		assertEquals(List.of(direct), route(routing, a, c));
+
+		long version = VehicleRouting.getSharedGraphVersion();
 		routing.setEdgeWeight(a, c, 4);
+		assertTrue(VehicleRouting.getSharedGraphVersion() > version);
+		assertEquals(4.0, graph.getEdgeWeight(direct));
+		assertEquals(List.of(a, b, c), search.getPath(a, c).getVertexList());
 		assertEquals(List.of(ab, bc), route(routing, a, c));
+
+		// Replace the detour without changing either the vertex count or the edge count.
 		var ad = new RoadEdge<>(a, d, 1);
 		var dc = new RoadEdge<>(d, c, 1);
 		VehicleRouting.updateTopology(() -> {
-			graph.removeVertex(b);
+			assertTrue(graph.removeVertex(b));
 			graph.addEdge(ad);
 			graph.addEdge(dc);
 		});
+		assertEquals(List.of(a, d, c), search.getPath(a, c).getVertexList());
 		assertEquals(List.of(ad, dc), route(routing, a, c));
 		VehicleRouting.updateTopology(() -> graph.removeVertex(d));
+		assertEquals(List.of(a, c), search.getPath(a, c).getVertexList());
 		assertEquals(List.of(direct), route(routing, a, c));
 		VehicleRouting.updateTopology(() -> graph.removeEdge(direct));
+		assertNull(search.getPath(a, c));
 		assertNull(route(routing, a, c));
 	}
 

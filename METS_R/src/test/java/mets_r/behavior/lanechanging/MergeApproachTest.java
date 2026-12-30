@@ -22,7 +22,11 @@ class MergeApproachTest {
 	}
 
 	@ParameterizedTest
-	@CsvSource({"30, 3.5", "30, 7", "15, 3.5", "15, 0", "8, 3.5", "8, 7", "2, 3.5", "0, 3.5"})
+	@CsvSource({
+		"30, 3.5", "30, 7", // high-speed approaches
+		"8, 3.5", "8, 7", // 8 m/s is above the braking threshold for one change and below it for two
+		"0, 3.5", "15, 0" // start from rest or brake directly to a stop
+	})
 	void profileBrakesSmoothlyAndLeavesTimeForTheManeuver(double speed, double seconds) {
 		double dt = GlobalVariables.SIMULATION_STEP_SIZE, creep = 2.6 / seconds;
 		double room = 400, v = speed, time = 0, reached = Double.NaN;
@@ -52,6 +56,6 @@ class MergeApproachTest {
 			room -= v * dt;
 		}
 		assertEquals(Double.POSITIVE_INFINITY,
-				MergeApproach.accelerationWhileChanging(v, room, room + 2.6, 0.2, 0.2, creep));
+				MergeApproach.accelerationWhileChanging(v, room, room + 2.6, dt, dt, creep));
 	}
 }

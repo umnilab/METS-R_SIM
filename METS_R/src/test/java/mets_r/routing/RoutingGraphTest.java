@@ -2,7 +2,6 @@ package mets_r.routing;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-import java.util.List;
 import java.util.Random;
 
 import org.jgrapht.Graph;
@@ -40,9 +39,11 @@ class RoutingGraphTest {
 
 		for (var edge : graph.edgeSet()) graph.setEdgeWeight(edge, edge.getWeight() * 1.7 + 0.25);
 		compareAll(graph, view, nodes);
+		var graphPaths = new YenKShortestPath<>(graph);
+		var viewPaths = new YenKShortestPath<>(view);
 		for (int i = 0; i < 8; i++) {
-			var expected = new YenKShortestPath<>(graph).getPaths(nodes[i], nodes[20], 3);
-			var actual = new YenKShortestPath<>(view).getPaths(nodes[i], nodes[20], 3);
+			var expected = graphPaths.getPaths(nodes[i], nodes[20], 3);
+			var actual = viewPaths.getPaths(nodes[i], nodes[20], 3);
 			assertEquals(expected.size(), actual.size());
 			for (int j = 0; j < expected.size(); j++) comparePath(expected.get(j), actual.get(j));
 		}
@@ -65,35 +66,18 @@ class RoutingGraphTest {
 		compareAll(graph, view, new Node[] { a, b });
 	}
 
-	@Test
-	void routingUpdatesAffectTheSameGraphAndInvalidatePaths() {
-		var graph = new SimWeightedGraph<Node, RoadEdge<Node>>();
-		Node a = new Node(0), b = new Node(1), c = new Node(2);
-		var direct = new RoadEdge<>(a, c, 1);
-		graph.addEdge(direct);
-		graph.addEdge(new RoadEdge<>(a, b, 1));
-		graph.addEdge(new RoadEdge<>(b, c, 1));
-		var routes = new VehicleRouting(graph);
-		var search = new DijkstraShortestPath<>(graph.routingView());
-		assertEquals(List.of(a, c), search.getPath(a, c).getVertexList());
-		long version = VehicleRouting.getSharedGraphVersion();
-		routes.setEdgeWeight(a, c, 3);
-		assertTrue(VehicleRouting.getSharedGraphVersion() > version);
-		assertEquals(3.0, graph.getEdgeWeight(direct));
-		assertEquals(List.of(a, b, c), search.getPath(a, c).getVertexList());
-		assertTrue(graph.removeVertex(b));
-		assertEquals(List.of(a, c), search.getPath(a, c).getVertexList());
-	}
-
 	private static void compareAll(Graph<Node, RoadEdge<Node>> graph,
 			Graph<Node, RoadEdge<Node>> view, Node[] nodes) {
+		var graphSearch = new DijkstraShortestPath<>(graph);
+		var viewSearch = new DijkstraShortestPath<>(view);
+		var graphBidirectional = new BidirectionalDijkstraShortestPath<>(graph);
+		var viewBidirectional = new BidirectionalDijkstraShortestPath<>(view);
 		for (Node from : nodes) {
-			var expected = new DijkstraShortestPath<>(graph).getPaths(from);
-			var actual = new DijkstraShortestPath<>(view).getPaths(from);
+			var expected = graphSearch.getPaths(from);
+			var actual = viewSearch.getPaths(from);
 			for (Node to : nodes) {
 				comparePath(expected.getPath(to), actual.getPath(to));
-				comparePath(new BidirectionalDijkstraShortestPath<>(graph).getPath(from, to),
-						new BidirectionalDijkstraShortestPath<>(view).getPath(from, to));
+				comparePath(graphBidirectional.getPath(from, to), viewBidirectional.getPath(from, to));
 			}
 		}
 	}

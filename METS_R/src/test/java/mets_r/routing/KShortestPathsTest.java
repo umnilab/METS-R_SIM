@@ -26,8 +26,8 @@ class KShortestPathsTest {
 			// With and without a restriction that closes about one road in five.
 			Set<RoadEdge<Node>> closed = new HashSet<>();
 			for (var edge : graph.edgeSet()) if (random.nextInt(5) == 0) closed.add(edge);
+			var index = new IndexedRouting(graph.routingView(), 0);
 			for (Predicate<RoadEdge<Node>> hidden : List.<Predicate<RoadEdge<Node>>>of(edge -> false, closed::contains)) {
-				var index = new IndexedRouting(graph.routingView(), 0);
 				var reference = new YenKShortestPath<>(new MaskSubgraph<>(graph, node -> false, hidden));
 				for (Node source : graph.vertexSet()) {
 					for (Node target : graph.vertexSet()) {
@@ -61,13 +61,14 @@ class KShortestPathsTest {
 				assertEquals(all.subList(0, Math.min(8, all.size())), found.stream().map(KShortestPaths.Path::cost).toList());
 				assertEquals(found.size(), found.stream().map(KShortestPaths.Path::edges).distinct().count());
 				for (var path : found) {
-					var visited = new ArrayList<Node>(List.of(source));
+					var visited = new HashSet<>(List.of(source));
+					Node current = source;
 					for (var edge : path.edges()) {
-						assertSame(visited.get(visited.size() - 1), graph.getEdgeSource(edge));
-						assertFalse(visited.contains(graph.getEdgeTarget(edge)));
-						visited.add(graph.getEdgeTarget(edge));
+						assertSame(current, graph.getEdgeSource(edge));
+						current = graph.getEdgeTarget(edge);
+						assertTrue(visited.add(current), "path contains a cycle");
 					}
-					assertSame(target, visited.get(visited.size() - 1));
+					assertSame(target, current);
 				}
 			}
 		}
@@ -75,7 +76,7 @@ class KShortestPathsTest {
 
 	private static void collectCosts(SimWeightedGraph<Node, RoadEdge<Node>> graph, List<Node> visited, Node target,
 			double cost, List<Double> costs) {
-		Node last = visited.get(visited.size() - 1);
+		Node last = visited.getLast();
 		if (last == target) {
 			costs.add(cost);
 			return;
@@ -85,7 +86,7 @@ class KShortestPathsTest {
 			if (visited.contains(next)) continue;
 			visited.add(next);
 			collectCosts(graph, visited, target, cost + edge.getWeight(), costs);
-			visited.remove(visited.size() - 1);
+			visited.removeLast();
 		}
 	}
 

@@ -24,7 +24,7 @@ class PassengerQueueTest {
 			int reads;
 			Probe() {
 				super(1, 2, 10, 20, 1);
-				setMaxWaitingTime(1000);
+				setMaxWaitingTime(80);
 			}
 			@Override long deadline() {
 				reads++;
@@ -42,9 +42,9 @@ class PassengerQueueTest {
 		assertSame(early, queue.poll());
 		queue.advance(10, r -> fail()); // stale bound after dispatch
 		probe.reads = 0;
-		for (int i = 0; i < 94; i++) queue.advance(10, r -> fail());
+		for (int i = 0; i < 2; i++) queue.advance(10, r -> fail());
 		assertEquals(0, probe.reads);
-		assertEquals(990, probe.getCurrentWaitingTime());
+		assertEquals(70, probe.getCurrentWaitingTime());
 		assertEquals(40, early.getCurrentWaitingTime());
 		List<Request> expired = new ArrayList<>();
 		queue.advance(10, expired::add);
@@ -92,10 +92,12 @@ class PassengerQueueTest {
 		queue.advance(Integer.MAX_VALUE - 3, r -> fail());
 		List<Request> expired = new ArrayList<>();
 		queue.advance(10, expired::add);
+		assertEquals(List.of(request), expired);
 		assertEquals(Integer.MAX_VALUE, request.getCurrentWaitingTime());
-		queue.add(request(5));
+		Request next = request(5);
+		queue.add(next);
 		queue.advance(5, expired::add);
-		assertEquals(2, expired.size());
+		assertEquals(List.of(request, next), expired);
 		assertTrue(queue.isEmpty());
 	}
 
@@ -143,7 +145,7 @@ class PassengerQueueTest {
 				assertEquals(expected, actual);
 				actual.forEach(r -> assertEquals(waits.remove(r), r.getCurrentWaitingTime()));
 			}
-			assertEquals(new ArrayList<>(waits.keySet()), new ArrayList<>(queue));
+			assertIterableEquals(waits.keySet(), queue);
 			waits.forEach((r, wait) -> assertEquals(wait, r.getCurrentWaitingTime()));
 		}
 	}

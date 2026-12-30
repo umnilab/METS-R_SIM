@@ -169,7 +169,7 @@ public final class AhmedLaneChanging implements LaneChangingBehavior {
 
 	/** Rounding can put a level vehicle on either side, so it may be found as leader or follower. */
 	private static boolean isLevelSwap(Vehicle ego, Vehicle other, double newDistance) {
-		return other != null && Math.abs(other.getDistanceToNextJunction() - newDistance) < 1e-6
+		return other != null && Math.abs(other.getDistanceToNextJunction() - newDistance) < LaneExchange.LEVEL
 				&& other.tempLane() == ego.getLane();
 	}
 
