@@ -575,52 +575,31 @@ public class CityContext extends ModelContext<Object> {
 	}
 
 	/**
-	 * Marks all roads that can only be reached from a "source" node.
+	 * Marks all roads that can only be reached from a "source" road, which no other road leads to.
 	 * A vehicle trying to travel to such a road may not find a valid path into the branch.
 	 */
 	public void markInvalidDestinations() {
-	    // 1. Initialize a worklist for propagation.
-	    Queue<Road> worklist = new LinkedList<>();
-
-	    // 2. First pass: Find all "source" roads (no roads leading to them).
-	    // These are the initial roads that cannot be destinations.
+	    // 1. Count the ways into each road. A road that ends at the same junction
+	    // does not count unless vehicles can turn from it into this one.
+	    Map<Integer, Integer> entries = new HashMap<>();
 	    for (Road r : ContextCreator.getRoadContext().getAll()) {
-	        Junction upstreamJunction = ContextCreator.getJunctionContext().get(r.getUpStreamJunction());
-	        if (upstreamJunction == null || upstreamJunction.getUpStreamRoads().isEmpty()) {
-	            r.setCanBeDest(false);
-	            worklist.add(r);
-	        } else {
-	            // Assume valid until proven otherwise
-	            r.setCanBeDest(true);
-	        }
+	        for (int successorId : r.getDownStreamRoads()) entries.merge(successorId, 1, Integer::sum);
 	    }
 
-	    // 3. Propagate the "invalid destination" status forward through the graph.
+	    // 2. Roads without any way in are the initial roads that cannot be destinations.
+	    Queue<Road> worklist = new LinkedList<>();
+	    for (Road r : ContextCreator.getRoadContext().getAll()) {
+	        r.setCanBeDest(entries.containsKey(r.getID()));
+	        if (!r.canBeDest()) worklist.add(r);
+	    }
+
+	    // 3. Propagate forward: a road is also invalid once all ways into it are.
 	    while (!worklist.isEmpty()) {
-	        Road currentRoad = worklist.poll();
-
-	        // Find all roads that come after our current invalid road.
-	        for (int successorId : currentRoad.getDownStreamRoads()) {
+	        for (int successorId : worklist.poll().getDownStreamRoads()) {
 	            Road successorRoad = ContextCreator.getRoadContext().get(successorId);
-
-	            // If this successor was previously considered valid, check it now.
-	            if (successorRoad.canBeDest()) {
-	                boolean hasValidEntry = false;
-	                // Check if ALL of its upstream paths are now invalid.
-	                int upJunctionId = successorRoad.getUpStreamJunction();
-	                for (int predecessorId : ContextCreator.getJunctionContext().get(upJunctionId).getUpStreamRoads()) {
-	                    if (ContextCreator.getRoadContext().get(predecessorId).canBeDest()) {
-	                        hasValidEntry = true;
-	                        break; // Found a valid entry path, so the successor is fine.
-	                    }
-	                }
-
-	                // If all entry paths to the successor are invalid...
-	                if (!hasValidEntry) {
-	                    successorRoad.setCanBeDest(false); // ...then it's also an invalid destination.
-	                    worklist.add(successorRoad);    // Add it to the list to propagate further forward.
-	                }
-	            }
+	            if (successorRoad == null || entries.merge(successorId, -1, Integer::sum) > 0) continue;
+	            successorRoad.setCanBeDest(false);
+	            worklist.add(successorRoad);
 	        }
 	    }
 	}

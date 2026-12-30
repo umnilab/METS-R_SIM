@@ -27,11 +27,17 @@ public final class Lc2013LaneChanging implements LaneChangingBehavior {
 	}
 
 	@Override
+	public double standstillLagGap() {
+		return minGap() / assertiveness();
+	}
+
+	@Override
 	public void prepare(Road road) {
 		// Front-to-back decisions may request a gap from a driver yet to decide.
 		for (Vehicle vehicle = road.firstVehicle(); vehicle != null; vehicle = vehicle.macroTrailing()) {
 			vehicle.laneChange.clearAdvice();
 		}
+		LaneExchange.reserve(road, standstillLagGap());
 	}
 
 	@Override
@@ -49,7 +55,7 @@ public final class Lc2013LaneChanging implements LaneChangingBehavior {
 
 	@Override
 	public double limit(Vehicle ego, double acceleration) {
-		return Math.min(ego.laneChange.accelerationAdvice, acceleration);
+		return Math.min(ego.laneChange.accelerationAdvice, LaneExchange.limit(ego, acceleration));
 	}
 
 	private static void advise(Vehicle vehicle, double acceleration) {
@@ -203,26 +209,34 @@ public final class Lc2013LaneChanging implements LaneChangingBehavior {
 				apparentDecel(leader), KraussCarFollowing.kraussDecelMagnitude(ego), tau, GlobalVariables.KRAUSS_MIN_GAP));
 	}
 
+	private static double minGap() {
+		return Math.max(GlobalVariables.KRAUSS_MIN_GAP, GlobalVariables.LC2013_MIN_GAP_LAT);
+	}
+
+	private static double assertiveness() {
+		double impatience = Math.max(-0.5, Math.min(0.5, GlobalVariables.LC2013_IMPATIENCE));
+		return Math.max(0.1, GlobalVariables.LC2013_ASSERTIVE * (1 + impatience));
+	}
+
 	/** Ask for a safe gap. A willingness to yield is not itself a gap. */
 	private static boolean isSafe(Vehicle ego, Intent intent) {
 		Lane target = intent.target;
 		double distance = ego.distanceInNewLane(target);
 		Vehicle lead = ego.leadVehicle(target, distance);
 		Vehicle lag = ego.lagVehicle(target, distance);
-		double impatience = Math.max(-0.5, Math.min(0.5, GlobalVariables.LC2013_IMPATIENCE));
-		double assertive = Math.max(0.1, GlobalVariables.LC2013_ASSERTIVE * (1 + impatience));
+		double assertive = assertiveness();
 		double tau = Math.max(KraussCarFollowing.kraussHeadwayTime(), GlobalVariables.LC2013_HEADWAY_TIME);
-		double minGap = Math.max(GlobalVariables.KRAUSS_MIN_GAP, GlobalVariables.LC2013_MIN_GAP_LAT);
+		double minGap = minGap();
 		if (lead != null) {
 			double gap = ego.leadGap(lead, distance);
 			double brake = KraussCarFollowing.kraussDecelMagnitude(ego);
-			if (gap < FollowingMath.secureGap(ego.currentSpeed(), lead.currentSpeed(), brake,
-					apparentDecel(lead), tau, minGap) / assertive) {
+			if (gap < requiredGap(ego, lead, tau, minGap) / assertive) {
 				// In a reciprocal merge, the trailing driver opens a gap while
 				// the front driver advances. Equal longitudinal positions appear
 				// as a leader to both drivers, so break that tie consistently.
-				boolean ahead = lead.getDistanceToNextJunction() < distance - 1e-6
-						|| lead.getID() < ego.getID();
+				// A front driver with a reservation for us waits until we have passed.
+				boolean ahead = lead.laneChange.waitsFor() != ego
+						&& (lead.getDistanceToNextJunction() < distance - 1e-6 || lead.getID() < ego.getID());
 				if (intent.urgent && !ego.isInCorrectLane() && (lead.isInCorrectLane() || ahead)) {
 					double safe = FollowingMath.safeFollowSpeed(ego.getDesiredSpeed(), gap, lead.currentSpeed(),
 							apparentDecel(lead), brake, tau, minGap);
@@ -233,9 +247,7 @@ public final class Lc2013LaneChanging implements LaneChangingBehavior {
 		}
 		if (lag != null) {
 			double gap = ego.lagGap(lag, distance);
-			double brake = KraussCarFollowing.kraussDecelMagnitude(lag);
-			double required = FollowingMath.secureGap(lag.currentSpeed(), ego.currentSpeed(), brake,
-					apparentDecel(ego), tau, minGap) / assertive;
+			double required = requiredGap(lag, ego, tau, minGap) / assertive;
 			if (gap < required) {
 				// A follower alongside our rear bumper cannot create a gap by
 				// braking if we are already at the mandatory hold point. Let it
@@ -247,8 +259,8 @@ public final class Lc2013LaneChanging implements LaneChangingBehavior {
 				double stoppingTravel = timeBraking * (speed - 0.5 * braking * timeBraking);
 				double advance = Math.min(ego.currentSpeed() * seconds,
 						Math.max(0, distance - ego.mandatoryLaneChangePreparationDistance()));
-				if (intent.urgent && gap + advance - stoppingTravel >= minGap
-						&& GlobalVariables.LC2013_COOPERATIVE_PARAM > 0) {
+				if (intent.urgent && gap + advance - stoppingTravel >= minGap / assertive
+						&& ego.laneChange.waitsFor() != lag && GlobalVariables.LC2013_COOPERATIVE_PARAM > 0) {
 					lag.laneChange.askedToYield = true;
 					double cooperation = Math.min(1, GlobalVariables.LC2013_COOPERATIVE_PARAM)
 							* Math.max(0, Math.min(1, GlobalVariables.LC2013_COOPERATIVE_SPEED));
@@ -259,7 +271,16 @@ public final class Lc2013LaneChanging implements LaneChangingBehavior {
 				return false;
 			}
 		}
-		return true;
+		// Cars that have just left the road or not reached it yet are not asked to make room.
+		return (lead != null || ego.hasRoomBehindLeaving(target, distance,
+						(other, gap) -> gap >= requiredGap(ego, other, tau, minGap) / assertive))
+				&& (lag != null || ego.hasRoomBeforeEntering(target, distance,
+						(other, gap) -> gap >= requiredGap(other, ego, tau, minGap) / assertive));
+	}
+
+	private static double requiredGap(Vehicle follower, Vehicle front, double tau, double minGap) {
+		return FollowingMath.secureGap(follower.currentSpeed(), front.currentSpeed(),
+				KraussCarFollowing.kraussDecelMagnitude(follower), apparentDecel(front), tau, minGap);
 	}
 
 	private static double apparentDecel(Vehicle vehicle) {

@@ -579,7 +579,11 @@ public class VehicleContext extends ModelContext<Vehicle> {
 				vehicle.performDeferredRoadRecovery(this.recoveryPathCache);
 			}
 
-			transfers.process(allTransferringVehicles, VehicleContext::transfer);
+			// A step can cross several short segments. Every vehicle makes its first crossing before
+			// any makes a second one, so nobody gets ahead of a vehicle with the right of way.
+			do {
+				transfers.process(allTransferringVehicles, this::transfer);
+			} while (!allTransferringVehicles.isEmpty());
 
 			drainVehicleQueue(this.allArrivingVehicles, sortedArrivals);
 			sortedArrivals.sort(VEHICLE_ID_ORDER);
@@ -628,11 +632,11 @@ public class VehicleContext extends ModelContext<Vehicle> {
 		}
 	}
 
-	private static void transfer(Vehicle vehicle) {
+	private void transfer(Vehicle vehicle) {
 		if (!vehicle.isDormantOnRoad()) {
 			Road source = vehicle.getRoad();
 			long epoch = vehicle.getRoadTraversalEpoch();
-			double ticks = vehicle.getLinkTravelTime();
+			double ticks = vehicle.segmentTravelTicks();
 			Vehicle.RoadTransitionOutcome outcome = vehicle.changeRoadWithOutcome();
 			if (outcome.completesSourceTraversal()) {
 				if (source != null && source.recordTravelTime(vehicle, epoch, ticks)) {
@@ -640,6 +644,9 @@ public class VehicleContext extends ModelContext<Vehicle> {
 				}
 				// Vehicle.move() already records the physical distance traveled.
 				vehicle.setMovingFlag(outcome.transitioned());
+				if (outcome.transitioned() && vehicle.continueStepAfterTransition()) {
+					this.allTransferringVehicles.add(vehicle);
+				}
 				return;
 			}
 		}

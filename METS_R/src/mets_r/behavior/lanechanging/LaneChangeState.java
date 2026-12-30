@@ -2,6 +2,8 @@ package mets_r.behavior.lanechanging;
 
 import java.util.Map;
 
+import mets_r.mobility.Vehicle;
+
 /** Per-driver lane change memory. Only persistent decisions belong in snapshots. */
 public final class LaneChangeState {
 	public boolean nosing;
@@ -13,6 +15,43 @@ public final class LaneChangeState {
 	double approachSpeed;
 	boolean askedToYield;
 	LaneContinuations route;
+
+	// Reservation for the current tick, see LaneExchange. It is settled again in every tick
+	// from the positions alone, so a snapshot does not need it.
+	private Vehicle waitsFor;
+	private double waitingDistance;
+	private Vehicle impassable;
+
+	/** Leave room for this vehicle to merge first. With several, keep the position farthest back. */
+	void waitFor(Vehicle first, double distance) {
+		if (waitsFor != null && waitingDistance >= distance) return;
+		waitsFor = first;
+		waitingDistance = distance;
+	}
+
+	/** This vehicle and the other one need each other's lane, but no longer have the road for that. */
+	void cannotPass(Vehicle other) {
+		impassable = other;
+	}
+
+	/** The vehicle with which lanes can no longer be exchanged, or null. */
+	public Vehicle impassable() {
+		return impassable;
+	}
+
+	void stopWaiting() {
+		waitsFor = impassable = null;
+		waitingDistance = 0;
+	}
+
+	Vehicle waitsFor() {
+		return waitsFor;
+	}
+
+	/** Distance to the junction that this vehicle may not pass yet. Zero without a reservation. */
+	public double waitingDistance() {
+		return waitingDistance;
+	}
 
 	public void invalidateRoute() {
 		route = null;
@@ -26,6 +65,7 @@ public final class LaneChangeState {
 
 	public void leaveRoad() {
 		nosing = false;
+		stopWaiting();
 		completed();
 		clearAdvice();
 	}

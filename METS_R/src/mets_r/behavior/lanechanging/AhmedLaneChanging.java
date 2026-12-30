@@ -3,6 +3,7 @@ package mets_r.behavior.lanechanging;
 import mets_r.GlobalVariables;
 import mets_r.behavior.LaneChangingBehavior;
 import mets_r.facility.Lane;
+import mets_r.facility.Road;
 import mets_r.mobility.Vehicle;
 
 /**
@@ -22,12 +23,23 @@ public final class AhmedLaneChanging implements LaneChangingBehavior {
 	}
 
 	@Override
+	public double standstillLagGap() {
+		return Math.max(0, GlobalVariables.MIN_LAG);
+	}
+
+	@Override
+	public void prepare(Road road) {
+		LaneExchange.reserve(road, standstillLagGap());
+	}
+
+	@Override
 	public void decide(Vehicle ego) {
 		double remaining = ego.distFraction();
 		// On short approaches start looking for a gap one maneuver duration
 		// before the mandatory hold. Longer roads retain the halfway trigger.
+		// Vehicles already in the required lane leave less road to merge.
 		boolean aligned = ego.isInCorrectLane();
-		if (remaining < 0.5 || ego.getDistanceToNextJunction()
+		if (remaining < 0.5 || ego.getDistanceToNextJunction() - (aligned ? 0 : queueLength(ego, ego.targetLane()))
 				<= (aligned ? 1 : 2) * ego.mandatoryLaneChangePreparationDistance()) {
 			Lane target = aligned ? null : ego.tempLane();
 			if (target != null) {
@@ -47,7 +59,7 @@ public final class AhmedLaneChanging implements LaneChangingBehavior {
 	@Override
 	public double limit(Vehicle ego, double acceleration) {
 		LaneChangeState state = ego.laneChange;
-		double limit = Math.min(acceleration, state.accelerationAdvice);
+		double limit = Math.min(LaneExchange.limit(ego, acceleration), state.accelerationAdvice);
 		// The nosing vehicle repeats its request in every tick.
 		state.accelerationAdvice = Double.POSITIVE_INFINITY;
 		if (state.nosing) {
@@ -57,14 +69,23 @@ public final class AhmedLaneChanging implements LaneChangingBehavior {
 		return limit;
 	}
 
+	/** Road that the vehicles in this lane would take up in a standing queue. */
+	private static double queueLength(Vehicle ego, Lane lane) {
+		return lane == null ? 0 : lane.nVehicles() * (ego.length() + GlobalVariables.NO_LANECHANGING_LENGTH);
+	}
+
 	// --- Required and discretionary moves ---
 
 	private static void mandatoryChange(Vehicle ego, Lane target) {
 		double newDistance = ego.distanceInNewLane(target);
 		Vehicle lead = ego.leadVehicle(target, newDistance);
 		Vehicle lag = ego.lagVehicle(target, newDistance);
-		if ((lead == null || ego.leadGap(lead, newDistance) >= mandatoryLeadGap(ego, lead, newDistance))
-				&& (lag == null || ego.lagGap(lag, newDistance) >= mandatoryLagGap(ego, lag, newDistance))) {
+		Vehicle.GapTest leadTest = (other, gap) -> gap >= mandatoryLeadGap(ego, other, newDistance);
+		Vehicle.GapTest lagTest = (other, gap) -> gap >= mandatoryLagGap(ego, other, newDistance);
+		if ((lead == null ? ego.hasRoomBehindLeaving(target, newDistance, leadTest)
+						: leadTest.accepts(lead, ego.leadGap(lead, newDistance)))
+				&& (lag == null ? ego.hasRoomBeforeEntering(target, newDistance, lagTest)
+						: lagTest.accepts(lag, ego.lagGap(lag, newDistance)))) {
 			if (ego.changeLane(target)) {
 				ego.laneChange.nosing = false;
 			}
@@ -78,8 +99,12 @@ public final class AhmedLaneChanging implements LaneChangingBehavior {
 		double newDistance = ego.distanceInNewLane(target);
 		Vehicle lead = ego.leadVehicle(target, newDistance);
 		Vehicle lag = ego.lagVehicle(target, newDistance);
-		if (ego.leadGap(lead, newDistance) > discretionaryLeadGap(ego, lead)
-				&& ego.lagGap(lag, newDistance) > discretionaryLagGap(ego, lag)) {
+		Vehicle.GapTest leadTest = (other, gap) -> gap > discretionaryLeadGap(ego, other);
+		Vehicle.GapTest lagTest = (other, gap) -> gap > discretionaryLagGap(ego, other);
+		if (leadTest.accepts(lead, ego.leadGap(lead, newDistance))
+				&& lagTest.accepts(lag, ego.lagGap(lag, newDistance))
+				&& (lead != null || ego.hasRoomBehindLeaving(target, newDistance, leadTest))
+				&& (lag != null || ego.hasRoomBeforeEntering(target, newDistance, lagTest))) {
 			ego.changeLane(target);
 		}
 	}
@@ -115,9 +140,17 @@ public final class AhmedLaneChanging implements LaneChangingBehavior {
 			lead = first ? null : level;
 			lag = first ? level : null;
 		}
-		if (lag != null && canStopBehind(ego, lag, newDistance)) {
-			lag.laneChange.accelerationAdvice = Math.min(lag.laneChange.accelerationAdvice,
-					followAcrossLanes(lag, ego, ego.lagGap(lag, newDistance)));
+		// A reservation can also let the vehicle behind go first.
+		if (lead != null && lead.laneChange.waitsFor() == ego) lead = null;
+		if (lag != null && ego.laneChange.waitsFor() == lag) lag = null;
+		// Nosing is feasible if the follower can still stop behind the farthest point that this vehicle
+		// may move up to. Otherwise the follower has to pass first. If both waited side by side, neither
+		// could move. The gap to leave can be larger than the one that the follower keeps by itself.
+		double gap = Math.max(0, GlobalVariables.MIN_LAG);
+		if (lag != null && LaneExchange.fits(ego, lag, gap)) {
+			lag.laneChange.accelerationAdvice = Math.min(lag.laneChange.accelerationAdvice, Math.min(
+					followAcrossLanes(lag, ego, ego.lagGap(lag, newDistance)),
+					LaneExchange.stopAt(lag, LaneExchange.waitingDistance(ego, lag, gap))));
 		}
 		return lead == null ? Double.POSITIVE_INFINITY
 				: followAcrossLanes(ego, lead, ego.leadGap(lead, newDistance));
@@ -129,26 +162,9 @@ public final class AhmedLaneChanging implements LaneChangingBehavior {
 				&& other.tempLane() == ego.getLane();
 	}
 
-	/**
-	 * Whether nosing is feasible: with normal braking the follower ends up behind this vehicle,
-	 * which may still move up to the junction. Otherwise the follower has to pass first. If both
-	 * waited side by side, neither could move.
-	 */
-	private static boolean canStopBehind(Vehicle ego, Vehicle lag, double remaining) {
-		double room = Math.max(0.0, remaining - GlobalVariables.NO_LANECHANGING_LENGTH);
-		double speed = lag.currentSpeed();
-		return ego.lagGap(lag, remaining) + room - 0.5 * speed * speed / normalBraking(lag) >= GlobalVariables.MIN_LAG;
-	}
-
 	/** Car following behind a vehicle in the adjacent lane, with no more than normal braking. */
 	private static double followAcrossLanes(Vehicle ego, Vehicle front, double gap) {
-		return Math.max(-normalBraking(ego), ego.calcCarFollowingRate(front, gap));
-	}
-
-	/** MITSIM's normal braking for the current speed (Table C.4). */
-	private static double normalBraking(Vehicle ego) {
-		double speed = ego.currentSpeed();
-		return speed > 12.2 ? 1.46 : speed > 6.1 ? 2.04 : 2.38;
+		return Math.max(-LaneExchange.normalBraking(ego), ego.calcCarFollowingRate(front, gap));
 	}
 
 	// --- Minimum lead and lag gaps in meters (equations 3.19 and 3.20, Table C.10) ---

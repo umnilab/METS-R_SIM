@@ -7,6 +7,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 import mets_r.ContextCreator;
 import mets_r.GlobalVariables;
+import mets_r.behavior.lanechanging.MergeApproach;
 
 /** Cycles through green, yellow and red using absolute tick deadlines. */
 public class Signal {
@@ -110,14 +111,16 @@ public class Signal {
 
 	/**
 	 * Forecast the wait for an arrival uniformly distributed over the cycle.
-	 * Native vehicles can enter on yellow. During red the residual wait is
-	 * uniform on [0, red duration], and otherwise it is zero.
+	 * Native vehicles can enter on yellow if they are too close to stop normally when it
+	 * starts. After that and during red the residual wait is uniform, and otherwise it is zero.
 	 */
-	public RedWait redWait() {
+	public RedWait redWait(double approachSpeed) {
 		List<Integer> phases = this.phaseTick;
-		double red = phases.get(Red);
-		double probability = red / (red + phases.get(Green) + phases.get(Yellow));
-		double seconds = red * GlobalVariables.SIMULATION_STEP_SIZE;
+		double yellow = phases.get(Yellow);
+		double closed = phases.get(Red) + Math.max(0.0, yellow - MergeApproach.secondsToPassAtYellow(approachSpeed)
+				/ GlobalVariables.SIMULATION_STEP_SIZE);
+		double probability = closed / (phases.get(Red) + phases.get(Green) + yellow);
+		double seconds = closed * GlobalVariables.SIMULATION_STEP_SIZE;
 		double mean = probability * seconds / 2.0;
 		return new RedWait(mean, probability * seconds * seconds / 3.0 - mean * mean);
 	}

@@ -386,6 +386,16 @@ public final class ConnectorRoad extends Road {
 		return path == null ? null : this.lanesByPathID.get(path.getConnectorPathID());
 	}
 
+	/**
+	 * Next vehicle to enter the target road on this path, as it was at the start of the tick. Without one on the
+	 * connector, this is the first vehicle in the lane before it if it goes this way.
+	 */
+	public Vehicle nextVehicle(ConnectorPath path) {
+		Vehicle next = this.getLane(path).firstAtTickStart();
+		Lane before = path.getSourceLane();
+		return next != null || before == null ? next : before.firstAtTickStart(this, path);
+	}
+
 	/** Exact geometry length for a selected lane-pair path. */
 	public double getPathLength(ConnectorPath path) {
 		Lane connectorLane = this.getLane(path);

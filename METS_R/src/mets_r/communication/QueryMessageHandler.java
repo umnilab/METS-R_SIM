@@ -2743,7 +2743,7 @@ public class QueryMessageHandler extends MessageHandler {
 					|| junction.getControlType() == Junction.DynamicSignal)) {
 				Signal signal = junction.getSignal(road.getID(), next.getID());
 				if (signal != null) {
-					Signal.RedWait red = signal.redWait();
+					Signal.RedWait red = signal.redWait(road.getSpeedLimit());
 					double priorWeight = road.getTravelTimePriorWeight();
 					wait = fraction * priorWeight * red.meanSeconds();
 					waitVariance = fraction * fraction * priorWeight * red.varianceSecondsSquared();

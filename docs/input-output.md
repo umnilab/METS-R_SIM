@@ -68,14 +68,20 @@ first of these steps that is possible:
 3. It takes the vehicle off the road (`STUCK_VEHICLE_QUARANTINED`). A quarantined
    vehicle has no recorded arrival.
 
-`STUCK_VEHICLE_REROUTED` can also appear after only 30 seconds, when two vehicles
-need each other's lane on a road too short for that. See
-[Short roads](driver-models.md#short-roads).
+`STUCK_VEHICLE_REROUTED` also appears as soon as two vehicles need each other's lane and
+no longer have the room for that. The standstill duration can then be zero. See
+[Exchanging lanes](driver-models.md#exchanging-lanes).
 
 The warnings include the tick, vehicle and road IDs, and the current standstill
 duration. Moving more than one millimeter in a tick resets that duration. Once
 the vehicle reaches the threshold, it remains eligible for intervention at the
 front of its lane on that road.
+
+A vehicle can depart from a road that has at least 1.2 times its length. If the requested
+road is shorter, it departs from the first road on its route that is long enough
+(`requested departure road ... is not departurable` in the log). Zones offer only
+destination roads that can be reached. If a vehicle still finds no route to its
+destination, it goes to the nearest road that it can reach (`cannot reach destination road`).
 
 A private EV that charges after its trip has ended drives back to its destination.
 `EVLog` records both legs with `tripType` 4 (charging), and the `arrivedPrivateEVTrip`

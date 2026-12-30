@@ -46,12 +46,13 @@ leader requires.
 The follower yields only while nosing is feasible. MITSIM decides this from the
 speeds. METS-R uses the positions, because a vehicle in the wrong lane has to
 stop before the junction: with normal braking, the follower must be able to stop
-behind the farthest point that the nosing vehicle can still reach. Otherwise the
-follower passes first.
+far enough behind the last point where the nosing vehicle can still merge. Far
+enough means the lag gap `MIN_LAG` that the nosing driver will accept there. A
+smaller gap would leave both waiting. Otherwise the follower passes first.
 
-Two vehicles exactly side by side may each need the other's lane. The thesis
-does not say which of them noses and which one yields. In METS-R the vehicle
-with the lower ID goes first, as in LC2013.
+Two neighbors may each need the other's lane. The thesis does not say which of
+them noses and which one yields. METS-R settles this for both models, as
+described under [Exchanging lanes](#exchanging-lanes).
 
 METS-R uses [its own rules](configuration.md) to decide when a driver looks
 for a gap. It leaves out MITSIM's probabilities of attempting a required change
@@ -79,8 +80,8 @@ the index moves left.
    disables the strategic incentive. The physical junction constraints remain.
 2. **Cooperative.** A blocked driver may ask a follower to make space when
    braking can actually create the required clearance. A driver that must merge
-   behind an adjacent vehicle can slow down. A pair trying to exchange lanes
-   gives the vehicle in front priority, breaking an exact tie by vehicle ID.
+   behind an adjacent vehicle can slow down. For a pair trying to exchange
+   lanes, [a reservation](#exchanging-lanes) decides who goes first.
 3. **Speed gain.** Each direction accumulates relative speed advantage over
    simulated time. A short-lived advantage can decay before it triggers a
    maneuver. The left threshold is `LC2013_SPEED_GAIN_THRESHOLD` divided by
@@ -113,13 +114,26 @@ an S-curve with a turning radius of one vehicle length. That is about 8 m for
 a 5.5 m car and a 3.5 m lane, so with the sample settings this car takes
 longer than usual only below about 2.3 m/s.
 
+- Near a junction, the nearest vehicle in the other lane can be on another
+  road. Both models check the same gaps to it as to a vehicle on this road:
+  - A vehicle that has just left counts as the leader, whichever exit it takes.
+    Its body can still be on this road.
+  - The next vehicles to enter the lane count as followers. On each path through
+    the junction this is the first vehicle, or if the path is empty, the first
+    one in the lane before it, provided it is going to take this path. The
+    search does not go back any further.
+
+  A follower on another road only knows where its leader was at the start of
+  the step. The gap must therefore also be at least the distance that the
+  follower covers in one step. Vehicles on other roads are not asked to yield.
 - A vehicle that stops halfway waits there at its angle and occupies both
   lanes.
 - A vehicle that is short of road slows down, so that the changes its route
   still needs fit into the road that is left. On a very short road it
   therefore steers more sharply than the S-curve.
-- A vehicle in a lane that does not lead to its next road stops
-  `NO_LANECHANGING_LENGTH` (2.5 m) plus 0.1 m before the junction and waits
+- A vehicle in a lane that does not lead to its next road
+  [slows down](#approaching-the-last-merging-point) and stops
+  `NO_LANECHANGING_LENGTH` (2.5 m) plus 0.1 m before the junction. It waits
   there for a gap. If none comes within `MAX_ROAD_TRAVERSAL_PATIENCE`, it takes
   [another route](input-output.md#aggregate-reports) through an exit of its own
   lane.
@@ -128,6 +142,68 @@ longer than usual only below about 2.3 m/s.
 
 SUMO has a similar option, `lcMaxSpeedLatStanding = 0`. In SUMO 1.18, a change
 that has started still continues at 0.5 m/s while the vehicle stands.
+
+### Approaching the last merging point
+
+A lane change takes time, so a vehicle that still needs one has to slow down as it
+gets closer to its last merging point, 2.6 m before the junction. With `T` seconds
+for all changes still needed, it keeps at least this distance `x` to that point:
+
+```text
+x = v * T                      up to v = b * T
+x = b * T² / 2 + v² / (2 * b)  at higher speeds
+```
+
+The second line starts braking earlier, so that the vehicle needs only about
+`b` = 2.04 m/s², MITSIM's normal rate at medium speed. A car at 11 m/s that needs one
+lane change of 3.5 s starts to brake about 45 m before the junction. Close to the
+point it rolls on at up to 2.6 m / `T`, and stops there if it still finds no gap.
+
+The vehicle also looks at the next road of its route. If it needs other lanes there and
+that road is short, it slows down before entering, so that it can keep to the same rule.
+
+During a lane change, the speed is limited to what lets the change end in time. A
+vehicle that is still too fast, for example because several short roads follow each
+other, brakes as hard as its car-following model allows and steers faster than normal.
+Accelerations from an external controller are not limited in these ways, but the vehicle
+still cannot pass the last merging point in the wrong lane.
+
+The reported speed always follows from the distance driven. If a step has to be cut
+short, at a stationary vehicle or at the last merging point, the speed drops with it.
+Earlier versions held a vehicle for single steps while it still reported several
+metres per second.
+
+### Exchanging lanes
+
+Two neighbors can each need the lane that the other one is in. In every step,
+before any driver decides, METS-R looks for such pairs and settles who goes first:
+
+1. The vehicle in front goes first, or the one with the lower ID if they are
+   level. The one behind goes first only if that is the only order that fits,
+   as for a car just behind a bus.
+2. The other vehicle waits far enough back that the first one can drive up to its
+   last merging point (2.6 m before the junction) and still find the gap that it
+   accepts. This takes the length of the first vehicle and that gap, which is
+   `MIN_LAG` for `AHMED`. For `LC2013` it is the larger of `KRAUSS_MIN_GAP` and
+   `LC2013_MIN_GAP_LAT`, divided by the assertiveness.
+3. An order fits if the waiting vehicle can still stop there with the normal
+   braking rate given for `AHMED`. If neither order fits, full braking counts too.
+
+With the sample settings, two 5.5 m cars side by side need about 10 m (`AHMED`)
+or 11 m (`LC2013`) to the junction. With `MIN_LAG = 5`, as in older
+configuration files, `AHMED` needs about 13 m.
+
+If neither order fits even then, the exchange has become impossible, because vehicles only
+drive forward. One of the two gives up its lane change in the same step, without waiting:
+
+- If the lane of one of them also leads to its next road, that vehicle stays in it. Its
+  route remains the same.
+- Otherwise the one that would go first takes another route through an exit of its own
+  lane. If it finds none, the other one does.
+- If neither finds one, they wait for `MAX_ROAD_TRAVERSAL_PATIENCE`.
+
+A red light, a queue or a full road ahead does not cause such a detour. They hold
+vehicles up without taking away the space for an exchange.
 
 ### Short roads
 
@@ -143,15 +219,8 @@ the road is shorter, both models avoid lane changes:
 - A vehicle that departs on a short road leaves a lane free if another vehicle on
   that road still has to change into it.
 
-Some networks still force a change on a short road. Two 5.5 m cars that stand
-side by side can exchange lanes there if about 10 m (`AHMED`) or 14 m (`LC2013`)
-are left to the junction. With less road, they block each other.
-
-On roads shorter than one vehicle length plus the distance above (21.5 m for
-5.5 m cars), such a block ends early. Once both vehicles have stood still for
-30 seconds, the one in front takes another route, or the one with the lower ID
-if they are level. If its lane leads to no other route, the other vehicle takes
-one instead. If neither can, they wait for `MAX_ROAD_TRAVERSAL_PATIENCE`.
+Some networks still force a change on a short road. Whether two vehicles can
+[exchange lanes](#exchanging-lanes) there depends only on the road that is left.
 
 ## Car following
 
@@ -219,6 +288,52 @@ sample settings, braking begins at 118 m and the car stops 2.5 m behind
 the leader without exceeding 4 m/s². The constraint can change trajectories
 and queue lengths in existing HERMAN runs.
 
+### Traffic lights and stop signs
+
+These rules limit the acceleration of every car-following model, also while the driver
+follows another vehicle.
+
+- **Looking ahead.** The driver looks along the route for as far as normal braking
+  (2.04 m/s²) needs to stop the vehicle. This can include several short roads.
+- **Red lights and stop signs.** The vehicle brakes normally toward a stop line that is
+  more than one road away. On the last road before it, the vehicle slows down more gently
+  and earlier. If there is too little room for that, for example because the light has
+  just changed, it brakes as hard as its car-following model allows.
+- **Yellow lights.** The driver stops if normal braking is enough, and a vehicle that
+  stands at the line stays there. Otherwise the driver passes if the vehicle gets there before
+  the light turns red, at its current speed or while it slows down for the speed limit of the
+  next road. If neither is possible, it brakes harder. Once even full braking cannot stop
+  the vehicle, it drives on.
+
+Vehicles cannot cross the line at a red light. One that had decided to pass, but was held up by
+the vehicle ahead, can therefore still stop abruptly.
+
+Earlier versions looked only at the end of the current road and drove through yellow lights.
+`HERMAN` also ignored red lights while it followed another vehicle. Vehicles therefore often
+stopped within a single step at the line. Fewer vehicles now pass in each cycle, so trips
+through many lights take longer. On a test day in New York, the mean trip time rose by 2.7%.
+
+### Crossing into the next segment
+
+A road, a connector and the next road are separate segments. A step that reaches the end
+of one continues on the next with the distance that is left, so vehicles keep their speed
+across segments. Each crossing passes the usual checks: signal, right of way, space in
+the receiving lane, and the vehicles that crossed earlier in the same step. If the vehicle
+may not cross, the rest of the step is lost. On a co-simulated road, the vehicle appears
+at the entrance, and the other simulator moves it from there.
+
+The step is divided over the segments by distance. Travel times of roads can therefore
+include fractions of a step.
+
+On a closed ring at 20 m/s, a 250 m road and its 0.24 m connector take 62.56 steps of
+0.2 s, as they should. Earlier versions lost the rest of the step at each segment and
+needed 64 steps, 2.3% more.
+
+`HERMAN` results change the most. It keeps any headway between `H_LOWER` and `H_UPPER`,
+and the lost distance used to push platoons to the short end of that range. On the same
+ring with one lane and 60 vehicles per km, flow fell from about 2,160 to 1,840 vehicles per
+hour. Recalibrate `HERMAN` capacities that were measured with earlier versions.
+
 ## Changes to the sample settings
 
 | Setting | Earlier | Current | Meaning |
@@ -235,6 +350,7 @@ and queue lengths in existing HERMAN runs.
 | `LC2013_SPEED_GAIN_THRESHOLD` | 0.1 | 0.2 | Base threshold for accumulated gain. |
 | `LC2013_SPEED_GAIN_LOOKAHEAD` | 5 | 0 | Use the normal following headway as the minimum when comparing lane speeds. |
 | `KRAUSS_ACTION_STEP_LENGTH` | 1 | 0 | Make a new decision every simulation step. |
+| `DESIRED_SPEED_STD` | Fixed at 0.5 | 0.5 | Random variation in the desired speed, in m/s. Zero turns it off. |
 
 Copy the `AHMED` and Wiedemann values into older configuration files to get
 the corrected gaps. Results from earlier versions will change.
@@ -266,7 +382,9 @@ junctions.
 
 For `AHMED`, the smallest accepted gap was measured for 40 combinations of
 speeds, side and distance to the junction. All matched the equations above to
-within 1 cm. The tests cover 14 such gaps and the braking limits.
+within 1 cm. The tests cover 14 such gaps and the braking limits. They also
+check that vehicles beyond either end of the road get the same gaps as those on
+it, for `AHMED` and `LC2013`.
 
 The Wiedemann models were compared with SUMO 1.18.0 for one driver with the
 same factors in both simulators. Steady gaps behind a leader at 5 to 30 m/s

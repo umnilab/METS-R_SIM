@@ -283,6 +283,9 @@ public class GlobalVariables {
 
 	// --- Vehicle movement and co-simulation ---
 
+	/** Standard deviation in m/s of the random variation in a driver's desired speed. Zero turns it off. */
+	public static double DESIRED_SPEED_STD = requireNonNegative("DESIRED_SPEED_STD",
+			loadDoubleConfig("DESIRED_SPEED_STD", 0.5));
 	public static double MIN_LEAD = Float.valueOf(loadConfig("MIN_LEAD")); // meters
 	public static double MIN_LAG = Float.valueOf(loadConfig("MIN_LAG")); // meters
 	public static float DEFAULT_VEHICLE_WIDTH = Float.valueOf(loadConfig("DEFAULT_VEHICLE_WIDTH")); // meters
@@ -420,6 +423,13 @@ public class GlobalVariables {
 		String value = loadConfig(property);
 		return value == null || value.trim().isEmpty()
 				? defaultValue : Double.valueOf(value.trim());
+	}
+
+	static double requireNonNegative(String property, double value) {
+		if (!(value >= 0.0 && Double.isFinite(value))) {
+			throw new IllegalArgumentException(property + " must be a finite number of at least 0: " + value);
+		}
+		return value;
 	}
 
 	private static int loadSecondsAsTicks(String property, int defaultSeconds) {

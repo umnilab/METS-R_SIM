@@ -81,6 +81,8 @@ public class Road {
 
 	// Lanes, network connections and neighboring zones
 	private ArrayList<Lane> lanes; // Lanes inside the road
+	private int laneEndsTick = Integer.MIN_VALUE; // See publishLaneEnds()
+	private long laneEndsEpoch;
 	private Node upStreamNode;
 	private Node downStreamNode;
 	private ArrayList<Road> upStreamRoads;
@@ -281,6 +283,7 @@ public class Road {
 	public void stepPart1() {
 		if (ContextCreator.getRoadContext().get(this.getID()) != this) return;
 
+		publishLaneEnds(); // before departures and route changes
 		int tickcount = ContextCreator.getCurrentTick();
 		addVehicleToDepartureMap();
 		
@@ -423,6 +426,20 @@ public class Road {
 	}
 
 	/** Plan acceleration for the whole road before moving its first vehicle. */
+	/**
+	 * Records the first and last vehicle of every lane, for lane changes on the roads next to this one. Those
+	 * roads may step before, during or after part 1 of this road. Whoever comes first in a tick therefore
+	 * records the state at its start, so the order of the roads does not matter.
+	 */
+	synchronized void publishLaneEnds() {
+		int tick = ContextCreator.getCurrentTick();
+		long epoch = ContextCreator.getRunEpoch();
+		if (this.laneEndsTick == tick && this.laneEndsEpoch == epoch) return;
+		for (Lane lane : this.lanes) lane.publishEnds();
+		this.laneEndsTick = tick;
+		this.laneEndsEpoch = epoch;
+	}
+
 	public void stepPart2() {
 		if (ContextCreator.getRoadContext().get(this.getID()) != this
 				|| getControlType() == Road.COSIM || firstVehicle_ == null) return;

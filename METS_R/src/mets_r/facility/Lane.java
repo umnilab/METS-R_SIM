@@ -64,6 +64,12 @@ public class Lane {
 	private int entranceTick;
 	private long entranceEpoch;
 
+	// First and last vehicle at the start of the tick, see Road.publishLaneEnds().
+	private Vehicle startFirst;
+	private Vehicle startLast;
+	private Road startFirstNextRoad;
+	private Lane startFirstNextLane;
+
 	// --- Construction, identity and road membership ---
 
 	public Lane(int id) {
@@ -470,10 +476,12 @@ public class Lane {
 	// Assume the car-following speed is normally distributed based on
 	// Wagner, P. (2012). Analyzing fluctuations in car-following. Transportation research part B: methodological, 46(10), 1384-1392.
 	// From Figure 2 and 4, it can be seen that when speed is less than 30 m/s the speed distribution follows a normal pdf with std around 0.5
+	// DESIRED_SPEED_STD holds that value. At zero the draw is still made, so the other random draws stay the same.
 	public double getRandomFreeSpeed(double coef) {
 		// On slow roads the noise can exceed the mean. A near-zero draw would
 		// persist across the entire connector, where the driver does not resample.
-		double speed = Math.max(this.freeSpeed_ + coef * 0.5, Math.max(0.0, 0.5 * this.freeSpeed_));
+		double speed = Math.max(this.freeSpeed_ + coef * GlobalVariables.DESIRED_SPEED_STD,
+				Math.max(0.0, 0.5 * this.freeSpeed_));
 		Road owner = this.getRoad();
 		return owner == null ? speed : Math.min(speed, owner.getRoundaboutSpeedCap());
 	}
@@ -544,6 +552,33 @@ public class Lane {
 		// Inactive roads can skip entire ticks. Loads and resets can reuse a tick number.
 		return entranceTick == ContextCreator.getCurrentTick() && entranceEpoch == ContextCreator.getRunEpoch()
 				? entrance : null;
+	}
+
+	// --- Snapshots of the start of a tick ---
+	// Lane changes next to a junction need the nearest vehicles on the other roads there.
+
+	void publishEnds() {
+		startFirst = firstVehicle_;
+		startLast = lastVehicle_;
+		startFirstNextRoad = startFirst == null ? null : startFirst.getNextRoad();
+		startFirstNextLane = startFirst == null ? null : startFirst.getNextLane();
+	}
+
+	public Vehicle firstAtTickStart() {
+		getRoad().publishLaneEnds();
+		return startFirst;
+	}
+
+	public Vehicle lastAtTickStart() {
+		getRoad().publishLaneEnds();
+		return startLast;
+	}
+
+	/** The first vehicle if it was going to leave this lane on the given path. */
+	Vehicle firstAtTickStart(ConnectorRoad connector, ConnectorRoad.ConnectorPath path) {
+		Vehicle first = firstAtTickStart();
+		return startFirstNextRoad == connector.getTargetRoad()
+				&& connector.selectPath(this, startFirstNextLane) == path ? first : null;
 	}
 
 	// --- Runtime restoration ---

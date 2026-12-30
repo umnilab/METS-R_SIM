@@ -196,7 +196,8 @@ forecast source and tick when comparing predictions with trip logs.
 
 For a signalized movement, route forecasts include expected red-light delay
 in `roadTravelTime` on the approaching road. The estimate assumes uniform
-arrivals over the signal cycle and allows entry on yellow. Only the share
+arrivals over the signal cycle. Vehicles pass at yellow only if they are too close
+to [stop normally](driver-models.md#traffic-lights-and-stop-signs). Only the share
 based on free flow receives this correction, since measured traversals can
 already include waiting. The same share of red-wait variance sets a lower
 bound on the segment variance used for `travelTimeP90`. Route P90 combines

@@ -5,6 +5,8 @@ import org.locationtech.jts.geom.Coordinate;
 import mets_r.behavior.Behaviors;
 import mets_r.behavior.CarFollowingBehavior;
 import mets_r.behavior.lanechanging.LaneChangeState;
+import mets_r.behavior.lanechanging.LaneExchange;
+import mets_r.behavior.lanechanging.MergeApproach;
 import mets_r.ContextCreator;
 import mets_r.GlobalVariables;
 import mets_r.data.input.SumoXML;
@@ -25,6 +27,7 @@ import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.DoubleAccumulator;
+import java.util.function.Function;
 
 import org.geotools.geometry.jts.JTS;
 import org.geotools.referencing.GeodeticCalculator;
@@ -158,6 +161,11 @@ public class Vehicle {
 	// in-tick clamped value).
 	private double tickStartSpeed_;
 
+	// Planned movement of the current tick, and the part left when the segment ended.
+	// Only the transfer phase of the same tick uses the rest, so snapshots do not need it.
+	private double stepDistance_;
+	private double unusedStepDistance_;
+
 	// Trip timing, endpoints and status
 	private int deptime;
 	private int endTime;
@@ -239,6 +247,9 @@ public class Vehicle {
 	// Stop-control dwell is deliberately separate: upstream congestion must not
 	// satisfy a stop sign before the vehicle reaches the stop line.
 	private int stopLineWaitTicks;
+
+	// Last tick in which the driver decided to stop, or stay, at the end of the current road.
+	private int stopsAtLineTick_ = -1;
 
 	// Deferred recovery requests
 	private int roadPatienceLastRecoveryTick = -1;
@@ -797,6 +808,13 @@ public class Vehicle {
 					+ Road.label(this.lastDeparturableRoad_) + ".");
 			return this.lastDeparturableRoad_;
 		}
+		Road roadOnRoute = this.firstDeparturableRoadOnRoute(requestedRoad);
+		if (roadOnRoute != null) {
+			ContextCreator.logger.warn("Vehicle " + this.getID() + " requested departure road "
+					+ Road.label(requestedRoad) + " is not departurable; using the next departurable road on its route "
+					+ Road.label(roadOnRoute) + ".");
+			return roadOnRoute;
+		}
 		Road fallbackRoad = this.departurableFallbackRoad(requestedRoad);
 		if (fallbackRoad != null) {
 			ContextCreator.logger.warn("Vehicle " + this.getID() + " requested departure road "
@@ -807,6 +825,20 @@ public class Vehicle {
 		if (requestedRoad != null) {
 			ContextCreator.logger.warn("Vehicle " + this.getID() + " requested departure road "
 					+ Road.label(requestedRoad) + " is not departurable and no viable fallback road is available.");
+		}
+		return null;
+	}
+
+	/**
+	 * Where a vehicle that starts on this road first has enough space, or null. The nearest road can lead
+	 * in another direction, and the detour can be kilometers long.
+	 */
+	private Road firstDeparturableRoadOnRoute(Road start) {
+		if (start == null || start instanceof ConnectorRoad || this.destRoad_ == null) return null;
+		List<Road> route = RouteContext.shortestPathRoute(start, this.destRoad_, null, getAccessCategory());
+		if (route == null) return null;
+		for (Road candidate : route) {
+			if (isDeparturableRoad(candidate)) return candidate;
 		}
 		return null;
 	}
@@ -1014,7 +1046,7 @@ public class Vehicle {
 	                    < 1.2 * this.length()) {
 	                canEnter = false;
 	            }
-	        } else if (lane.getLength() + clearanceBeyond(lane, 0.0) < 1.2 * this.length()) {
+	        } else if (lane.getLength() + clearanceBeyond(lane) < 1.2 * this.length()) {
 	            canEnter = false;
 	        }
 
@@ -1417,6 +1449,8 @@ public class Vehicle {
 
 			}
 			else{
+				ContextCreator.logger.warn("Vehicle " + this.getID() + " cannot reach destination road "
+						+ Road.label(this.destRoad_) + "; using nearby destination road " + Road.label(r2) + ".");
 				this.destRoad_ = r2;
 			}
 		}
@@ -1806,7 +1840,7 @@ public class Vehicle {
 		double duration = Math.ceil(laneChangeDurationSeconds(lateral) / step) * step;
 		// Use free speed even in a queue. A stopped driver can accelerate during the pass.
 		double speed = Math.max(currentSpeed_, Math.max(desiredSpeed_, candidate.getSpeed()));
-		double buffer = GlobalVariables.NO_LANECHANGING_LENGTH + MANDATORY_LANE_CHANGE_THRESHOLD_BUFFER_METERS;
+		double buffer = laneChangeEndBuffer();
 		double remaining = fraction * Math.min(source.getLength(), candidate.getLength());
 		return speed > 0.0 && remaining > buffer + 2 * speed * duration;
 	}
@@ -2176,10 +2210,14 @@ public class Vehicle {
 	public void makeAcceleratingDecision() {
 		applyRoundaboutSpeedCap();
 		double acc = 0.0;
+		// Also for a vehicle that waits at the stop line.
+		double stopLineLimit = this.stopLineAccelerationLimit();
 		if (this.isOnLane()) {
 			CarFollowingBehavior following = carFollowing();
-			double requested = Behaviors.laneChanging.limit(this,
-					following.acceleration(this, leaderForDecision()));
+			double requested = Math.min(Behaviors.laneChanging.limit(this,
+					following.acceleration(this, leaderForDecision())),
+					Math.min(this.laneChangeAccelerationLimit(), this.nextRoadAccelerationLimit()));
+			requested = Math.min(requested, stopLineLimit);
 			acc = requested < maxAcceleration_ ? requested : maxAcceleration_;
 			double brakingLimit = following.maxDeceleration(this);
 			if (acc < brakingLimit) acc = brakingLimit;
@@ -2282,7 +2320,7 @@ public class Vehicle {
 				: Math.max(effectiveNormalDeceleration(), delta);
 	}
 
-	/** Braking for signals and downstream speed limits, independent of the driver's free-flow model. */
+	/** Braking for the speed limit of the next road, independent of the driver's free-flow model. */
 	public double roadAccelerationLimit() {
 		double effNormalDec = effectiveNormalDeceleration();
 		double effMaxDec    = effectiveMaxDeceleration();
@@ -2290,17 +2328,7 @@ public class Vehicle {
 
 		// road ends
 		if (this.nextRoad_ != null && this.road != null && this.road.getID() != this.nextRoad_.getID()) {
-			Junction nextJunction = this.nextJunction();
-
-			if (!(this.road instanceof ConnectorRoad)
-					&& requiresPhysicalStop(nextJunction)) { // brake before entering a connector
-				double decTime = this.currentSpeed_ / comfortableDec;
-				if (this.distance_ <= 0.5 * this.currentSpeed_ * decTime) {
-					return  (Math.max(effMaxDec, - 0.5 * (this.currentSpeed_ * this.currentSpeed_ / this.distance_)));
-				}
-			}
-
-			if (this.nextRoad_.getSpeedLimit() < this.currentSpeed_) { // edge case 2: brake to prepare for entering the next road
+			if (this.nextRoad_.getSpeedLimit() < this.currentSpeed_) { // brake to prepare for entering the next road
 				double decTime = (this.currentSpeed_ - this.nextRoad_.getSpeedLimit()) / comfortableDec;
 				if (this.distance_ <= 0.5 * (this.currentSpeed_ + this.nextRoad_.getSpeedLimit()) * decTime) {
 					return  (Math.max(effMaxDec, - 0.5 * (this.currentSpeed_ * this.currentSpeed_
@@ -2312,18 +2340,82 @@ public class Vehicle {
 		return Double.POSITIVE_INFINITY;
 	}
 
-	private boolean requiresPhysicalStop(Junction junction) {
-		if (junction == null || this.road == null || this.nextRoad_ == null) return false;
-		int fromRoadID = this.road.getID();
-		int toRoadID = this.nextRoad_.getID();
-		if (junction.getMandatoryStopDelay(fromRoadID, toRoadID) > this.stopLineWaitTicks) {
-			return true;
+	/**
+	 * Highest acceleration with which the vehicle can still stop at the next stop sign or traffic light that
+	 * requires it. A road can be shorter than the braking distance, so this looks along the route.
+	 */
+	private double stopLineAccelerationLimit() {
+		if (this.road == null || this.nextRoad_ == null || this.road.getID() == this.nextRoad_.getID()) {
+			return Double.POSITIVE_INFINITY;
 		}
-		if (junction.getControlType() == Junction.StaticSignal
-				|| junction.getControlType() == Junction.DynamicSignal) {
-			return junction.getSignalState(fromRoadID, toRoadID) > Signal.Yellow;
+		double speed = this.currentSpeed_;
+		double distance = this.distance_;
+		if (!(this.road instanceof ConnectorRoad)) {
+			if (this.hasToStopBetween(this.road, this.nextRoad_, distance, this.stopLineWaitTicks)) {
+				this.stopsAtLineTick_ = ContextCreator.getCurrentTick();
+				// Slow down gently on the last road before the stop line. A vehicle that has stopped stays there.
+				double needed = 0.5 * speed * speed / distance;
+				return needed >= Math.max(0.1, -effectiveNormalDeceleration())
+						? Math.max(effectiveMaxDeceleration(), -needed) : MergeApproach.accelerationToStop(speed, distance);
+			}
+			distance += connectorLength(this.road, this.nextRoad_);
 		}
-		return false;
+		// The speed can rise in this step before the next check.
+		double fastest = speed + this.maxAcceleration_ * GlobalVariables.SIMULATION_STEP_SIZE;
+		if (this.plannedRoadAfterNextRoad() == null) return Double.POSITIVE_INFINITY;
+		for (int next = 2; next < this.roadPath.size() && MergeApproach.canMatter(fastest, distance); next++) {
+			Road from = this.roadPath.get(next - 1);
+			Road to = this.roadPath.get(next);
+			if (from == null || to == null) break;
+			distance += shortestLaneLength(from);
+			if (this.hasToStopBetween(from, to, distance, 0)) {
+				return Math.max(effectiveMaxDeceleration(), MergeApproach.accelerationToStop(speed, distance));
+			}
+			distance += connectorLength(from, to);
+		}
+		return Double.POSITIVE_INFINITY;
+	}
+
+	/**
+	 * Whether the vehicle has to stop before it leaves one road of its route for the next one. At a yellow
+	 * light it drives on if normal braking is not enough to stop and it gets there before the light turns red,
+	 * or if even full braking is not enough. It may have been in time until it lost a little speed.
+	 */
+	private boolean hasToStopBetween(Road from, Road to, double distance, int waitedTicks) {
+		Junction junction = ContextCreator.getJunctionContext().get(from.getDownStreamJunction());
+		if (junction == null) return false;
+		if (junction.getMandatoryStopDelay(from.getID(), to.getID()) > waitedTicks) return true;
+		if (junction.getControlType() != Junction.StaticSignal
+				&& junction.getControlType() != Junction.DynamicSignal) return false;
+		int state = junction.getSignalState(from.getID(), to.getID());
+		if (state != Signal.Yellow) return state > Signal.Yellow;
+		if (MergeApproach.canStopNormally(this.currentSpeed_, distance)) return true;
+		// Arrive one step early, so that rounding does not decide.
+		int stepsLeft = junction.getSignal(from.getID(), to.getID()).getNextUpdateTick()
+				- ContextCreator.getCurrentTick() - 1;
+		return this.secondsToReach(distance, to.getSpeedLimit()) > stepsLeft * GlobalVariables.SIMULATION_STEP_SIZE
+				&& MergeApproach.canStop(this.currentSpeed_, distance, -effectiveMaxDeceleration());
+	}
+
+	/** Time to a road at this distance, slowing down for its speed limit as in roadAccelerationLimit(). */
+	private double secondsToReach(double distance, double speedLimit) {
+		double speed = this.currentSpeed_;
+		double end = Math.min(speed, speedLimit);
+		double braking = Math.max(0.1, -effectiveNormalDeceleration());
+		double brakingDistance = 0.5 * (speed * speed - end * end) / braking;
+		return distance < brakingDistance ? 2.0 * distance / (speed + end)
+				: (distance - brakingDistance) / speed + (speed - end) / braking;
+	}
+
+	private static double connectorLength(Road from, Road to) {
+		ConnectorRoad connector = ContextCreator.getRoadContext().getConnector(from, to);
+		return connector == null ? 0.0 : shortestLaneLength(connector);
+	}
+
+	private static double shortestLaneLength(Road road) {
+		double length = Double.POSITIVE_INFINITY;
+		for (Lane lane : road.getLanes()) length = Math.min(length, lane.getLength());
+		return length;
 	}
 
 	/**
@@ -2655,6 +2747,54 @@ public class Vehicle {
 	}
 
 	/** Find the nearest physical or reserved vehicle behind in a target lane. */
+	/** Decides whether the gap to a leader or follower in another lane is large enough. */
+	public interface GapTest {
+		boolean accepts(Vehicle other, double gap);
+	}
+
+	/**
+	 * A follower on another road only sees where its leader was at the start of the step. With less room
+	 * than it covers in one step it would have to stop at once.
+	 */
+	private static boolean hasRoomForOneStep(Vehicle follower, double gap) {
+		return gap >= follower.currentSpeed_ * GlobalVariables.SIMULATION_STEP_SIZE;
+	}
+
+	/**
+	 * Whether a vehicle that has just left this lane is far enough ahead. Its front no longer counts for this
+	 * road, but its body can still be on it. Only for a lane without a leader on this road.
+	 */
+	public boolean hasRoomBehindLeaving(Lane plane, double newDistance, GapTest test) {
+		Rear rear = nearestRearBeyond(plane, 0.0, Lane::lastAtTickStart);
+		if (rear == null) return true;
+		double gap = newDistance + rear.distance();
+		return hasRoomForOneStep(this, gap) && test.accepts(rear.vehicle(), gap);
+	}
+
+	/**
+	 * Whether the vehicles that are about to enter this lane get a large enough gap. Only for a lane without a
+	 * follower on this road. The search ends with the first vehicle on the roads before the junction.
+	 */
+	public boolean hasRoomBeforeEntering(Lane plane, double newDistance, GapTest test) {
+		double gap = this.lagGap(null, newDistance); // negative while the rear is still on the junction
+		for (ConnectorRoad connector : ContextCreator.getRoadContext()
+				.getConnectorsForIntersection(this.road.getUpStreamJunction())) {
+			if (connector.getTargetRoad() != this.road) continue;
+			for (ConnectorRoad.ConnectorPath path : connector.getPaths()) {
+				if (path.getTargetLane() != plane) continue;
+				Vehicle next = connector.nextVehicle(path);
+				if (next == null) continue;
+				// COSIM may have only an authoritative pose and a stale lane distance.
+				double distance = next.getRoad().getControlType() == Road.COSIM
+						? ContextCreator.getCityContext().getDistance(next.getCurrentCoord(), plane.getStartCoord())
+						: next.getDistanceToNextJunction()
+								+ (next.getRoad() == connector ? 0 : connector.getPathLength(path));
+				if (!hasRoomForOneStep(next, gap + distance) || !test.accepts(next, gap + distance)) return false;
+			}
+		}
+		return true;
+	}
+
 	public Vehicle lagVehicle(Lane plane, double dist) {
 		if (plane == null || !Double.isFinite(dist)) return null;
 		Vehicle physical = null;
@@ -2707,17 +2847,28 @@ public class Vehicle {
 		if (nextlane == null) return 0;
 		Vehicle newleader = nextlane.lastVehicle();
 		if (newleader != null) return nextlane.getLength() - newleader.getRearDistanceToNextJunction();
-		return nextlane.getLength() + Math.min(0.0, clearanceBeyond(nextlane, 0.0));
+		return nextlane.getLength() + Math.min(0.0, clearanceBeyond(nextlane));
+	}
+
+	/** Signed distance from the end of an empty lane to the nearest rear on any of its exits. */
+	private static double clearanceBeyond(Lane lane) {
+		Rear rear = nearestRearBeyond(lane, 0.0, Lane::lastVehicle);
+		return rear == null ? Double.POSITIVE_INFINITY : rear.distance();
 	}
 
 	/**
-	 * Signed distance from the end of an empty lane to the nearest rear on any of its
-	 * exits. A vehicle joins the next segment when its front crosses, so the value is
-	 * negative while its body still covers part of this lane.
+	 * A vehicle on the way out of a lane. It joins the next segment when its front crosses, so
+	 * the distance is negative while its body still covers part of this lane.
 	 */
-	private static double clearanceBeyond(Lane lane, double offset) {
-		double clearance = Double.POSITIVE_INFINITY;
-		if (offset >= LONGEST_VEHICLE.get()) return clearance;
+	private record Rear(Vehicle vehicle, double distance) {
+		private static Rear nearest(Rear one, Rear other) {
+			return other == null || one != null && one.distance <= other.distance ? one : other;
+		}
+	}
+
+	private static Rear nearestRearBeyond(Lane lane, double offset, Function<Lane, Vehicle> lastVehicle) {
+		Rear nearest = null;
+		if (offset >= LONGEST_VEHICLE.get()) return nearest;
 		for (int id : lane.getDownStreamLanes()) {
 			Lane receiving = ContextCreator.getLaneContext().get(id);
 			if (receiving == null) continue;
@@ -2725,17 +2876,17 @@ public class Vehicle {
 					.getConnector(lane.getRoad(), receiving.getRoad());
 			Lane via = connector == null ? null : connector.getLane(connector.getPath(lane, receiving));
 			double start = offset;
-			Vehicle last = via == null ? null : via.lastVehicle();
+			Vehicle last = via == null ? null : lastVehicle.apply(via);
 			if (last != null) {
-				clearance = Math.min(clearance, start + rearFromEntrance(last, via));
+				nearest = Rear.nearest(nearest, new Rear(last, start + rearFromEntrance(last, via)));
 				continue;
 			}
 			if (via != null) start += via.getLength();
-			last = receiving.lastVehicle();
-			clearance = Math.min(clearance, last != null ? start + rearFromEntrance(last, receiving)
-					: clearanceBeyond(receiving, start + receiving.getLength()));
+			last = lastVehicle.apply(receiving);
+			nearest = Rear.nearest(nearest, last != null ? new Rear(last, start + rearFromEntrance(last, receiving))
+					: nearestRearBeyond(receiving, start + receiving.getLength(), lastVehicle));
 		}
-		return clearance;
+		return nearest;
 	}
 
 	private static double rearFromEntrance(Vehicle vehicle, Lane lane) {
@@ -2804,20 +2955,24 @@ public class Vehicle {
 	// --- Lane change decisions, reservations and completion ---
 
 	/**
-	 * Exact preparation boundary requested for mandatory multi-lane maneuvers:
+	 * Road needed at the current speed for all mandatory lane changes that are left:
 	 * exclusion threshold + 0.1 m + speed times every remaining maneuver duration.
+	 * Vehicles brake early enough to stay behind it, see laneChangeAccelerationLimit().
 	 */
 	public double mandatoryLaneChangePreparationDistance() {
-		double preparation = GlobalVariables.NO_LANECHANGING_LENGTH
-				+ MANDATORY_LANE_CHANGE_THRESHOLD_BUFFER_METERS;
-		if (this.road == null || this.getLane() == null) return preparation;
+		return laneChangeEndBuffer() + Math.max(0.0, this.currentSpeed_) * this.mandatoryManeuverSeconds();
+	}
+
+	/** Duration of all lane changes between this lane and the one that the route needs. */
+	private double mandatoryManeuverSeconds() {
+		if (this.road == null || this.getLane() == null) return 0.0;
 		Lane routeLane = this.targetLane();
-		if (routeLane == null || routeLane == this.getLane()) return preparation;
+		if (routeLane == null || routeLane == this.getLane()) return 0.0;
 		int currentIndex = this.road.getLaneIndex(this.getLane());
 		int targetIndex = this.road.getLaneIndex(routeLane);
-		if (currentIndex < 0 || targetIndex < 0) return preparation;
+		if (currentIndex < 0 || targetIndex < 0) return 0.0;
 		double fraction = this.logicalRoadFraction(this.getLane(), this.distance_);
-		if (!Double.isFinite(fraction)) return preparation;
+		if (!Double.isFinite(fraction)) return 0.0;
 		long geometryEpoch = Lane.getArcGeometryEpoch();
 		double remainingDuration = this.mandatoryRemainingManeuverDurationSeconds_;
 		boolean cached = resolveLane(this.mandatoryPreparationSourceLane_) == this.getLane()
@@ -2844,8 +2999,44 @@ public class Vehicle {
 			this.mandatoryRemainingManeuverDurationSeconds_ = remainingDuration;
 			this.mandatoryPreparationGeometryEpoch_ = geometryEpoch;
 		}
-		double longitudinalSpeed = Math.max(0.0, this.currentSpeed_);
-		return preparation + longitudinalSpeed * remainingDuration;
+		return remainingDuration;
+	}
+
+	/**
+	 * Slows a vehicle in the wrong lane down in time, so that the lane changes it still needs fit into
+	 * the road that is left. If it finds no gap, it comes to rest at the last merging point.
+	 */
+	private double laneChangeAccelerationLimit() {
+		if (this.road == null || this.getLane() == null) return Double.POSITIVE_INFINITY;
+		double speed = this.currentSpeed_;
+		if (this.isLaneChanging()) {
+			double step = GlobalVariables.SIMULATION_STEP_SIZE;
+			return MergeApproach.accelerationWhileChanging(speed, this.distance_ - laneChangeEndBuffer(),
+					this.distance_, this.laneChangesLeft() * this.laneChangeDurationSeconds_,
+					this.laneChangeSeconds(speed * step),
+					laneChangeEndBuffer() / this.laneChangeDurationSeconds_);
+		}
+		if (!this.hasIncompleteMandatoryLaneChange()) return Double.POSITIVE_INFINITY;
+		double seconds = this.mandatoryManeuverSeconds();
+		// Aim one centimeter farther, so that the vehicle does not stop just short of the hold point.
+		return MergeApproach.acceleration(speed, this.distance_ - laneChangeEndBuffer() + 0.01, seconds,
+				laneChangeEndBuffer() / seconds);
+	}
+
+	/**
+	 * The next road can be too short to slow down on it for the lane changes that the route needs there.
+	 * So the vehicle enters it at a speed from which it can keep to the same approach.
+	 */
+	private double nextRoadAccelerationLimit() {
+		double speed = this.currentSpeed_;
+		if (this.nextRoad_ == null || !MergeApproach.canMatter(speed, this.distance_)) return Double.POSITIVE_INFINITY;
+		Lane entry = this.getNextLane();
+		if (entry == null || entry.getRoad() != this.nextRoad_) return Double.POSITIVE_INFINITY;
+		int changes = this.laneChangesNeededForFollowingRoad(entry, this.plannedRoadAfterNextRoad());
+		if (changes == 0 || changes == Integer.MAX_VALUE) return Double.POSITIVE_INFINITY;
+		double seconds = changes * this.laneChangeDurationSeconds(GlobalVariables.LANE_WIDTH);
+		return MergeApproach.accelerationToEnter(speed, this.distance_, MergeApproach.speedAt(
+				entry.getLength() - laneChangeEndBuffer(), seconds, laneChangeEndBuffer() / seconds));
 	}
 
 	/**
@@ -2863,7 +3054,7 @@ public class Vehicle {
 		if (plane == null || this.getLane() == null || this.road == null || plane == this.getLane()
 				|| !plane.isAccessAllowed(getAccessCategory())
 				|| this.isLaneChanging() || !this.onLane || !this.onRoad
-				|| this.distance_ < STOP_LINE_WAIT_DISTANCE_METERS // no road left to steer across
+				|| !this.hasRoadToSteerAcross()
 				|| this.road instanceof ConnectorRoad || this.road.getControlType() == Road.COSIM
 				|| plane.getRoad() != this.road
 				|| Math.abs(this.road.getLaneIndex(plane) - this.road.getLaneIndex(this.getLane())) != 1) {
@@ -2979,10 +3170,10 @@ public class Vehicle {
 		double step = Math.max(0.001, GlobalVariables.SIMULATION_STEP_SIZE);
 		double actualDx = Math.max(0.0, Math.min(Math.max(0.0, requestedDx), this.distance_));
 		this.accRate_ = Math.max(Math.min(this.maxDeceleration_, carFollowing().maxDeceleration(this)),
-				2.0 * (actualDx - oldSpeed * step) / (step * step));
+				2.0 * (requestedDx - oldSpeed * step) / (step * step));
 		this.currentSpeed_ = Math.max(0.0, oldSpeed + this.accRate_ * step);
 		this.laneChangeElapsedSeconds_ = Math.min(this.laneChangeDurationSeconds_,
-				this.laneChangeElapsedSeconds_ + Math.min(step, this.laneChangeSeconds(actualDx)));
+				this.laneChangeElapsedSeconds_ + this.laneChangeSeconds(actualDx));
 		this.distance_ = Math.max(0.0, this.distance_ - actualDx);
 		this.refreshActiveLaneChangePose(actualDx);
 		if (this.isLaneChanging()
@@ -2993,23 +3184,17 @@ public class Vehicle {
 	}
 
 	/**
-	 * Progress that driving this far allows, in seconds of the normal duration. A vehicle cannot
+	 * Progress of the lane change in one step, in seconds of its normal duration. A vehicle cannot
 	 * slide sideways: a full change needs the length of an S-curve with a turning radius of one
-	 * vehicle length. If less road is left, the changes still needed share it.
+	 * vehicle length. If less road is left, the changes still needed share it. A vehicle that is still
+	 * too fast to keep the normal duration steers faster, so that no change is unfinished at the end.
 	 */
 	private double laneChangeSeconds(double dx) {
 		if (dx <= 0.0) return 0.0;
 		double side = this.laneChangeLateralDistanceMeters_;
 		double curve = Math.sqrt(side * Math.max(side, 4.0 * this.length() - side));
-		return this.laneChangeDurationSeconds_ * dx
-				* Math.max(1.0 / curve, this.laneChangesLeft() / this.distance_);
-	}
-
-	/** Short of road, a vehicle drives slower so that the changes still needed keep their duration. */
-	private double limitLaneChangeDx(double requestedDx) {
-		double seconds = this.laneChangesLeft() * this.laneChangeDurationSeconds_;
-		return seconds <= 0.0 ? requestedDx
-				: Math.min(requestedDx, this.distance_ / seconds * GlobalVariables.SIMULATION_STEP_SIZE);
+		return Math.max(Math.min(GlobalVariables.SIMULATION_STEP_SIZE, this.laneChangeDurationSeconds_ * dx / curve),
+				this.laneChangeDurationSeconds_ * dx * this.laneChangesLeft() / this.distance_);
 	}
 
 	/** Required changes left on this road, counting the unfinished part of the current one. */
@@ -3336,6 +3521,7 @@ public class Vehicle {
 		this.linkTravelTime++;
 
 		double lastStepMove_ = 0;
+		this.unusedStepDistance_ = 0.0;
 
 		if (this.isOnLane()) {
 			double dx = 0; // Travel distance calculated by physics
@@ -3370,17 +3556,21 @@ public class Vehicle {
 
 			// Update longitudinal and lateral position. An active maneuver advances only
 			// as far as the vehicle drives, so it pauses in a standing queue.
-			lastStepMove_ = this.isLaneChanging()
+			boolean changing = this.isLaneChanging();
+			lastStepMove_ = changing
 					? this.updateActiveLaneChangeByDx(dx) : this.updateCoordByDx(dx, collisionLimited);
-			if (collisionLimited) {
-				// A hard stop can require more braking than the behavioral model
-				// requests. Do not carry speed through a stationary bumper.
-				double endSpeed = Math.max(0.0, 2.0 * lastStepMove_ / step - this.tickStartSpeed_);
-				if (endSpeed < this.currentSpeed_) {
-					this.currentSpeed_ = endSpeed;
-					this.accRate_ = (endSpeed - this.tickStartSpeed_) / step;
+			// Braking alone may not explain a step that was cut short. The vehicle has stopped there.
+			this.limitSpeedToDistance(dx);
+			// A change that ends with the lane leaves the rest of the step for the next segment.
+			if (changing && lastStepMove_ < dx && this.isOnLane()) {
+				if (this.isLaneChanging() || this.hasIncompleteMandatoryLaneChange()) {
+					this.limitSpeedToDistance(lastStepMove_);
+				} else {
+					lastStepMove_ += this.advanceAlongLane(dx - lastStepMove_, collisionLimited);
 				}
 			}
+			this.stepDistance_ = dx;
+			if (!this.isOnLane()) this.unusedStepDistance_ = Math.max(0.0, dx - lastStepMove_);
 		}
 		if (!this.isOnLane()) {
 			ContextCreator.getVehicleContext().addTransferringVehicles(this);
@@ -3408,6 +3598,62 @@ public class Vehicle {
 			this.advanceInLaneList();
 		}
 		this.updateNativeConnectorMembership();
+	}
+
+	/**
+	 * A hard stop can require more braking than the behavioral model requests. Do not carry
+	 * speed through a stationary bumper or the last merging point: a step covers the average
+	 * of the speeds at its start and end.
+	 */
+	private void limitSpeedToDistance(double distanceThisTick) {
+		double step = GlobalVariables.SIMULATION_STEP_SIZE;
+		double endSpeed = Math.max(0.0, 2.0 * distanceThisTick / step - this.tickStartSpeed_);
+		if (endSpeed < this.currentSpeed_) {
+			this.currentSpeed_ = endSpeed;
+			this.accRate_ = (endSpeed - this.tickStartSpeed_) / step;
+		}
+	}
+
+	/** Ticks spent on this segment. A segment that ends within a step gets only the part it took. */
+	double segmentTravelTicks() {
+		return this.linkTravelTime - this.unusedStepShare();
+	}
+
+	private double unusedStepShare() {
+		return this.unusedStepDistance_ > 0.0 ? this.unusedStepDistance_ / this.stepDistance_ : 0.0;
+	}
+
+	/**
+	 * Spend the movement that was left when the previous segment ended. The transition has just been
+	 * authorized. Everything that limits an ordinary step is checked again here, because vehicles
+	 * transferred earlier in this tick can already be on the new segment.
+	 *
+	 * @return true if the vehicle reached the end of this segment too
+	 */
+	synchronized boolean continueStepAfterTransition() {
+		double rest = this.unusedStepDistance_;
+		double share = this.unusedStepShare();
+		this.unusedStepDistance_ = 0.0;
+		if (rest <= 0.0 || !this.isOnLane() || this.road == null || this.getLane() == null) return false;
+		this.linkTravelTime = share;
+		if (this.road.getControlType() == Road.COSIM) return false; // the other simulator moves it from here
+
+		double dx = this.collisionLimitedDx(rest);
+		boolean collisionLimited = dx < Math.min(rest, this.distance_);
+		dx = this.applyMandatoryLaneChangeJunctionHold(dx);
+		// Also slows down for a limit beyond this segment. The rest of the step is shortened for it.
+		if (dx < rest) this.limitSpeedToDistance(this.stepDistance_ - rest + dx);
+		double moved = dx > 0.0 ? this.advanceAlongLane(dx, collisionLimited) : 0.0;
+		this.distance_ = Math.max(0.0, this.distance_); // rounding, as in move()
+		this.accummulatedDistance_ += moved;
+		if (this.isOnLane()) {
+			this.advanceInMacroList();
+			this.advanceInLaneList();
+		} else {
+			this.unusedStepDistance_ = Math.max(0.0, dx - moved);
+		}
+		this.updateNativeConnectorMembership();
+		return !this.isOnLane();
 	}
 
 	/** Limit movement against the source lane and any lane occupied during a maneuver. */
@@ -3445,13 +3691,10 @@ public class Vehicle {
 	}
 
 	private double applyMandatoryLaneChangeJunctionHold(double requestedDx) {
-		if (this.isLaneChanging()) return this.limitLaneChangeDx(requestedDx);
-		if (!this.hasIncompleteMandatoryLaneChange()) return requestedDx;
+		if (this.isLaneChanging() || !this.hasIncompleteMandatoryLaneChange()) return requestedDx;
 
 		double laneLength = this.getLane().getLength();
-		double holdDistance = this.mandatoryLaneChangePreparationDistance();
 		boolean noUsableLaneChangingZone = !Double.isFinite(laneLength)
-				|| !Double.isFinite(holdDistance)
 				|| this.distance_ < STOP_LINE_WAIT_DISTANCE_METERS
 				|| this.road == null || this.road.getNumberOfLanes() <= 1
 				|| !this.currentRoadHasLaneConnectingTo(this.getNextLane());
@@ -3464,25 +3707,36 @@ public class Vehicle {
 			}
 		}
 
-		// The preparation boundary is also the only hold point. It includes the
-		// configured endpoint buffer plus the longitudinal distance needed to
-		// finish every remaining lateral maneuver at the current speed.
-		if (noUsableLaneChangingZone) {
-			return 0.0;
-		}
-		double distanceUntilHold = Math.max(0.0, this.distance_ - holdDistance);
+		// The vehicle has slowed down for this point, see laneChangeAccelerationLimit(). One that lets
+		// another vehicle merge first stops farther back, behind the space reserved for it.
+		double distanceUntilHold = Math.max(0.0,
+				this.distance_ - Math.max(laneChangeEndBuffer(), this.laneChange.waitingDistance()));
 		return Math.min(Math.max(0.0, requestedDx), distanceUntilHold);
 	}
 
 	// Two vehicles preparing opposite lane changes can hold each other indefinitely.
-	// Only request early recovery when the actual lane can serve the same route,
-	// or when the road is too short for them to exchange lanes.
+	// Request early recovery at once when the road left is too short for them to exchange lanes,
+	// or after a while when the actual lane can serve the same route.
 	private boolean canRecoverBlockedLaneChange() {
-		if (!this.isBlockedAtLaneFront() || !this.pathStartsWithCurrentAnd(this.nextRoad_)) return false;
+		if (!this.pathStartsWithCurrentAnd(this.nextRoad_)) return false;
+		return this.mustGiveUpLaneExchange() || this.isBlockedAtLaneFront() && this.laneLeadsToNextRoad();
+	}
+
+	private boolean laneLeadsToNextRoad() {
 		for (Lane successor : this.nextRoad_.getLanes()) {
 			if (this.isFeasibleRecoveryTransition(successor)) return true;
 		}
-		return this.mustGiveUpLaneExchange();
+		return false;
+	}
+
+	/** Closest that a vehicle in the wrong lane may stand to the junction, in meters. */
+	public static double laneChangeEndBuffer() {
+		return GlobalVariables.NO_LANECHANGING_LENGTH + MANDATORY_LANE_CHANGE_THRESHOLD_BUFFER_METERS;
+	}
+
+	/** Within the last meter of the lane it is too late to start steering into another one. */
+	public boolean hasRoadToSteerAcross() {
+		return this.distance_ >= STOP_LINE_WAIT_DISTANCE_METERS;
 	}
 
 	private boolean isBlockedAtLaneFront() {
@@ -3491,21 +3745,18 @@ public class Vehicle {
 	}
 
 	/**
-	 * Whether this vehicle and the one beside it need each other's lane on a road too short for that,
-	 * and this one has to take another route: the one in front, or the one with the lower ID if they
-	 * are level. If that one has found no other route, the other one has to.
+	 * Whether this vehicle and a neighbor need each other's lane, can no longer exchange them in the road
+	 * that is left, and this one has to stay in its lane. That is the one whose lane leads to its next road
+	 * anyway. Otherwise the one in front takes another route, or the one with the lower ID if they are
+	 * level. If that one has found no other route, the other one has to.
 	 */
 	private boolean mustGiveUpLaneExchange() {
-		Lane target = this.tempLane();
-		if (target == null || !this.isBlockedAtLaneFront()) return false;
-		Vehicle other = target.firstVehicle();
-		if (other == null || other.tempLane() != this.getLane() || !other.isBlockedAtLaneFront()) return false;
-		// The road has to hold the vehicles, and then leave them the room for a lane change.
-		double needed = (this.length() + this.laneChangeRoom() + other.length() + other.laneChangeRoom()) / 2;
-		if (Math.min(this.getLane().getLength(), target.getLength()) >= needed) return false;
-		double ahead = other.distance_ - this.distanceInNewLane(target);
-		return other.missedLaneRecoveryInitialAttempted
-				|| (Math.abs(ahead) < 1e-6 ? this.getID() < other.getID() : ahead > 0);
+		Vehicle other = this.laneChange.impassable();
+		if (other == null || other.road != this.road || this.road.getControlType() == Road.COSIM
+				|| !LaneExchange.isImpossible(this, other, Behaviors.laneChanging.standstillLagGap())) return false;
+		boolean staysOnRoute = this.laneLeadsToNextRoad();
+		if (staysOnRoute != other.laneLeadsToNextRoad()) return staysOnRoute;
+		return other.missedLaneRecoveryInitialAttempted || LaneExchange.goesFirst(this, other);
 	}
 
 	private boolean hasIncompleteMandatoryLaneChange() {
@@ -3534,14 +3785,20 @@ public class Vehicle {
 	private double updateCoordByDx(double dx, boolean collisionLimited) {
 		// Direct movement can occur between two lane queries in the same tick.
 		this.cachedProjectionLane_ = null;
-		double lastStepMove = 0;
-		boolean travelledMaxDist = false; // True when traveled with maximum distance (=dx).
-		double distTravelled = 0; // The distance traveled so far.
 		double oldv = currentSpeed_; // Speed at the beginning
 		double step = GlobalVariables.SIMULATION_STEP_SIZE;
 		accRate_ = Math.max(Math.min(this.maxDeceleration_, carFollowing().maxDeceleration(this)),
 				2.0 * (dx - oldv * step) / (step * step));
 		currentSpeed_ =  Math.max(currentSpeed_ + accRate_ * step, 0);
+		return this.advanceAlongLane(dx, collisionLimited);
+	}
+
+	/** Move the front bumper along the lane, at most to its end. Speed stays as it is. */
+	private double advanceAlongLane(double dx, boolean collisionLimited) {
+		this.cachedProjectionLane_ = null;
+		double lastStepMove = 0;
+		boolean travelledMaxDist = false; // True when traveled with maximum distance (=dx).
+		double distTravelled = 0; // The distance traveled so far.
 		while (!travelledMaxDist) {
 			// If we can get all the way to the next coords on the route then, just go there
 			// Do not round a collision-limited step up to a waypoint beyond the leader.
@@ -3789,14 +4046,12 @@ public class Vehicle {
 								!= ConnectorRoad.MovementPriority.BLOCKED;
 						break;
 					case Junction.DynamicSignal:
-						signal = nextJunction.getSignal(this.road.getID(), this.nextRoad_.getID());
-						if(nextJunction.getSignalState(this.road.getID(), this.nextRoad_.getID())<= Signal.Yellow)
-							movable = true;
-						break;
 					case Junction.StaticSignal:
 						signal = nextJunction.getSignal(this.road.getID(), this.nextRoad_.getID());
-						if(nextJunction.getSignalState(this.road.getID(), this.nextRoad_.getID())<= Signal.Yellow)
-							movable = true;
+						int lightState = nextJunction.getSignalState(this.road.getID(), this.nextRoad_.getID());
+						// At yellow the driver has decided whether to pass, see hasToStopBetween().
+						movable = lightState < Signal.Yellow || lightState == Signal.Yellow
+								&& this.stopsAtLineTick_ != ContextCreator.getCurrentTick();
 						break;
 					case Junction.StopSign:
 						if(nextJunction.getMandatoryStopDelay(this.road.getID(),
