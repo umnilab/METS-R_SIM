@@ -273,6 +273,7 @@ public class Vehicle {
 
 	// Only ordinary routing decisions may be reconsidered after a lateral move.
 	private boolean nextLaneFromRoute_;
+	private boolean departing_; // only set while enterNetwork() puts the vehicle on its road
 
 	// Monotonic road-entry identity used to make traversal completion one-shot.
 	private long roadTraversalEpoch;
@@ -1173,7 +1174,12 @@ public class Vehicle {
 			this.setNextLaneTarget(null);
 		}
 		this.syncPreviousEpochCoord();
-		this.appendToRoad(road);
+		this.departing_ = true;
+		try {
+			this.appendToRoad(road);
+		} finally {
+			this.departing_ = false;
+		}
 		if (mode == EntryMode.AUTOMATIC && enteringConnector == null && this.road == road
 				&& !this.isInCorrectLane()) {
 			alignDepartureWithFirstTurn(road);
@@ -1582,7 +1588,9 @@ public class Vehicle {
 			this.nextRoad_ = null;
 		} else {
 			this.nextRoad_ = this.roadPath.get(1);
-			this.assignNextLane();
+			// Vehicles cross into roads one after another, so the queues ahead can be counted here.
+			// Departures happen while other roads are being stepped.
+			this.assignNextLane(!this.departing_);
 		}
 	}
 
@@ -1855,6 +1863,10 @@ public class Vehicle {
 	}
 
 	private Lane selectRoutePreparedNextLane(List<Lane> candidates, Lane sourceLane) {
+		return selectRoutePreparedNextLane(candidates, sourceLane, false);
+	}
+
+	private Lane selectRoutePreparedNextLane(List<Lane> candidates, Lane sourceLane, boolean countQueues) {
 		if (candidates == null || candidates.isEmpty()) {
 			return null;
 		}
@@ -1866,6 +1878,8 @@ public class Vehicle {
 		int bestCurrentRoadLaneChanges = Integer.MAX_VALUE;
 		int bestLaneIndex = Integer.MAX_VALUE;
 		Road followingRoad = this.plannedRoadAfterNextRoad();
+		LaterChanges[] later = followingRoad != null && Behaviors.laneChanging.looksPastShortRoads()
+				? this.laterLaneChanges(countQueues) : null;
 		for (Lane candidate : candidates) {
 			if (candidate == null || candidate.getRoad() != this.nextRoad_
 					|| !candidate.isAccessAllowed(getAccessCategory())) {
@@ -1878,9 +1892,12 @@ public class Vehicle {
 			int followingRoadLaneChanges = this.laneChangesNeededForFollowingRoad(candidate, followingRoad);
 			boolean canReachFollowingRoad = followingRoad == null
 					|| followingRoadLaneChanges != Integer.MAX_VALUE;
-			int effectiveFollowingChanges = followingRoad == null ? 0 : followingRoadLaneChanges;
-			int crampedLaneChanges = this.crampedLaneChanges(currentRoadLaneChanges, sourceLane)
-					+ (followingRoad == null ? 0 : this.crampedLaneChangesAfter(candidate, 1));
+			LaterChanges afterEntry = later == null ? null : later[this.nextRoad_.getLaneIndex(candidate)];
+			int effectiveFollowingChanges = followingRoad == null ? 0
+					: afterEntry == null ? followingRoadLaneChanges : afterEntry.total();
+			int crampedLaneChanges = this.crampedLaneChanges(currentRoadLaneChanges, sourceLane.getLength())
+					+ (followingRoad == null ? 0
+							: afterEntry == null ? this.crampedLaneChangesAfter(candidate, 1) : afterEntry.cramped());
 			long totalLaneChanges = canReachFollowingRoad
 					? (long) currentRoadLaneChanges + effectiveFollowingChanges
 					: Long.MAX_VALUE;
@@ -1926,9 +1943,73 @@ public class Vehicle {
 		return 2.0 * (this.length() + GlobalVariables.NO_LANECHANGING_LENGTH);
 	}
 
-	/** Lane changes that do not fit on this road. Two vehicles could block each other there. */
-	private int crampedLaneChanges(int changes, Lane lane) {
-		return Math.max(0, changes - (int) (lane.getLength() / this.laneChangeRoom()));
+	/** Lane changes that do not fit on this much road. Two vehicles could block each other there. */
+	private int crampedLaneChanges(int changes, double length) {
+		return Math.max(0, changes - (int) (Math.max(0, length) / this.laneChangeRoom()));
+	}
+
+	/** Road that the vehicles in this lane would take up in a standing queue. */
+	public double queueLength(Lane lane) {
+		return lane == null ? 0 : lane.nVehicles() * (this.length() + GlobalVariables.NO_LANECHANGING_LENGTH);
+	}
+
+	/** Whether the next road leaves time to look for a gap, if a lane change fails on this one. */
+	public boolean canChangeLaneLater() {
+		return this.nextRoad_ != null && this.hasRoomToFindGap(this.nextRoad_, false);
+	}
+
+	/** Whether a driver at free speed enters the road before it has to look for a gap, see AhmedLaneChanging. */
+	private boolean hasRoomToFindGap(Road road, boolean countQueues) {
+		double room = Double.POSITIVE_INFINITY;
+		for (Lane lane : road.getLanes()) {
+			room = Math.min(room, lane.getLength() - (countQueues ? this.queueLength(lane) : 0));
+		}
+		return room > 2 * (laneChangeEndBuffer()
+				+ road.getSpeedLimit() * this.laneChangeDurationSeconds(GlobalVariables.LANE_WIDTH));
+	}
+
+	/** Lane changes still needed after entering a lane, and how many of them do not fit on their road. */
+	private record LaterChanges(int cramped, int total) {
+		boolean isBetterThan(LaterChanges other) {
+			return other == null || cramped < other.cramped || (cramped == other.cramped && total < other.total);
+		}
+	}
+
+	/**
+	 * Lane changes still needed after entering each lane of the next road, or null for a lane that does not
+	 * lead on. A road without the room to find a gap is too late to start preparing for the turns after it,
+	 * so the count continues past such roads. Queues on other roads may be read only while no road is being
+	 * stepped. Otherwise the result would depend on the order of the threads.
+	 */
+	private LaterChanges[] laterLaneChanges(boolean countQueues) {
+		int last = 1;
+		while (last + 2 < this.roadPath.size() && !this.hasRoomToFindGap(this.roadPath.get(last), countQueues)) last++;
+		LaterChanges[] beyond = null;
+		for (int index = last; index >= 1; index--) {
+			Road from = this.roadPath.get(index);
+			Road to = this.roadPath.get(index + 1);
+			LaterChanges[] entries = new LaterChanges[from.getNumberOfLanes()];
+			for (int exit = 0; exit < entries.length; exit++) {
+				Lane lane = from.getLane(exit);
+				LaterChanges after = null;
+				for (int i = 0; i < to.getNumberOfLanes(); i++) {
+					if (!this.isDirectLaneTransition(lane, to.getLane(i))
+							|| !to.getLane(i).isAccessAllowed(getAccessCategory())) continue;
+					LaterChanges next = beyond == null ? new LaterChanges(0, 0) : beyond[i];
+					if (next != null && next.isBetterThan(after)) after = next;
+				}
+				if (after == null) continue;
+				double room = lane.getLength() - (countQueues ? this.queueLength(lane) : 0);
+				for (int entry = 0; entry < entries.length; entry++) {
+					int changes = Math.abs(entry - exit);
+					LaterChanges option = new LaterChanges(
+							after.cramped() + this.crampedLaneChanges(changes, room), after.total() + changes);
+					if (option.isBetterThan(entries[entry])) entries[entry] = option;
+				}
+			}
+			beyond = entries;
+		}
+		return beyond;
 	}
 
 	/**
@@ -1943,7 +2024,7 @@ public class Vehicle {
 		int best = Integer.MAX_VALUE;
 		for (Lane exit : entryRoad.getLanes()) {
 			int cramped = this.crampedLaneChanges(
-					Math.abs(entryRoad.getLaneIndex(entry) - entryRoad.getLaneIndex(exit)), entry);
+					Math.abs(entryRoad.getLaneIndex(entry) - entryRoad.getLaneIndex(exit)), entry.getLength());
 			if (cramped >= best) continue;
 			for (Lane successor : this.roadPath.get(roadIndex + 1).getLanes()) {
 				if (!this.isDirectLaneTransition(exit, successor)) continue;
@@ -2021,6 +2102,10 @@ public class Vehicle {
 	 * Assign the next lane to the vehicle
 	 */
 	public void assignNextLane() {
+		this.assignNextLane(false);
+	}
+
+	private void assignNextLane(boolean countQueues) {
 		Lane curLane = this.getLane();
 		if (this.nextRoad_ == null) {
 			this.setNextLaneTarget(null);
@@ -2043,7 +2128,8 @@ public class Vehicle {
 						mandatoryLaneChangeTargets.add(candidate);
 					}
 				}
-				Lane routePreparedLane = this.selectRoutePreparedNextLane(mandatoryLaneChangeTargets);
+				Lane routePreparedLane = this.selectRoutePreparedNextLane(
+						mandatoryLaneChangeTargets, curLane, countQueues);
 				if (routePreparedLane != null) {
 					this.setNextLaneTarget(routePreparedLane, true);
 					return;

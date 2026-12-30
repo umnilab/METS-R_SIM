@@ -407,12 +407,14 @@ public class Lane {
 		return connectFlag;
 	}
 
-	/** Prefer the less occupied lane. Break ties with this lane’s random stream. */
+	/** Prefer the lane with fewer vehicles after the current lane changes. Break ties with this lane’s random stream. */
 	public Lane betterLane(Lane plane) {
 		if (this != null && plane != null) {
-			if (this.nVehicles_.get() < plane.nVehicles_.get()) {
+			int here = this.nVehiclesAfterLaneChanges();
+			int there = plane.nVehiclesAfterLaneChanges();
+			if (here < there) {
 				return this;
-			} else if (this.nVehicles_.get() > plane.nVehicles_.get()) {
+			} else if (here > there) {
 				return plane;
 			} else {
 				if (rand.nextDouble() > 0.5)
@@ -516,6 +518,11 @@ public class Lane {
 	// Return number of vehicles
 	public int nVehicles() {
 		return nVehicles_.get();
+	}
+
+	/** Like {@link #nVehicles()}, but vehicles that are changing lanes count in the lane they are entering. */
+	public int nVehiclesAfterLaneChanges() {
+		return this.getRoad().vehiclesAfterLaneChanges(this);
 	}
 
 	// This add only the number of vehicle to lane, while addVehicle in road and a

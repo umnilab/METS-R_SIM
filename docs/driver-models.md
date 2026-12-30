@@ -216,6 +216,16 @@ the road is shorter, both models avoid lane changes:
 - If the route needs another lane soon, the driver changes on a road with enough
   room, before or after the short one. This comes before making as few changes
   as possible.
+- `AHMED` prepares earlier still. A driver who enters a road with less than
+  2 × (2.6 m + `v` × `T`) of room has to look for a gap at once, where `v` is the
+  speed limit and `T` the duration of a lane change. That is 82 m at 11 m/s and
+  3.5 s. The lane choice also counts the changes needed after such roads, up to
+  the first road with more room. When a vehicle crosses into a road, the longest
+  queue on each road ahead is subtracted from its room. The driver takes the lane
+  with the fewest changes in total and makes them as early as possible. If the
+  next road has too little room, required changes start as soon as the vehicle
+  enters the current one. The accepted gaps stay the same. These rules come from
+  METS-R, not from the thesis.
 - A vehicle that departs on a short road leaves a lane free if another vehicle on
   that road still has to change into it.
 

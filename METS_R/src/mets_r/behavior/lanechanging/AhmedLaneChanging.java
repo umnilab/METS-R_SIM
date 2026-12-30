@@ -28,6 +28,11 @@ public final class AhmedLaneChanging implements LaneChangingBehavior {
 	}
 
 	@Override
+	public boolean looksPastShortRoads() {
+		return true;
+	}
+
+	@Override
 	public void prepare(Road road) {
 		LaneExchange.reserve(road, standstillLagGap());
 	}
@@ -38,8 +43,10 @@ public final class AhmedLaneChanging implements LaneChangingBehavior {
 		// On short approaches start looking for a gap one maneuver duration
 		// before the mandatory hold. Longer roads retain the halfway trigger.
 		// Vehicles already in the required lane leave less road to merge.
+		// If the next road is too short to make up for a missed change, use all of this one.
 		boolean aligned = ego.isInCorrectLane();
-		if (remaining < 0.5 || ego.getDistanceToNextJunction() - (aligned ? 0 : queueLength(ego, ego.targetLane()))
+		if (remaining < 0.5 || (!aligned && !ego.canChangeLaneLater())
+				|| ego.getDistanceToNextJunction() - (aligned ? 0 : ego.queueLength(ego.targetLane()))
 				<= (aligned ? 1 : 2) * ego.mandatoryLaneChangePreparationDistance()) {
 			Lane target = aligned ? null : ego.tempLane();
 			if (target != null) {
@@ -47,7 +54,7 @@ public final class AhmedLaneChanging implements LaneChangingBehavior {
 			}
 		} else if (remaining < 1.0) {
 			double draw = ego.getRandomCarFollow().nextDouble();
-			Lane target = findBetterLane(ego, remaining > 0.75);
+			Lane target = findBetterLane(ego, aligned, remaining > 0.75);
 			if (target != null && draw < (remaining > 0.75 ? GlobalVariables.LANE_CHANGING_PROB_PART1
 					: GlobalVariables.LANE_CHANGING_PROB_PART2)) {
 				discretionaryChange(ego, target);
@@ -67,11 +74,6 @@ public final class AhmedLaneChanging implements LaneChangingBehavior {
 			limit = Math.min(limit, nosing(ego));
 		}
 		return limit;
-	}
-
-	/** Road that the vehicles in this lane would take up in a standing queue. */
-	private static double queueLength(Vehicle ego, Lane lane) {
-		return lane == null ? 0 : lane.nVehicles() * (ego.length() + GlobalVariables.NO_LANECHANGING_LENGTH);
 	}
 
 	// --- Required and discretionary moves ---
@@ -109,8 +111,11 @@ public final class AhmedLaneChanging implements LaneChangingBehavior {
 		}
 	}
 
-	/** The least occupied of this lane and its neighbors. Ties draw from the lanes' generators. */
-	private static Lane findBetterLane(Vehicle ego, boolean allowTemporary) {
+	/**
+	 * The least occupied of this lane and its neighbors. Ties draw from the lanes' generators.
+	 * A vehicle in the required lane leaves it only for a lane with fewer other vehicles.
+	 */
+	private static Lane findBetterLane(Vehicle ego, boolean aligned, boolean allowTemporary) {
 		Lane current = ego.getLane();
 		if (ego == current.firstVehicle()) return null; // nobody to overtake
 		Lane left = ego.leftLane();
@@ -120,6 +125,12 @@ public final class AhmedLaneChanging implements LaneChangingBehavior {
 		if (left == null && right == null) return null;
 		// Keep the lower index first so Ahmed's tie-breaking random stream is unchanged.
 		Lane neighbor = left == null ? right : right == null ? left : right.betterLane(left);
+		// The lane counts include this vehicle. Leaving it in would make the neighbor of two equal
+		// lanes look better before the change and again after it, so the vehicle would swing back and forth.
+		// Vehicles count in the lane they are entering. Otherwise several would move for the same advantage.
+		if (aligned) {
+			return neighbor.nVehiclesAfterLaneChanges() < current.nVehiclesAfterLaneChanges() - 1 ? neighbor : null;
+		}
 		return current.betterLane(neighbor);
 	}
 

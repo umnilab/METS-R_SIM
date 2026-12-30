@@ -51,9 +51,14 @@ Drivers still check actual gaps before each move.
 
 `AHMED` permits temporary moves only in the first quarter of a road.
 `LANE_CHANGING_PROB_PART1` and `LANE_CHANGING_PROB_PART2` apply to optional
-changes in the first and second quarters. Required changes normally take
+changes in the first and second quarters. A vehicle already in a lane that
+serves its route makes an optional change only into a lane with fewer
+vehicles, not counting itself. Vehicles that are changing lanes count in the
+lane they are entering. Required changes normally take
 priority halfway along the road, or earlier when the distance to the
-junction falls to twice the required preparation distance. Vehicles already
+junction falls to twice the required preparation distance. Before a
+[short road](driver-models.md#short-roads) they take priority from the start.
+Vehicles already
 in the required lane may form a queue, so their length does not count as
 available distance.
 

@@ -844,6 +844,24 @@ public class Road {
 		return true;
 	}
 
+	/**
+	 * Vehicles in this lane once all lane changes under way are finished. This is derived from the
+	 * reservations, which a snapshot load registers again, so it needs no saved state of its own.
+	 */
+	synchronized int vehiclesAfterLaneChanges(Lane lane) {
+		int count = lane.nVehicles();
+		for (Map.Entry<Integer, TreeMap<Integer, Vehicle>> reserved : this.laneChangeReservations.entrySet()) {
+			if (reserved.getKey() == lane.getID()) {
+				count += reserved.getValue().size();
+			} else {
+				for (Vehicle vehicle : reserved.getValue().values()) {
+					if (vehicle.getLane() == lane) count--;
+				}
+			}
+		}
+		return count;
+	}
+
 	/** Remove a native lane-change reservation only when owned by this vehicle. */
 	public synchronized void unregisterLaneChangeReservation(Vehicle vehicle) {
 		if (vehicle == null) return;

@@ -12,6 +12,11 @@ public interface LaneChangingBehavior extends Behavior {
 	/** Smallest gap (m) to the follower in the new lane that a required change accepts at a standstill. */
 	double standstillLagGap();
 
+	/** Whether the choice of a lane on the next road also counts the lane changes after short or full roads. */
+	default boolean looksPastShortRoads() {
+		return false;
+	}
+
 	/** Start a safe maneuver or record advice for the acceleration phase. */
 	void decide(Vehicle ego);
 
