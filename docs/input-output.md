@@ -53,9 +53,25 @@ such as `agg_output/4000_40/`. Use the CSV headers for exact field names.
 | `ZoneLog` | Supply, demand, waits and service outcomes by zone. |
 | `LinkLog` | Flow, speed and consumption by link. |
 | `EVLog`, `BusLog` | Vehicle trips, energy, occupancy and pickups or drop-offs. |
-| `RequestLog` | Request generation, matching, pickup and arrival times. |
+| `RequestLog` | Request generation, matching, pickup and arrival times, followed by `status`. |
 | `ChargerLog` | Waiting and charging durations and initial battery level. |
 | `UnfinishedTripLog` | Trips still active when the simulation ends. |
+
+The final `RequestLog` column distinguishes five outcomes. The preceding columns
+retain their original order. A missing pickup or arrival is written as `-1`.
+Each party has one row, regardless of its passenger count.
+
+| `status` | When the row is written |
+| --- | --- |
+| `arrived` | The party reached its final destination. |
+| `left` | Its wait expired, it was cancelled, or its bus finished without boarding it. |
+| `not servable` | A taxi endpoint was invalid or an unboarded party could not be served by the assigned taxi. |
+| `waiting` | The party was still in a zone queue at normal shutdown. |
+| `ongoing` | The party was assigned or on board at normal shutdown. |
+
+A failed taxi assignment ends the request without counting a pickup or a passenger
+leaving the queue voluntarily. The `vehID` is the taxi considered for dispatch, or
+`-1` if the request was rejected before a taxi was selected.
 
 When investigating a long trip, search the simulator log for `STUCK_VEHICLE_`.
 After a vehicle exhausts `MAX_ROAD_TRAVERSAL_PATIENCE`, the simulator takes the

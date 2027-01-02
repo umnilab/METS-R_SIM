@@ -64,6 +64,11 @@ public class RouteContext {
 		return VehicleRouting.setSharedEdgeWeights(updates);
 	}
 
+	/** Reachability changes with road connections and lane permissions, not travel times. */
+	public static long getConnectivityVersion() {
+		return VehicleRouting.getTopologyVersion() + LaneAccessControl.getEpoch();
+	}
+
 	/** Monotonically increasing version of routing topology / edge weights. */
 	public static long getRoutingGraphVersion() {
 		return VehicleRouting.getSharedGraphVersion() + LaneAccessControl.getEpoch();
@@ -355,6 +360,77 @@ public class RouteContext {
 			path.addFirst(cursor);
 		}
 		return path;
+	}
+
+	/** Feasibility queries never consume a stochastic route choice. */
+	public static boolean canReach(Road origin, Road destination, int category, boolean allowRestrictedOriginExit) {
+		if (origin == null || destination == null) return false;
+		VehicleRouting routing = vbr;
+		if (routing != null && !(origin instanceof ConnectorRoad) && origin.canBeOrigin()
+				&& destination.canBeTripDestination()
+				&& routing.hasKnownPath(origin.getDownStreamNode(), destination.getUpStreamNode())) return true;
+		return shortestPathRoute(origin, destination, null, category, allowRestrictedOriginExit) != null;
+	}
+
+	/** From a road's downstream end, return to its entrance via a legal incoming lane. */
+	public static List<Road> shortestReturnToEntry(Road origin, int category) {
+		List<Road> best = null;
+		double bestCost = Double.POSITIVE_INFINITY;
+		Set<Road> seen = new HashSet<>();
+		for (Lane lane : origin.getLanes()) {
+			for (int id : lane.getUpStreamLanes()) {
+				Lane incoming = ContextCreator.getLaneContext().get(id);
+				if (incoming == null) continue;
+				Road upstream = incoming.getRoad();
+				if (upstream == null || upstream == origin || upstream instanceof ConnectorRoad
+						|| !seen.add(upstream) || !upstream.getDownStreamRoads().contains(origin.getID())) continue;
+				List<Road> approach = shortestPathRoute(origin, upstream, null, category);
+				if (approach == null || approach.size() < 2) continue;
+				List<Road> loop = new ArrayList<>(approach);
+				loop.add(origin);
+				if (!isRouteAccessible(loop, category)) continue;
+				double cost = pathCost(loop);
+				if (cost < bestCost || (cost == bestCost && best != null
+						&& upstream.getID() < best.get(best.size() - 2).getID())) {
+					best = loop;
+					bestCost = cost;
+				}
+			}
+		}
+		return best;
+	}
+
+	private static double pathCost(List<Road> path) {
+		double cost = 0;
+		for (int i = 1; i < path.size(); i++) {
+			cost += transitionCost(path.get(i - 1), path.get(i), i == path.size() - 1);
+		}
+		return cost;
+	}
+
+	/** Shortest legal suffix through a lane's actual exits, including the first turn cost. */
+	public static List<Road> shortestPathViaExits(Road origin, List<Lane> exits, Road destination,
+			int category, boolean allowRestrictedOriginExit) {
+		List<Road> best = null;
+		double bestCost = Double.POSITIVE_INFINITY;
+		Set<Road> seen = new HashSet<>();
+		for (Lane lane : exits) {
+			Road next = lane.getRoad();
+			if (next == origin || !seen.add(next)) continue;
+			// A null RNG selects the shortest route even under stochastic route choice.
+			List<Road> suffix = shortestPathRoute(next, destination, null, category);
+			if (suffix == null || suffix.isEmpty()) continue;
+			List<Road> path = new ArrayList<>(suffix.size() + 1);
+			path.add(origin);
+			path.addAll(suffix);
+			if (!isRouteAccessible(path, category, allowRestrictedOriginExit)) continue;
+			double cost = pathCost(path);
+			if (cost < bestCost || (cost == bestCost && best != null && next.getID() < best.get(1).getID())) {
+				best = path;
+				bestCost = cost;
+			}
+		}
+		return best;
 	}
 
 	private static double transitionCost(Road source, Road target, boolean targetIsDestination) {

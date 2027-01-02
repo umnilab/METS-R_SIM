@@ -383,8 +383,9 @@ public class QueryMessageHandler extends MessageHandler {
 	*
 	* <p>Output DATA: list of {@code {ID, state, x, y, z, originZoneID, destZoneID,
 	* originRoadID, destinationRoadId, pass_num, matchedRequests, matchedPassengers, pickupRequests,
-	* pickupPassengers, dropoffRequests, dropoffPassengers}} records. Active
-	* trip states also include connector-inclusive {@code remainingDistance} in
+	* pickupPassengers, dropoffRequests, dropoffPassengers}} records.
+	* Only taxis returning from a dead end include {@code lastDeparturableRoadId}
+	* and {@code deadEndRecoverySeconds}. Active trips include connector-inclusive {@code remainingDistance} in
 	* meters and connector-only distance / travel-time breakdowns (meters / seconds).
 	*/
 	public HashMap<String, Object> getTaxi(JSONObject jsonMsg) {
@@ -421,6 +422,10 @@ public class QueryMessageHandler extends MessageHandler {
 					record2.put("passengerCount", taxi.getPassNum());
 					record2.put("matchedRequests", taxi.getMatchedRequests());
 					record2.put("matchedPassengers", taxi.getMatchedPassengers());
+					if (taxi.needsDeadEndReturn()) {
+						record2.put("lastDeparturableRoadId", roadOrigIDOrNull(taxi.getLastDeparturableRoad()));
+						record2.put("deadEndRecoverySeconds", taxi.getReturnWaitSeconds());
+					}
 					record2.put("pickupRequests", taxi.getPickupRequests());
 					record2.put("pickupPassengers", taxi.getPickupPassengers());
 					record2.put("dropoffRequests", taxi.getDropoffRequests());

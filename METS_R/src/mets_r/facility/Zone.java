@@ -18,6 +18,8 @@ import java.util.function.Consumer;
 import org.locationtech.jts.geom.Coordinate;
 
 import mets_r.ContextCreator;
+import mets_r.data.output.AggregatedLogger;
+import mets_r.data.output.AggregatedLogger.RequestStatus;
 import mets_r.GlobalVariables;
 import mets_r.behavior.Behaviors;
 import mets_r.communication.SimulationEventJournal;
@@ -449,17 +451,46 @@ public class Zone {
 	}
 
 	private void generateTaxiRequest(Zone destZone, int destination, double sharableRate) {
-		if (Behaviors.passenger.sharesRide(sharableRate, rand_share_only)) {
-			Request newPass = new Request(this.ID, destination, this.getClosestRoad(false),
-					destZone.sampleRoad(true), 1);
-			newPass.setWillingToShare(true);
-			this.addSharableTaxiPass(newPass, destination);
+		boolean shared = Behaviors.passenger.sharesRide(sharableRate, rand_share_only);
+		Request request = newTaxiRequest(destZone, 1, shared);
+		this.numberOfGeneratedTaxiRequest++;
+		if (!request.hasTaxiEndpoints()) {
+			request.markNotServable(-1);
+		} else if (shared) {
+			request.setWillingToShare(true);
+			this.addSharableTaxiPass(request, destination);
 		} else {
-			Request newPass = new Request(this.ID, destination, this.sampleRoad(false),
-					destZone.sampleRoad(true), 1);
-			this.addTaxiPass(newPass);
+			this.addTaxiPass(request);
 		}
-		this.numberOfGeneratedTaxiRequest += 1;
+	}
+
+	/** Shared demand and the zone Control API use the same pickup eligibility as individual riders. */
+	public Request newTaxiRequest(Zone destination, int passengers, boolean shared) {
+		int pickup = sampleTaxiPickup(shared);
+		Integer dropoff = destination.sampleTripRoad(true);
+		return new Request(getID(), destination.getID(), pickup, dropoff == null ? -1 : dropoff, passengers);
+	}
+
+	private int sampleTaxiPickup(boolean shared) {
+		boolean diffuse = !shared && zoneType != Zone.HUB && GlobalVariables.DEMAND_DIFFUSION;
+		List<Integer> candidates = getNeighboringLinks(false);
+		Integer preferred = diffuse && !candidates.isEmpty()
+				? candidates.get(rand_diffusion_only.nextInt(candidates.size())) : getClosestRoad(false);
+		if (validPickup(preferred)) return preferred;
+		// Cached zone links can include source-only roads. Only scan on a miss.
+		List<Integer> eligible = new ArrayList<>();
+		for (int id : candidates) {
+			if (!validPickup(id)) continue;
+			if (!diffuse) return id;
+			eligible.add(id);
+		}
+		if (eligible.isEmpty()) return validPickup(getClosestRoad(false)) ? getClosestRoad(false) : -1;
+		return eligible.get(rand_diffusion_only.nextInt(eligible.size()));
+	}
+
+	private boolean validPickup(Integer id) {
+		Road road = id == null ? null : ContextCreator.getRoadContext().get(id);
+		return road != null && road.canBeTaxiPickup();
 	}
 
 	private boolean generateBusRequest(Zone destZone, int destination, int routeID) {
@@ -821,25 +852,34 @@ public class Zone {
 	// --- Taxi dispatch, relocation and bus boarding ---
 
 	/** Match requests, already taken off this zone's queues, to one of its available taxis. */
-	public void assignTaxi(ElectricTaxi taxi, List<Request> requests) {
+	public boolean assignTaxi(ElectricTaxi taxi, List<Request> requests) {
+		var vehicles = ContextCreator.getVehicleContext();
+		List<Request> accepted = new ArrayList<>(requests.size());
 		for (Request request : requests) {
-			unregisterPendingTaxiRequest(request);
+			vehicles.unregisterPendingTaxiRequest(request.getID());
+			this.nRequestForTaxi--;
+			if (!taxi.canServe(request, accepted.isEmpty())) {
+				request.markNotServable(taxi.getID());
+				continue;
+			}
+			accepted.add(request);
 			request.matchedTime = ContextCreator.getCurrentTick();
 			SimulationEventJournal.record("match", taxi.getID(), request, this.ID);
-			this.nRequestForTaxi -= 1;
 			this.taxiPickupRequest += 1;
 			this.taxiPickupPassengers += request.getNumPeople();
 			this.taxiServedPassWaitingTime += request.getCurrentWaitingTime();
 		}
-		ContextCreator.vehicleContext.removeAvailableTaxi(taxi, this.ID);
+		if (accepted.isEmpty()) return false;
+		vehicles.removeAvailableTaxi(taxi, this.ID);
 		if (taxi.getState() == Vehicle.PARKING) {
 			taxi.releaseParkingSpot(this);
 		} else if (taxi.getState() != Vehicle.CRUISING_TRIP && taxi.getState() != Vehicle.NONE_OF_THE_ABOVE) {
 			ContextCreator.logger.error("Something went wrong, the vehicle is not cruising or parking but still in the zone!");
 		}
-		taxi.servePassenger(requests);
-		Zone destination = ContextCreator.getZoneContext().get(requests.get(0).getDestZone());
+		Zone destination = ContextCreator.getZoneContext().get(accepted.get(0).getDestZone());
 		if (destination != null) destination.addFutureSupply();
+		taxi.servePassenger(accepted);
+		return true;
 	}
 
 	/** Send one of this zone's available taxis to another zone. */
@@ -888,6 +928,7 @@ public class Zone {
 
 	protected void passengerWaitBus() {
 		this.ageRequests(this.requestInQueueForBus, gone -> {
+			AggregatedLogger.recordRequest(gone, -1, Vehicle.EBUS, RequestStatus.LEFT);
 			busLeavedPassWaitingTime += gone.getCurrentWaitingTime();
 			this.numberOfLeavedBusRequest += 1;
 			nRequestForBus -= 1;
@@ -912,6 +953,7 @@ public class Zone {
 	}
 
 	private void abandonTaxi(Request gone) {
+		AggregatedLogger.recordRequest(gone, -1, Vehicle.ETAXI, RequestStatus.LEFT);
 		unregisterPendingTaxiRequest(gone);
 		SimulationEventJournal.record("cancellation", -1, gone, this.ID);
 		taxiLeavedPassWaitingTime += gone.getCurrentWaitingTime();
@@ -1024,6 +1066,13 @@ public class Zone {
 	// --- Trip endpoints and neighboring roads ---
 
 	public int sampleRoad(boolean goDest) {
+		Integer road = sampleTripRoad(goDest);
+		if (road != null) return road;
+		throw new IllegalStateException("Zone " + this.ID
+				+ " has no eligible " + (goDest ? "destination" : "origin") + " road");
+	}
+
+	private Integer sampleTripRoad(boolean goDest) {
 		Integer sampledRoad;
 		if(this.zoneType == Zone.HUB || !GlobalVariables.DEMAND_DIFFUSION){
 			sampledRoad = this.getClosestRoad(goDest);
@@ -1032,19 +1081,18 @@ public class Zone {
 			sampledRoad = candidateCount == 0 ? null
 					: this.getNeighboringLink(rand_diffusion_only.nextInt(candidateCount), goDest);
 		}
-		if (isTaxiTripEndpoint(sampledRoad, goDest)) {
+		if (isTripEndpoint(sampledRoad, goDest)) {
 			return sampledRoad;
 		}
 		// A cache produced under older road-eligibility rules may still contain an
 		// invalid entry. Keep the fallback deterministic and directional.
 		for (Integer roadID : this.getNeighboringLinks(goDest)) {
-			if (isTaxiTripEndpoint(roadID, goDest)) return roadID;
+			if (isTripEndpoint(roadID, goDest)) return roadID;
 		}
-		throw new IllegalStateException("Zone " + this.ID
-				+ " has no eligible " + (goDest ? "destination" : "origin") + " road");
+		return null;
 	}
 
-	private boolean isTaxiTripEndpoint(Integer roadID, boolean goDest) {
+	private boolean isTripEndpoint(Integer roadID, boolean goDest) {
 		Road road = roadID == null ? null : ContextCreator.getRoadContext().get(roadID);
 		return road != null && (goDest ? road.canBeTripDestination() : road.canBeTripOrigin());
 	}

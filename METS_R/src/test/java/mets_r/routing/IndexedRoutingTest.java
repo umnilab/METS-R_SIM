@@ -24,6 +24,7 @@ class IndexedRoutingTest {
 			for (Node source : graph.vertexSet()) {
 				for (Node target : graph.vertexSet()) {
 					var expected = reference.getPath(source, target);
+					if (index.hasPathViaPivot(source, target)) assertNotNull(expected);
 					assertEquals(expected == null ? null : expected.getEdgeList(), index.findPath(source, target));
 				}
 			}
@@ -45,6 +46,8 @@ class IndexedRoutingTest {
 		var index = new IndexedRouting(graph.routingView(), 0);
 		assertEquals(new BidirectionalDijkstraShortestPath<>(graph).getPath(a, d).getEdgeList(),
 				index.findPath(a, d));
+		assertTrue(index.hasPathViaPivot(a, d));
+		assertFalse(index.hasPathViaPivot(d, a));
 		assertNull(index.findPath(d, a));
 		assertEquals(List.of(), index.findPath(b, b));
 		assertThrows(IllegalArgumentException.class, () -> index.findPath(a, new Node(4)));

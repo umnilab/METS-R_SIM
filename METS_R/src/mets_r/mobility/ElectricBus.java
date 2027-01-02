@@ -9,6 +9,8 @@ import java.util.List;
 import java.util.Queue;
 
 import mets_r.ContextCreator;
+import mets_r.data.output.AggregatedLogger;
+import mets_r.data.output.AggregatedLogger.RequestStatus;
 import mets_r.GlobalVariables;
 import mets_r.behavior.Behaviors;
 import mets_r.behavior.ChargingVehicleBehavior;
@@ -116,12 +118,41 @@ public class ElectricBus extends ElectricVehicle {
 	}
 
 	@Override
+	protected boolean endsAtRoadEntry() {
+		// The last listed stop is followed by a separate return to the start zone.
+		return this.routeID >= 0 && this.getState() == Vehicle.BUS_TRIP && !this.onChargingRoute_
+				&& this.nextStop >= 0 && this.nextStop < this.stopZones.size() - 1;
+	}
+
+	@Override
 	public boolean isNonDrivingBusActivity() {
-		// Starting the next run at this terminal only advances its stop activity.
-		// Keep any pending recovery for admission toward the first actual destination.
-		return super.isNonDrivingBusActivity() || (!this.isOnRoad()
-				&& this.getState() == Vehicle.BUS_TRIP && this.nextStop == 0
-				&& this.getOriginID() == this.getDestID());
+		if (this.routeID < 0) return super.isNonDrivingBusActivity();
+		if (!this.endsAtRoadEntry()) return false;
+		if (this.nextStop == 0) return !this.isOnRoad() && this.getOriginID() == this.getDestID();
+
+		// Two consecutive stops can share an entrance. An explicit loop between
+		// them still requires driving, even when both roads have the same ID.
+		int segment = this.nextStop - 1;
+		Road stop = this.stopRoads.get(this.nextStop);
+		if (stop != this.stopRoads.get(segment) || (this.isOnRoad() && this.getRoad() != stop)) return false;
+		return !this.startsWithScheduledLoop();
+	}
+
+	@Override
+	public void calcLaneChangingState(int tickcount) {
+		// This is the first driving phase after a timetable hold. Serve a
+		// co-located stop before any lane change or movement can take place.
+		if (this.routeID >= 0 && this.isOnLane() && this.isNonDrivingBusActivity()) {
+			if (tickcount >= this.getDepTime()) this.reachDest();
+			return;
+		}
+		super.calcLaneChangingState(tickcount);
+	}
+
+	@Override
+	public boolean isDormantOnRoad() {
+		return super.isDormantOnRoad() || (this.isOnRoad() && this.getState() == Vehicle.BUS_TRIP
+				&& !this.onChargingRoute_ && this.getDepTime() > ContextCreator.getCurrentTick());
 	}
 
 	// --- Stop arrivals, departures and scheduled paths ---
@@ -174,23 +205,12 @@ public class ElectricBus extends ElectricVehicle {
 			int delay = this.dropOffPassenger(nextStop % this.stopZones.size());
 			super.reachDestButNotLeave(); // Update the vehicle status
 			// Decide the next step
-			if (nextStop == stopZones.size() || this.routeID == -1) { // arrive at the last stop
+			if (nextStop == stopZones.size() || this.routeID == -1) { // return to the starting zone
 				if(this.routeID != -1) ContextCreator.bus_schedule.finishSchedule(this.routeID);
 				this.routeID = -1; // Clear the previous route ID
 				for(Queue<Request> ps: this.toBoardRequests) {
-					for(Request unserved_pass: ps) {
-						String formated_msg = ContextCreator.getCurrentTick() + "," + unserved_pass.getID() + ","
-								+ unserved_pass.getOriginZone() + "," + unserved_pass.getDestZone() + ","
-								+ unserved_pass.getNumPeople() + "," + unserved_pass.generationTime + ","
-								+ unserved_pass.matchedTime + "," + -1 + ","
-								+ -1 + "," + this.getID() + "," + this.getVehicleClass() + "\r\n";
-						if (ContextCreator.agg_logger != null) {
-							try {
-								ContextCreator.agg_logger.request_logger.write(formated_msg);
-							} catch (IOException e) {
-								e.printStackTrace();
-							}
-						}
+					while (!ps.isEmpty()) {
+						AggregatedLogger.recordRequest(ps.remove(), getID(), getVehicleClass(), RequestStatus.LEFT);
 					}
 				}
 				
@@ -214,6 +234,10 @@ public class ElectricBus extends ElectricVehicle {
 					}
 				}
 			} else {
+				Road stopRoad = stopRoads.get(this.nextStop);
+				if (!this.isOnRoad() && stopRoad != null && !this.hasPendingRecovery()) {
+					this.setCurrentCoord(stopRoad.getStartCoord());
+				}
 				// Passengers get on board
 				Zone arrivedZone = ContextCreator.getZoneContext().get(this.stopZones.get(this.nextStop));
 				if (arrivedZone != null) {
@@ -244,9 +268,13 @@ public class ElectricBus extends ElectricVehicle {
 						departTick);
 				this.setNextPlan();
 				this.setState(Vehicle.BUS_TRIP);
-				// Depart on the scheduled origin road, including when currently queued.
-				// The routing hook applies the path after native road admission.
-				this.departure(stopRoads.get(nextStop - 1));
+				if (this.isOnRoad() && this.getRoad() == stopRoad) {
+					// Keep the arrival position during boarding and timetable holds.
+					this.pauseOnRoadWithoutMovement();
+					this.continueFromArrivalOrDepart();
+				} else {
+					this.departure(stopRoad);
+				}
 				
 			}
 			ContextCreator.logger.debug("Bus " + this.ID + " has arrive the next station: " + nextStop);
@@ -261,27 +289,34 @@ public class ElectricBus extends ElectricVehicle {
 		return this.departureTime.get(safeIndex);
 	}
 
-	/**
-	 * Scheduled paths must survive the off-road queue between bus stops.
-	 * Vehicle invokes this hook after road admission, when updateRoute can
-	 * safely use the current road and lane again.
-	 */
+	/** Apply a scheduled segment both on admission and after an in-lane stop. */
 	@Override
-	public void rerouteAndSetNextRoad() {
+	protected void rerouteAndSetNextRoad(boolean continuingTrip) {
+		if (continuingTrip && this.isNonDrivingBusActivity()) {
+			this.setDistToTravel(0.0);
+			return;
+		}
 		if (!this.applyScheduledRoute()) {
-			super.rerouteAndSetNextRoad();
+			super.rerouteAndSetNextRoad(continuingTrip);
 		}
 	}
 
+	private List<Road> scheduledSegment() {
+		int segment = this.nextStop - 1;
+		if (this.onChargingRoute_ || this.getState() != Vehicle.BUS_TRIP || this.roadsBwStops == null
+				|| segment < 0 || segment >= this.roadsBwStops.size()) return null;
+		return this.roadsBwStops.get(segment);
+	}
+
+	@Override
+	protected boolean startsWithScheduledLoop() {
+		List<Road> segment = this.scheduledSegment();
+		return segment != null && segment.size() > 1 && segment.get(0) == segment.get(segment.size() - 1);
+	}
+
 	private boolean applyScheduledRoute() {
-		int segmentIndex = this.nextStop - 1;
-		if (this.onChargingRoute_ || this.getState() != Vehicle.BUS_TRIP
-				|| this.roadsBwStops == null || segmentIndex < 0
-				|| segmentIndex >= this.roadsBwStops.size() || this.getRoad() == null) {
-			return false;
-		}
-		List<Road> scheduled = this.roadsBwStops.get(segmentIndex);
-		if (scheduled == null || scheduled.isEmpty()
+		List<Road> scheduled = this.scheduledSegment();
+		if (this.getRoad() == null || scheduled == null || scheduled.isEmpty()
 				|| scheduled.get(scheduled.size() - 1) == null
 				|| scheduled.get(scheduled.size() - 1).getID() != this.getDestRoad()) {
 			return false;
@@ -341,10 +376,14 @@ public class ElectricBus extends ElectricVehicle {
 		else {
 			this.stopZones.add(stopInd, zoneID);
 			this.stopRoads.add(stopInd, r);
-			if(this.roadsBwStops != null) {
-				this.roadsBwStops.remove(stopInd);
-				this.roadsBwStops.add(stopInd, null);
-				this.roadsBwStops.add(stopInd, null);
+			this.toBoardRequests.add(stopInd, new LinkedList<Request>());
+			this.onBoardRequests.add(stopInd, new LinkedList<Request>());
+			for (int i = stopInd; i < this.stopZones.size(); i++) this.zoneStops.put(this.stopZones.get(i), i);
+			if (stopInd < this.departureTime.size()) this.departureTime.add(stopInd, this.departureTime.get(stopInd - 1));
+			if (this.roadsBwStops != null) {
+				// Inserting splits one segment. Appending adds only a final segment.
+				if (stopInd - 1 < this.roadsBwStops.size()) this.roadsBwStops.set(stopInd - 1, null);
+				this.roadsBwStops.add(stopInd - 1, null);
 			}
 			return true;
 		}
@@ -478,19 +517,7 @@ public class ElectricBus extends ElectricVehicle {
 			}
 			else {
 				arrived_request.arriveTIme = ContextCreator.getCurrentTick();
-				// Log the request information here
-				String formated_msg = ContextCreator.getCurrentTick() + "," + arrived_request.getID() + ","
-						+ arrived_request.getOriginZone() + "," + arrived_request.getDestZone() + ","
-						+ arrived_request.getNumPeople() + "," + arrived_request.generationTime + ","
-						+ arrived_request.matchedTime + "," + arrived_request.pickupTime + ","
-						+ arrived_request.arriveTIme + "," + this.getID() + "," + this.getVehicleClass() + "\r\n";
-				if (ContextCreator.agg_logger != null) {
-					try {
-						ContextCreator.agg_logger.request_logger.write(formated_msg);
-					} catch (IOException e) {
-						e.printStackTrace();
-					}
-				}
+				AggregatedLogger.recordRequest(arrived_request, getID(), getVehicleClass(), RequestStatus.ARRIVED);
 			}
 		}
 		arrivingRequests.clear();

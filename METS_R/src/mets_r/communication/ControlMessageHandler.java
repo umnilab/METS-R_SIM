@@ -23,6 +23,8 @@ import org.locationtech.jts.geom.Coordinate;
 import org.locationtech.jts.geom.GeometryFactory;
 
 import mets_r.ContextCreator;
+import mets_r.data.output.AggregatedLogger;
+import mets_r.data.output.AggregatedLogger.RequestStatus;
 import mets_r.GlobalVariables;
 import mets_r.SnapshotUtil;
 import mets_r.communication.MessageClass.BusIDReqID;
@@ -2431,16 +2433,11 @@ public class ControlMessageHandler extends MessageHandler {
 					Zone z1 = ContextCreator.getZoneContext().get(zoneIDOrigDestNum.originZoneId);
 					Zone z2 = ContextCreator.getZoneContext().get(zoneIDOrigDestNum.destinationZoneId);
 					if(z1 != null && z2 != null) {
-						// generate request
-						Request p = new Request(z1.getID(), z2.getID(), z1.sampleRoad(false), z2.sampleRoad(true), zoneIDOrigDestNum.passengerCount);
+						Request p = z1.newTaxiRequest(z2, zoneIDOrigDestNum.passengerCount, false);
 						applyOptionalMaxWaitingTime(p, zoneIDOrigDestNum.maxWaitTicks);
-						z1.insertTaxiPass(p);
-
-						HashMap<String, Object> record2 = new HashMap<String, Object>();
-					record2.put("originZoneId", zoneIDOrigDestNum.originZoneId);
-					record2.put("requestId", p.getID());
-					addRequestResponseFields(record2, p, responseFields);
-					record2.put("status", "ok");
+						HashMap<String, Object> record2 = new HashMap<>();
+						record2.put("originZoneId", zoneIDOrigDestNum.originZoneId);
+						addTaxiRequestRecord(z1, p, responseFields, record2);
 						jsonData.add(record2);
 					}
 					else {
@@ -2492,16 +2489,12 @@ public class ControlMessageHandler extends MessageHandler {
 					Road r2 = ContextCreator.getCityContext().findRoadWithOrigID(origRoadDestRoadNum.destinationRoadId);
 					if(r1 != null && r2 != null) {
 						Zone z1 = ContextCreator.getZoneContext().get(r1.getNeighboringZone(false));
-						// generate request
-						Request p = new Request(z1.getID(), r2.getNeighboringZone(true), r1.getID(), r2.getID(), origRoadDestRoadNum.passengerCount);
+						Request p = new Request(r1.getNeighboringZone(false), r2.getNeighboringZone(true),
+								r1.getID(), r2.getID(), origRoadDestRoadNum.passengerCount);
 						applyOptionalMaxWaitingTime(p, origRoadDestRoadNum.maxWaitTicks);
-						z1.insertTaxiPass(p);
-
-						HashMap<String, Object> record2 = new HashMap<String, Object>();
-					record2.put("originRoadId", origRoadDestRoadNum.originRoadId);
-					record2.put("requestId", p.getID());
-					addRequestResponseFields(record2, p, responseFields);
-					record2.put("status", "ok");
+						HashMap<String, Object> record2 = new HashMap<>();
+						record2.put("originRoadId", origRoadDestRoadNum.originRoadId);
+						addTaxiRequestRecord(z1, p, responseFields, record2);
 						jsonData.add(record2);
 					}
 					else {
@@ -2825,6 +2818,13 @@ public class ControlMessageHandler extends MessageHandler {
 					continue;
 				}
 
+				// Validate before changing the taxi, reservations, match counters or future supply.
+				if (!veh.canServe(p, shouldStartDispatchImmediately(veh.getState()))) {
+					rejectUnservable(record, p, veh.getID(), "no taxi route to pickup or drop-off");
+					jsonData.add(record);
+					continue;
+				}
+
 				// Take the taxi out of its current zone's available pool and
 				// relocation pool. Removing from all zones clears stale pool
 				// membership left by external control decisions.
@@ -2880,6 +2880,25 @@ public class ControlMessageHandler extends MessageHandler {
 
 	private boolean isTaxiChargingOrOnChargingTrip(ElectricTaxi taxi) {
 		return taxi.getState() == Vehicle.CHARGING_TRIP || taxi.isOnChargingRoute();
+	}
+
+	private void addTaxiRequestRecord(Zone origin, Request request, Set<String> fields, HashMap<String, Object> record) {
+		record.put("requestId", request.getID());
+		addRequestResponseFields(record, request, fields);
+		if (origin == null || ContextCreator.getZoneContext().get(request.getDestZone()) == null
+				|| !request.hasTaxiEndpoints()) {
+			rejectUnservable(record, request, -1, "invalid taxi pickup or drop-off road");
+			return;
+		}
+		origin.insertTaxiPass(request);
+		record.put("status", "ok");
+	}
+
+	private void rejectUnservable(HashMap<String, Object> record, Request request, int taxiId, String reason) {
+		request.markNotServable(taxiId);
+		record.put("status", "error");
+		record.put("action", "notServable");
+		record.put("message", reason);
 	}
 
 	private boolean shouldStartDispatchImmediately(int taxiState) {
@@ -3627,6 +3646,7 @@ public class ControlMessageHandler extends MessageHandler {
 				if (pendingTaxi != null) {
 					if (!rematch) {
 						recordTaxiRequestLeft(pendingTaxi);
+						AggregatedLogger.recordRequest(pendingTaxi.request, -1, Vehicle.ETAXI, RequestStatus.LEFT);
 						SimulationEventJournal.record("cancellation", -1, pendingTaxi.request,
 								pendingTaxi.zone.getID());
 					}
@@ -3644,6 +3664,7 @@ public class ControlMessageHandler extends MessageHandler {
 						: findAndRemovePendingBusRequest(requestId, zoneId);
 				if (pendingBus != null) {
 					recordBusRequestLeft(pendingBus);
+					AggregatedLogger.recordRequest(pendingBus.request, -1, Vehicle.EBUS, RequestStatus.LEFT);
 					record.put("mode", "bus");
 					record.put("requestState", "pending");
 					record.put("action", "left");
@@ -3661,6 +3682,8 @@ public class ControlMessageHandler extends MessageHandler {
 						SimulationEventJournal.record(rematch ? "rematch" : "cancellation", matchedTaxi.vehicleID,
 								matchedTaxi.request, matchedTaxi.request.getOriginZone());
 						if (rematch) record.put("action", "requeued");
+						else AggregatedLogger.recordRequest(matchedTaxi.request, matchedTaxi.vehicleID,
+								Vehicle.ETAXI, RequestStatus.LEFT);
 					}
 					record.put("mode", "taxi");
 					record.put("requestState", "matched");
@@ -3686,6 +3709,8 @@ public class ControlMessageHandler extends MessageHandler {
 				MatchedBusCancelResult matchedBus = "taxi".equals(mode) ? null
 						: cancelMatchedBusRequest(requestId, zoneId);
 				if (matchedBus != null) {
+					if (matchedBus.statusOK) AggregatedLogger.recordRequest(matchedBus.request,
+							matchedBus.vehicleID, Vehicle.EBUS, RequestStatus.LEFT);
 					record.put("mode", "bus");
 					record.put("requestState", "matched");
 					record.put("vehicleId", matchedBus.vehicleID);
@@ -6494,7 +6519,8 @@ public class ControlMessageHandler extends MessageHandler {
 				}
 
 				Zone startZone = ContextCreator.getZoneContext().get(stopZones.get(0));
-				if (startZone == null || startZone.getClosestRoad(false) == null) {
+				Road startRoad = ContextCreator.bus_schedule.getStopRoad(routeID, 0);
+				if (startZone == null || startRoad == null) {
 					ContextCreator.logger.warn("addBus: start zone for route " + req.routeName + " is missing or has no departure road");
 					HashMap<String, Object> error = statusRecord("routeName", req.routeName, "error");
 					error.put("message", "Route start zone is unavailable");
@@ -6511,13 +6537,9 @@ public class ControlMessageHandler extends MessageHandler {
 							routeID, stopZones, departureTime, req.resolvedLength());
 					req.applyTo(b);
 					if (req.serviceType != null) b.setServiceType(ElectricBus.ServiceType.valueOf(req.serviceType));
-					b.addPlan(startZone.getID(), startZone.getClosestRoad(false), ContextCreator.getCurrentTick());
-					b.setCurrentCoord(startZone.getCoord());
-					b.addPlan(startZone.getID(), startZone.getClosestRoad(false), ContextCreator.getCurrentTick());
-					b.setNextPlan();
-					b.addPlan(startZone.getID(), startZone.getClosestRoad(false), ContextCreator.getCurrentTick());
-					b.setNextPlan();
-					b.departure();
+					b.updateSchedule(ContextCreator.bus_schedule.createRun(routeID, departureTime));
+					b.initializePlan(startZone.getID(), startRoad.getID(), ContextCreator.getCurrentTick());
+					b.departure(startRoad);
 					ContextCreator.getVehicleContext().registerBus(b);
 					spawnedIDs.add(b.getID());
 				}

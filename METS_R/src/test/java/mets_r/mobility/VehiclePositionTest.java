@@ -48,6 +48,8 @@ import mets_r.facility.ChargingStationContext;
 import mets_r.facility.Signal;
 import mets_r.facility.SignalContext;
 import mets_r.data.input.BusSchedule;
+import mets_r.data.output.AggregatedLogger;
+import mets_r.data.input.OneBusSchedule;
 import mets_r.data.input.SumoXML;
 import mets_r.facility.CityContext;
 import mets_r.facility.ConnectorRoad;
@@ -2184,9 +2186,12 @@ class VehiclePositionTest {
 			Road turn = ContextCreator.getRoadContext().get(30);
 			Vehicle car = merging(3, 16); // drives 3.2 m in one step
 			Vehicle departing = new Vehicle(Vehicle.GV, 0, 5);
+			int departureTick = ContextCreator.getCurrentTick();
 			Vehicle other = new Vehicle(Vehicle.GV, 0, 5) {
 				@Override public void calcLaneChangingState(int tick) {
-					turn.teleportVehicle(departing, turn.getLane(0), 95);
+					if (tick == departureTick) {
+						turn.teleportVehicle(departing, turn.getLane(0), 95);
+					}
 				}
 			};
 			turn.teleportVehicle(other, turn.getLane(0), 50);
@@ -2567,6 +2572,7 @@ class VehiclePositionTest {
 	class StopLines {
 		private final List<Road> route = new ArrayList<>();
 		private Signal light;
+		private int signalLookups;
 
 		/** Roads in a row, 2 m apart. The stop line is at the end of the last but one. */
 		private Junction roads(double speed, double... lengths) {
@@ -2588,7 +2594,12 @@ class VehiclePositionTest {
 				next.setCoords(entry.getCoords());
 				previous.getLane(0).addDownStreamLane(entry.getID());
 				previous.addDownStreamRoad(next.getID());
-				junction = new Junction(i);
+				junction = new Junction(i) {
+					@Override public Signal getSignal(int from, int to) {
+						signalLookups++;
+						return super.getSignal(from, to);
+					}
+				};
 				junction.setCoord(at(end + 1, 0));
 				junction.addUpStreamRoad(previous.getID());
 				junction.addDownStreamRoad(next.getID());
@@ -2637,6 +2648,53 @@ class VehiclePositionTest {
 			ContextCreator.initTick--; // the current tick rises
 			if (light != null) light.step();
 			return (car.currentSpeed() - speed) / 0.2;
+		}
+
+		@Test
+		void downstreamLightIsResolvedOnceButItsPhaseIsReadEveryStep() {
+			installLight(roads(14, 100, 8, 2000), List.of(30, 3, 30), 0);
+			Vehicle car = car("HERMAN", 30, 14);
+			signalLookups = 0;
+			assertEquals(0, tick(car), EPS);
+			light.setPhase(Signal.Red, 0);
+			assertTrue(tick(car) < -2);
+			light.setPhase(Signal.Green, 0);
+			assertTrue(tick(car) >= 0);
+			assertSame(road, car.getRoad());
+			assertEquals(1, signalLookups);
+		}
+
+		@Test
+		void changingOnlyTheLaterTurnDropsTheOldStopRequirement() {
+			Junction junction = roads(14, 100, 8, 2000);
+			Road next = route.get(1);
+			Road other = new Road(40, 2000);
+			ContextCreator.getRoadContext().put(other.getID(), other);
+			Lane exit = addLane(other, 401, 112, 3, 2000);
+			next.getLane(0).addDownStreamLane(exit.getID());
+			next.addDownStreamRoad(other.getID());
+			junction.addDownStreamRoad(other.getID());
+			other.setUpStreamJunction(junction.getID());
+			ContextCreator.getRoadContext().rebuildConnectorTopology();
+			installLight(junction, List.of(30, 3, 30), 33);
+			Vehicle car = car("HERMAN", 30, 14);
+			assertTrue(tick(car) < -2);
+			car.getRoadPath().set(2, other);
+			assertTrue(tick(car) >= 0);
+			assertSame(road, car.getRoad());
+			assertSame(next, car.getNextRoad());
+		}
+
+		@Test
+		void changesToTurnControlsAndLaneLengthsApplyOnTheSameApproach() {
+			Junction junction = roads(14, 100, 8, 2000);
+			Vehicle car = car("HERMAN", 30, 14);
+			assertEquals(0, tick(car), EPS);
+			junction.setMandatoryStopDelay(last(2).getID(), last(1).getID(), 5);
+			assertTrue(tick(car) < -2);
+			last(2).getLane(0).setLength(100);
+			assertTrue(tick(car) >= 0);
+			assertSame(road, car.getRoad());
 		}
 
 		// The roads before the stop line are too short to brake on. Before, a car reacted only on the last one.
@@ -2781,6 +2839,551 @@ class VehiclePositionTest {
 			only.getDownStreamLanes().clear();
 			result.setCoords(only.getCoords());
 			return result;
+		}
+
+		private void addBusZones(List<Integer> stops) {
+			for (int id : stops) {
+				Zone zone = new Zone(id, 5, 0);
+				zone.setClosestRoad(road.getID(), false);
+				ContextCreator.getZoneContext().put(id, zone);
+			}
+		}
+
+		@ParameterizedTest
+		@ValueSource(booleans = {true, false})
+		void busServesTheEntranceExceptAtTheLastListedStop(boolean scheduledPath) {
+			lane.getDownStreamLanes().clear();
+			add(road, List.of(), List.of());
+			Road middle = add(road(20, 102, 0, 100), List.of(road), List.of());
+			Road last = add(road(30, 204, 0, 100), List.of(middle), List.of(road));
+			RouteContext.createRoute();
+			var stops = new ArrayList<>(List.of(1, 2, 3));
+			addBusZones(stops);
+			var times = new ArrayList<>(List.of(0, 20, 40));
+			ElectricBus bus = new ElectricBus(7, stops, times, 8);
+			var paths = new ArrayList<>(List.of(List.of(road, middle), List.of(middle, last)));
+			bus.updateSchedule(new OneBusSchedule(7, stops, times, new ArrayList<>(List.of(road, middle, last)),
+					scheduledPath ? paths : null));
+			bus.initializePlan(1, road.getID(), 0);
+			assertTrue(bus.addToBoardPass(new Request(1, 2, road.getID(), middle.getID(), 1)));
+			assertTrue(bus.addToBoardPass(new Request(2, 3, middle.getID(), last.getID(), 2)));
+			assertTrue(bus.isNonDrivingBusActivity());
+			bus.reachDest();
+			assertEquals(0, bus.getCurrentStop());
+			assertEquals(road.getStartCoord(), bus.getCurrentCoord());
+			assertEquals(1, bus.getPassNum());
+			ContextCreator.initTick--;
+			assertTrue(bus.enterNetwork(road));
+			assertEquals(middle.getStartCoord(), bus.getDestCoord());
+			assertEquals(road.getLength() - bus.length(), bus.getDistToTravel(), EPS);
+
+			bus.removeFromCurrentLane();
+			road.teleportVehicle(bus, lane, 0);
+			assertTrue(bus.changeRoad());
+			assertTrue(bus.isOnConnector());
+			assertEquals(0, bus.getDropoffRequests());
+			assertTrue(bus.changeRoad());
+			assertEquals(1, bus.getCurrentStop());
+			assertSame(middle, bus.getRoad());
+			assertTrue(bus.isOnLane());
+			assertEquals(middle.getLength(), bus.getDistanceToNextJunction(), EPS);
+			assertEquals(1, bus.getDropoffRequests());
+			assertEquals(2, bus.getPassNum());
+			assertEquals(20, bus.getDepTime());
+			assertTrue(bus.isDormantOnRoad());
+			assertFalse(bus.hasPendingRecovery());
+			assertEquals(List.of(middle, last), bus.getRoadPath());
+			assertEquals(last.getEndCoord(), bus.getDestCoord());
+			assertEquals(middle.getLength() + last.getLength(), bus.getDistToTravel(), EPS);
+			ContextCreator.initTick -= 19;
+			assertFalse(bus.isDormantOnRoad());
+
+			bus.removeFromCurrentLane();
+			middle.teleportVehicle(bus, middle.firstLane(), 0);
+			assertTrue(bus.changeRoad());
+			assertTrue(bus.changeRoad());
+			assertSame(last, bus.getRoad());
+			assertEquals(1, bus.getCurrentStop());
+			assertEquals(2, bus.getPassNum());
+			bus.removeFromCurrentLane();
+			last.teleportVehicle(bus, last.firstLane(), 0);
+			assertEquals(Vehicle.RoadTransitionOutcome.ARRIVED, bus.changeRoadWithOutcome());
+			assertEquals(2, bus.getCurrentStop());
+			assertEquals(2, bus.getDropoffRequests());
+			assertEquals(0, bus.getPassNum());
+			assertEquals(0, bus.getDistanceToNextJunction(), EPS);
+			assertEquals(40, bus.getDepTime());
+			assertFalse(bus.hasPendingRecovery());
+		}
+
+		@Test
+		void consecutiveBoardingStopsCanShareTheSameEntranceBeforeAnAppendedTerminal() {
+			lane.getDownStreamLanes().clear();
+			add(road, List.of(), List.of());
+			Road shared = add(road(20, 102, 0, 100), List.of(road), List.of(road));
+			RouteContext.createRoute();
+			addBusZones(List.of(1, 2, 3, 4));
+			var stops = new ArrayList<>(List.of(1, 2, 3));
+			var times = new ArrayList<>(List.of(0, 20, 40));
+			ElectricBus bus = new ElectricBus(7, stops, times, 8);
+			var paths = new ArrayList<>(List.of(List.of(road, shared), List.of(shared)));
+			bus.updateSchedule(new OneBusSchedule(7, stops, times, new ArrayList<>(List.of(road, shared, shared)), paths));
+			bus.initializePlan(1, road.getID(), 0);
+			bus.reachDest();
+			assertTrue(bus.insertStop(4, shared, 3));
+			assertTrue(bus.addToBoardPass(new Request(2, 3, shared.getID(), shared.getID(), 1)));
+			assertTrue(bus.addToBoardPass(new Request(3, 4, shared.getID(), shared.getID(), 2)));
+			ContextCreator.initTick--;
+			assertTrue(bus.enterNetwork(road));
+			bus.removeFromCurrentLane();
+			road.teleportVehicle(bus, lane, 0);
+			assertTrue(bus.changeRoad());
+			assertTrue(bus.changeRoad());
+			assertEquals(1, bus.getCurrentStop());
+			assertEquals(1, bus.getPassNum());
+			assertEquals(0, bus.getDistToTravel(), EPS);
+			assertTrue(bus.isDormantOnRoad());
+			ContextCreator.initTick -= 19;
+			bus.calcLaneChangingState(20);
+			assertEquals(2, bus.getCurrentStop());
+			assertEquals(2, bus.getPassNum());
+			assertEquals(40, bus.getDepTime());
+			assertEquals(shared.getLength(), bus.getDistanceToNextJunction(), EPS);
+			assertEquals(shared.getEndCoord(), bus.getDestCoord());
+			ContextCreator.initTick -= 20;
+			bus.removeFromCurrentLane();
+			shared.teleportVehicle(bus, shared.firstLane(), 0);
+			assertEquals(Vehicle.RoadTransitionOutcome.ARRIVED, bus.changeRoadWithOutcome());
+			assertEquals(3, bus.getCurrentStop());
+			assertEquals(0, bus.getPassNum());
+			assertEquals(2, bus.getDropoffRequests());
+		}
+
+		@Test
+		void scheduledLoopMustReturnToTheEntranceBeforeServingTheSecondStop() {
+			lane.getDownStreamLanes().clear();
+			add(road, List.of(), List.of());
+			Road other = add(road(20, 102, 0, 100), List.of(road), List.of(road));
+			RouteContext.createRoute();
+			var stops = new ArrayList<>(List.of(1, 2, 3));
+			addBusZones(stops);
+			var times = new ArrayList<>(List.of(0, 20, 40));
+			ElectricBus bus = new ElectricBus(7, stops, times, 8);
+			var paths = new ArrayList<>(List.of(List.of(road, other, road), List.of(road, other)));
+			bus.updateSchedule(new OneBusSchedule(7, stops, times, new ArrayList<>(List.of(road, road, other)), paths));
+			bus.initializePlan(1, road.getID(), 0);
+			bus.reachDest();
+			assertFalse(bus.isNonDrivingBusActivity());
+			ContextCreator.initTick--;
+			assertTrue(bus.enterNetwork(road));
+			assertEquals(0, bus.getCurrentStop());
+			assertEquals(paths.get(0), bus.getRoadPath());
+			for (Road leg : List.of(road, other)) {
+				bus.removeFromCurrentLane();
+				leg.teleportVehicle(bus, leg.firstLane(), 0);
+				assertTrue(bus.changeRoad());
+				assertTrue(bus.changeRoad());
+			}
+			assertEquals(1, bus.getCurrentStop());
+			assertSame(road, bus.getRoad());
+			assertEquals(road.getLength(), bus.getDistanceToNextJunction(), EPS);
+			assertEquals(paths.get(1), bus.getRoadPath());
+		}
+
+		private ElectricTaxi taxi() {
+			var zone = new Zone(1, 5, 0);
+			zone.addFutureSupply();
+			ContextCreator.getZoneContext().put(1, zone);
+			var taxi = new ElectricTaxi(5);
+			ContextCreator.getVehicleContext().registerTaxi(taxi);
+			taxi.initializePlan(1, road.getID(), 0);
+			return taxi;
+		}
+
+		// The current road is B. D -> A is the only way back to B's entrance.
+		private record Branch(ElectricTaxi taxi, Road exit, Road upstream, Road terminal) {}
+
+		private Branch deadEndBranch() {
+			lane.getDownStreamLanes().clear();
+			add(road, List.of(), List.of());
+			Road exit = add(road(20, 102, 0, 100), List.of(road), List.of());
+			Road upstream = add(road(30, 204, 0, 100), List.of(exit), List.of(road));
+			Road first = add(road(40, 102, 2, 100), List.of(road), List.of());
+			Road terminal = add(road(50, 204, 2, 100), List.of(first), List.of());
+			RouteContext.createRoute();
+			assertTrue(road.canBeOrigin());
+			assertFalse(first.canBeOrigin());
+			assertFalse(terminal.canBeOrigin());
+			ElectricTaxi taxi = taxi();
+			road.teleportVehicle(taxi, lane, 0);
+			taxi.removeFromCurrentLane();
+			taxi.removeFromCurrentRoad();
+			first.teleportVehicle(taxi, first.firstLane(), 0);
+			ContextCreator.initTick -= 7;
+			taxi.removeFromCurrentLane();
+			taxi.removeFromCurrentRoad();
+			terminal.teleportVehicle(taxi, terminal.firstLane(), 0);
+			ContextCreator.initTick -= 11;
+			taxi.setDestRoad(terminal);
+			taxi.reachDestButNotLeave();
+			taxi.becomeAvailableForExternalControl(ContextCreator.getZoneContext().get(1));
+			assertFalse(taxi.isOnRoad());
+			assertNull(terminal.firstLane().firstVehicle());
+			assertTrue(taxi.needsDeadEndReturn());
+			assertEquals(18, taxi.getDeparturableExcursionTicks());
+			return new Branch(taxi, exit, upstream, terminal);
+		}
+
+		@ParameterizedTest
+		@ValueSource(booleans = {true, false})
+		void deadEndReturnSkipsTheCompletedRoadAndExcludesIdleTime(boolean parked) {
+			Branch branch = deadEndBranch();
+			ElectricTaxi taxi = branch.taxi();
+			if (parked) taxi.getParked(ContextCreator.getZoneContext().get(1));
+			ContextCreator.initTick -= 50;
+			taxi.servePassenger(List.of(new Request(1, 1, branch.exit().getID(), road.getID(), 1)));
+			assertSame(branch.exit(), taxi.getRecoveryRoad());
+			assertEquals(18, taxi.getRecoveryReadyTick() - ContextCreator.getCurrentTick());
+			assertFalse(taxi.enterNetwork(road));
+			assertFalse(taxi.enterNetwork(branch.exit()));
+			ContextCreator.initTick -= 18;
+			assertTrue(taxi.enterNetwork(branch.exit()));
+			assertEquals(1, taxi.getPickupRequests());
+			assertFalse(taxi.needsDeadEndReturn());
+			assertFalse(taxi.hasPendingRecovery());
+			assertSame(branch.exit(), taxi.getRoad());
+		}
+
+		@Test
+		void taxiQueryReportsTheDeadEndDelayOnlyUntilReentry() {
+			road.setOrigID("B");
+			Branch branch = deadEndBranch();
+			ElectricTaxi taxi = branch.taxi();
+			String ids = "[" + taxi.getID() + "]";
+			JsonObject idle = message(false, "taxi", ids).getAsJsonArray("data").get(0).getAsJsonObject();
+			assertEquals("B", idle.get("lastDeparturableRoadId").getAsString());
+			assertEquals(18 * GlobalVariables.SIMULATION_STEP_SIZE, idle.get("deadEndRecoverySeconds").getAsDouble(), EPS);
+			assertFalse(idle.has("returnJunctionRoadId"));
+			assertFalse(idle.has("returnWaitSeconds"));
+			taxi.servePassenger(List.of(new Request(1, 1, branch.exit().getID(), road.getID(), 1)));
+			ContextCreator.initTick -= 18;
+			JsonObject ready = message(false, "taxi", ids).getAsJsonArray("data").get(0).getAsJsonObject();
+			assertEquals("B", ready.get("lastDeparturableRoadId").getAsString());
+			assertEquals(0, ready.get("deadEndRecoverySeconds").getAsDouble(), EPS);
+			assertTrue(taxi.enterNetwork(branch.exit()));
+			JsonObject active = message(false, "taxi", ids).getAsJsonArray("data").get(0).getAsJsonObject();
+			assertFalse(active.has("lastDeparturableRoadId"));
+			assertFalse(active.has("deadEndRecoverySeconds"));
+			for (JsonObject row : List.of(idle, ready, active)) {
+				assertFalse(row.has("pickupAtRoadEntry"));
+				assertFalse(row.has("canContinueFromArrival"));
+			}
+			assertEquals("roadEntry", ContextCreator.getCapabilities().get("taxiPickupLocation"));
+		}
+
+		@Test
+		void pickupOnTheReturnRoadRequiresDrivingToItsUpstreamRoadFirst() {
+			Branch branch = deadEndBranch();
+			ElectricTaxi taxi = branch.taxi();
+			taxi.servePassenger(List.of(new Request(1, 1, road.getID(), branch.exit().getID(), 1)));
+			List<Road> loop = List.of(branch.exit(), branch.upstream(), road);
+			assertEquals(loop, taxi.getRecoveryPath());
+			ContextCreator.initTick -= 18;
+			assertTrue(taxi.enterNetwork(branch.exit()));
+			assertEquals(loop, taxi.getRoadPath());
+			for (Road leg : List.of(branch.exit(), branch.upstream())) {
+				assertEquals(0, taxi.getPickupRequests());
+				taxi.removeFromCurrentLane();
+				leg.teleportVehicle(taxi, leg.firstLane(), 0);
+				assertTrue(taxi.changeRoad());
+				assertTrue(taxi.changeRoad());
+			}
+			assertSame(road, taxi.getRoad());
+			assertEquals(1, taxi.getPickupRequests());
+			assertEquals(road.getLength(), taxi.getDistanceToNextJunction(), EPS);
+		}
+
+		@Test
+		void arrivalAtTheReturnJunctionConsumesTheDelayOnlyOnce() {
+			Branch branch = deadEndBranch();
+			ElectricTaxi taxi = branch.taxi();
+			taxi.relocation(1, road.getID());
+			assertFalse(taxi.processDeadEndReturn(road));
+			ContextCreator.initTick -= 18;
+			assertFalse(taxi.enterNetwork(road));
+			boolean control = GlobalVariables.REPOSITIONING_CONTROLLED_BY_CONTROL_APIS;
+			try {
+				GlobalVariables.REPOSITIONING_CONTROLLED_BY_CONTROL_APIS = true;
+				GlobalVariables.CHARGING_CONTROLLED_BY_CONTROL_APIS = true;
+				assertTrue(taxi.processDeadEndReturn(road));
+			} finally {
+				GlobalVariables.REPOSITIONING_CONTROLLED_BY_CONTROL_APIS = control;
+			}
+			assertFalse(taxi.isOnRoad());
+			assertEquals(road.getEndCoord(), taxi.getCurrentCoord());
+			assertFalse(taxi.hasPendingRecovery());
+			assertEquals(0, taxi.getDeparturableExcursionTicks());
+			taxi.servePassenger(List.of(new Request(1, 1, road.getID(), branch.exit().getID(), 1)));
+			assertEquals(ContextCreator.getCurrentTick(), taxi.getRecoveryReadyTick());
+			assertEquals(0.0, taxi.getReturnWaitSeconds(), EPS);
+			assertSame(branch.exit(), taxi.getRecoveryRoad());
+			assertEquals(List.of(branch.exit(), branch.upstream(), road), taxi.getRecoveryPath());
+		}
+
+		@Test
+		void unreachablePickupReleasesTaxiWithoutBoardingOrRepeatingReturnDelay() {
+			Branch branch = deadEndBranch();
+			ElectricTaxi taxi = branch.taxi();
+			Request failed = new Request(1, 1, road.getID(), branch.exit().getID(), 1);
+			assertTrue(taxi.canServe(failed, true));
+			lane.getUpStreamLanes().clear();
+			assertFalse(taxi.canServe(failed, true));
+			// A previously queued pickup can also become impossible after matching.
+			ContextCreator.getVehicleContext().removeAvailableTaxi(taxi, 1);
+			taxi.servePassenger(List.of(failed));
+			ContextCreator.initTick -= 18;
+			assertTrue(taxi.processDeadEndReturn(road));
+			assertEquals(0, taxi.getPickupRequests());
+			assertEquals(0, taxi.getPassNum());
+			assertFalse(taxi.hasPassengerAssignments());
+			assertNull(ContextCreator.getVehicleContext().getPickupTaxiForRequest(failed.getID()));
+			assertEquals(0, ContextCreator.getZoneContext().get(1).getFutureSupply());
+			assertEquals(1, ContextCreator.getVehicleContext().getAvailableTaxiZone(taxi.getID()));
+			assertFalse(ContextCreator.getRoadContext().hasEnteringVehicleRegistration(taxi));
+			assertEquals(0, taxi.getReturnWaitSeconds(), EPS);
+			RouteContext.updateTopology(() -> lane.addUpStreamLane(branch.upstream().firstLane().getID()));
+			road.addVehicleToDepartureMap();
+			assertNull(road.departureVehicleQueueHead());
+			taxi.servePassenger(List.of(new Request(1, 1, branch.exit().getID(), road.getID(), 1)));
+			assertEquals(0, taxi.getReturnWaitSeconds(), EPS);
+			assertSame(branch.exit(), taxi.getRecoveryRoad());
+			ContextCreator.initTick--;
+			assertTrue(taxi.enterNetwork(branch.exit()));
+			assertEquals(1, taxi.getPickupRequests());
+		}
+
+		@Test
+		void taxiPickupRequiresBothDirectionsButDropoffCanBeTerminal() {
+			Branch branch = deadEndBranch();
+			Zone zone = ContextCreator.getZoneContext().get(1);
+			zone.setClosestRoad(road.getID(), false);
+			zone.addNeighboringLink(road.getID(), false);
+			zone.setClosestRoad(branch.terminal().getID(), true);
+			zone.addNeighboringLink(branch.terminal().getID(), true);
+			road.setCanBeDest(false);
+			assertTrue(road.canBeTripOrigin());
+			assertFalse(road.canBeTaxiPickup());
+			assertFalse(zone.newTaxiRequest(zone, 1, true).hasTaxiEndpoints());
+			assertEquals(road.getID(), zone.sampleRoad(false));
+			zone.addNeighboringLink(branch.exit().getID(), false);
+			for (boolean shared : List.of(true, false)) {
+				Request p = zone.newTaxiRequest(zone, 1, shared);
+				assertTrue(p.hasTaxiEndpoints());
+				assertEquals(branch.exit().getID(), p.getOriginRoad());
+				assertEquals(branch.terminal().getID(), p.getDestRoad());
+			}
+		}
+
+		@Test
+		void automaticDispatchSkipsAnUnreachablePartyWithoutConsumingTheTaxi() {
+			Branch branch = deadEndBranch();
+			ElectricTaxi taxi = branch.taxi();
+			Zone zone = ContextCreator.getZoneContext().get(1);
+			lane.getUpStreamLanes().clear();
+			Request failed = new Request(1, 1, road.getID(), branch.exit().getID(), 2);
+			Request valid = new Request(1, 1, branch.exit().getID(), branch.upstream().getID(), 1);
+			zone.setNRequestForTaxi(2);
+			ContextCreator.getVehicleContext().registerPendingTaxiRequest(failed, 1, "queue");
+			assertFalse(zone.assignTaxi(taxi, List.of(failed)));
+			assertNull(ContextCreator.getVehicleContext().getPendingTaxiRequest(failed.getID()));
+			assertEquals(1, zone.getTaxiRequestNum());
+			assertEquals(1, zone.getFutureSupply());
+			assertEquals(0, taxi.getMatchedRequests());
+			assertEquals(1, ContextCreator.getVehicleContext().getAvailableTaxiZone(taxi.getID()));
+			assertTrue(zone.assignTaxi(taxi, List.of(valid)));
+			assertEquals(0, zone.getTaxiRequestNum());
+			assertEquals(1, taxi.getPassNum());
+			assertEquals(1, taxi.getMatchedRequests());
+			assertSame(valid, taxi.getToBoardRequests().peek());
+			assertSame(branch.exit(), taxi.getRecoveryRoad());
+		}
+
+		@Test
+		void requestLogDistinguishesFailedPickupsFromUnfinishedRequests(@TempDir Path directory) throws Exception {
+			Branch branch = deadEndBranch();
+			Zone zone = ContextCreator.getZoneContext().get(1);
+			Request failed = new Request(1, 1, road.getID(), branch.exit().getID(), 1);
+			Request waiting = new Request(1, 1, branch.exit().getID(), road.getID(), 1);
+			Request assigned = new Request(1, 1, branch.exit().getID(), branch.upstream().getID(), 2);
+			String previousPath = GlobalVariables.AGG_DEFAULT_PATH;
+			AggregatedLogger previous = ContextCreator.agg_logger;
+			try {
+				GlobalVariables.AGG_DEFAULT_PATH = directory.toString();
+				ContextCreator.agg_logger = new AggregatedLogger();
+				lane.getUpStreamLanes().clear();
+				zone.setNRequestForTaxi(2);
+				assertFalse(zone.assignTaxi(branch.taxi(), List.of(failed)));
+				assertTrue(zone.assignTaxi(branch.taxi(), List.of(assigned)));
+				zone.insertTaxiPass(waiting);
+				ContextCreator.agg_logger.recordUnfinishedTrips();
+			} finally {
+				if (ContextCreator.agg_logger != previous) ContextCreator.agg_logger.close();
+				GlobalVariables.AGG_DEFAULT_PATH = previousPath;
+				ContextCreator.agg_logger = previous;
+			}
+			try (var paths = Files.walk(directory)) {
+				Path csv = paths.filter(p -> p.getFileName().toString().startsWith("RequestLog-")).findFirst().orElseThrow();
+				var rows = Files.readAllLines(csv);
+				assertTrue(rows.get(0).endsWith(",vehID,vehType,status"));
+				assertEquals(4, rows.size());
+				var status = new HashMap<Integer, String>();
+				for (String row : rows.subList(1, rows.size())) {
+					String[] fields = row.split(",");
+					assertEquals(12, fields.length);
+					assertEquals("-1", fields[8]);
+					status.put(Integer.valueOf(fields[1]), fields[11]);
+				}
+				assertEquals("not servable", status.get(failed.getID()));
+				assertEquals("ongoing", status.get(assigned.getID()));
+				assertEquals("waiting", status.get(waiting.getID()));
+			}
+		}
+
+		private Road passengerRoute() {
+			lane.getDownStreamLanes().clear();
+			add(road, List.of(), List.of());
+			Road next = add(road(20, 102, 0, 100), List.of(road), List.of(road));
+			RouteContext.createRoute();
+			return next;
+		}
+
+		@ParameterizedTest
+		@ValueSource(ints = {5, 100})
+		void pickupOccursOnConnectorExitAndKeepsTheWholeRoadAhead(int length) {
+			lane.getDownStreamLanes().clear();
+			add(road, List.of(), List.of());
+			Road pickup = add(road(20, 102, 0, length), List.of(road), List.of());
+			Road destination = add(road(30, 104 + length, 0, 100), List.of(pickup), List.of(road));
+			RouteContext.createRoute();
+			ElectricTaxi taxi = taxi();
+			road.teleportVehicle(taxi, lane, 0);
+			taxi.servePassenger(List.of(new Request(1, 1, pickup.getID(), destination.getID(), 1)));
+			assertEquals(0, taxi.getDistToTravel(), EPS);
+			assertEquals(pickup.getStartCoord(), taxi.getDestCoord());
+			assertEquals(Vehicle.RoadTransitionOutcome.ROAD_CHANGED, taxi.changeRoadWithOutcome());
+			assertTrue(taxi.isOnConnector());
+			assertEquals(0, taxi.getPickupRequests());
+			int trips = taxi.getNumTrips();
+			assertEquals(Vehicle.RoadTransitionOutcome.ROAD_CHANGED, taxi.changeRoadWithOutcome());
+			assertSame(pickup, taxi.getRoad());
+			assertTrue(taxi.isOnLane());
+			assertEquals(length, taxi.getDistanceToNextJunction(), EPS);
+			assertEquals(1, taxi.getPickupRequests());
+			assertEquals(Vehicle.OCCUPIED_TRIP, taxi.getState());
+			assertEquals(trips + 1, taxi.getNumTrips());
+			assertEquals(0, taxi.getAccummulatedDistance(), EPS);
+			assertEquals(length + destination.getLength(), taxi.getDistToTravel(), EPS);
+			assertEquals(destination.getEndCoord(), taxi.getDestCoord());
+			assertSame(destination, taxi.getNextRoad());
+			assertFalse(taxi.hasPendingRecovery());
+			assertFalse(ContextCreator.getRoadContext().hasEnteringVehicleRegistration(taxi));
+		}
+
+		@ParameterizedTest
+		@ValueSource(booleans = {true, false})
+		void sameRoadPickupBoardsAtEntryAndDropsOffAtTheFarEnd(boolean queued) {
+			Road next = passengerRoute();
+			ElectricTaxi taxi = taxi();
+			taxi.servePassenger(List.of(new Request(1, 1, road.getID(), road.getID(), 1)));
+			ContextCreator.initTick--;
+			assertTrue(taxi.enterNetwork(road));
+			assertEquals(1, taxi.getPickupRequests());
+			assertEquals(0, taxi.getDropoffRequests());
+			assertEquals(road.getLength() - taxi.length(), taxi.getDistanceToNextJunction(), EPS);
+			Request second = new Request(1, 1, next.getID(), road.getID(), 1);
+			if (queued) taxi.queuePassengerAfterCurrentTrip(second);
+			taxi.removeFromCurrentLane();
+			road.teleportVehicle(taxi, lane, 0);
+			boolean dispatch = GlobalVariables.DISPATCHING_CONTROLLED_BY_CONTROL_APIS;
+			try {
+				GlobalVariables.DISPATCHING_CONTROLLED_BY_CONTROL_APIS = true;
+				GlobalVariables.CHARGING_CONTROLLED_BY_CONTROL_APIS = true;
+				assertEquals(Vehicle.RoadTransitionOutcome.ARRIVED, taxi.changeRoadWithOutcome());
+				if (!queued) {
+					assertTrue(taxi.isDormantOnRoad());
+					assertTrue(taxi.canContinueFromArrival());
+					taxi.servePassenger(List.of(second));
+				}
+			} finally {
+				GlobalVariables.DISPATCHING_CONTROLLED_BY_CONTROL_APIS = dispatch;
+			}
+			assertEquals(1, taxi.getDropoffRequests());
+			assertEquals(Vehicle.PICKUP_TRIP, taxi.getState());
+			assertSame(road, taxi.getRoad());
+			assertFalse(taxi.hasPendingRecovery());
+			assertSame(next, taxi.getNextRoad());
+			assertEquals(Vehicle.RoadTransitionOutcome.ROAD_CHANGED, taxi.changeRoadWithOutcome());
+		}
+
+		@Test
+		void pickupBehindTheTaxiRequiresReturningToTheEntrance() {
+			Road next = passengerRoute();
+			ElectricTaxi taxi = taxi();
+			road.teleportVehicle(taxi, lane, 0);
+			taxi.servePassenger(List.of(new Request(1, 1, road.getID(), next.getID(), 1)));
+			assertEquals(0, taxi.getPickupRequests());
+			assertEquals(List.of(road, next, road), taxi.getRoadPath());
+			assertEquals(next.getLength(), taxi.getDistToTravel(), EPS);
+		}
+
+		@ParameterizedTest
+		@ValueSource(ints = {0, 1, 2})
+		void rerouteUsesOnlyReachableExitsWhenTwoLaneChangesWillNotFit(int room) {
+			lane.getDownStreamLanes().clear();
+			Lane middle = addLane(road, 102, 0, 3.5, 100);
+			Lane far = addLane(road, 103, 0, 7, 100);
+			middle.getDownStreamLanes().clear();
+			far.getDownStreamLanes().clear();
+			add(road, List.of(), List.of());
+			Road slow = road(20, 102, 0, 100);
+			Road fast = road(30, 102, 0, 100);
+			Road direct = road(40, 102, 0, 100);
+			slow.setSpeedLimit(2);
+			fast.setSpeedLimit(10);
+			direct.setSpeedLimit(30);
+			for (Road exit : List.of(slow, fast, direct)) add(exit, List.of(road), List.of());
+			Road destination = add(road(50, 204, 0, 100), List.of(slow, fast, direct), List.of(road));
+			lane.getDownStreamLanes().clear();
+			lane.addDownStreamLane(slow.firstLane().getID());
+			lane.addDownStreamLane(fast.firstLane().getID());
+			middle.addDownStreamLane(slow.firstLane().getID());
+			far.addDownStreamLane(direct.firstLane().getID());
+			ContextCreator.getRoadContext().rebuildConnectorTopology();
+			RouteContext.createRoute();
+
+			Vehicle car = new Vehicle(Vehicle.GV, 0, 5);
+			double remaining = room * car.laneChangeRoom() + 1;
+			road.teleportVehicle(car, lane, remaining);
+			car.setDestRoad(destination);
+			car.rerouteAndSetNextRoad();
+			Road expected = room < 2 ? fast : direct;
+			assertEquals(List.of(road, expected, destination), car.getRoadPath());
+			assertSame(expected.firstLane(), car.getNextLane());
+			assertEquals(room < 2, car.isInCorrectLane());
+			assertSame(lane, car.getLane());
+			assertEquals(remaining + 200, car.getDistToTravel(), EPS);
+		}
+
+		@Test
+		void explicitDepartureAfterArrivalStillQueuesANewTraversal() {
+			passengerRoute();
+			Vehicle car = new Vehicle(Vehicle.GV, 0, 5);
+			road.teleportVehicle(car, lane, 0);
+			car.reachDestButNotLeave();
+			car.departure(road);
+			assertFalse(car.isOnRoad());
+			assertTrue(car.hasPendingRecovery());
+			assertTrue(ContextCreator.getRoadContext().isEnteringVehicleRegistered(road, car));
 		}
 
 		// The nearest road starts beside the requested one, but it leads elsewhere.
@@ -3473,7 +4076,8 @@ class VehiclePositionTest {
 				.add(new Request(1, 1, road.getID(), road.getID(), 1));
 		zone.addFutureSupply(); // as when the request was matched
 		ContextCreator.getVehicleContext().registerTaxi(taxi);
-		if (onRoad) assertTrue(taxi.enterNetwork(road, lane));
+		// The interrupted taxi has not yet entered its pickup road.
+		if (onRoad) road.teleportVehicle(taxi, lane, 50);
 
 		var reply = message(true, "goCharging", "[{\"vehicleId\":" + taxi.getID() + ",\"isPrivate\":false,\"chargingStationId\":-1}]");
 		assertEquals("ok", reply.getAsJsonArray("data").get(0).getAsJsonObject().get("status").getAsString());
@@ -3484,11 +4088,9 @@ class VehiclePositionTest {
 		assertEquals(state, taxi.getState());
 		ContextCreator.initTick -= 1000;
 		assertTrue(taxi.enterNetwork(road));
+		if (state == Vehicle.PICKUP_TRIP) assertEquals(1, zone.taxiPickedUpRequest);
+		assertEquals(Vehicle.OCCUPIED_TRIP, taxi.getState());
 		taxi.reachDest();
-		if (state == Vehicle.PICKUP_TRIP) {
-			assertEquals(1, zone.taxiPickedUpRequest);
-			taxi.reachDest();
-		}
 		assertEquals(1, zone.taxiServedRequest);
 		assertFalse(taxi.hasPassengerAssignments());
 		assertEquals(0, zone.getFutureSupply());

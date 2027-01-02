@@ -136,6 +136,18 @@ accepts the new pose. A matched record includes `segmentInferred: true`,
 
 ### Vehicle query field changes
 
+The \`capabilities\` response reports \`taxiPickupLocation: "roadEntry"\` for
+simulators that board riders at the entrance of the pickup road.
+
+When a taxi needs to return from a dead end, its \`taxi\` record includes
+\`lastDeparturableRoadId\` and \`deadEndRecoverySeconds\`. The first identifies the
+road whose downstream end is the origin of the next route. The second gives
+the remaining physical return time, excluding idle time and delays entering
+traffic. For a trip down B ? C with C a dead end, the road ID is B and only
+the time spent traversing C counts toward the return delay. Both keys are
+absent during normal operation. A delay of zero with a road ID means the
+taxi can route from that junction without further return travel.
+
 - Replace `recoveryReadyTick`, `recoveryWaitSeconds` and `earliestEntryTick` with
   `entryWaitSeconds` in vehicle state, availability, pickup and vehicle-specific route queries.
   This is the remaining planned or recovery delay in seconds. `recoveryRoadId` appears during recovery.
@@ -204,6 +216,19 @@ bound on the segment variance used for `travelTimeP90`. Route P90 combines
 segment variances assuming independence. Correlated delays and future
 congestion can reduce coverage. These adjustments leave individual road
 queries, connector travel times and routing weights unchanged.
+
+### Taxi pickup eligibility
+
+Zone demand and `addTaxiRequests` select pickup roads that allow both arrivals
+and departures. `addTaxiReqBwRoads` preserves the specified endpoints and rejects
+an invalid pickup. A reachable dead end remains a valid drop-off.
+
+Check each response record. If generation or `dispatchTaxi` returns
+`status="error"` with `action="notServable"`, the request ID is terminal.
+A failed approach to a pickup can also end a previously assigned request.
+The journal reports `notServable` and the [request log](input-output.md#aggregate-reports)
+records `not servable`. The party is removed, so do not retry its ID.
+Ordinary capacity errors leave a pending request available for another taxi.
 
 ### Passenger waiting time
 

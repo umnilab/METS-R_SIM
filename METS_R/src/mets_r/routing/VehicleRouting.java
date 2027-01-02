@@ -41,8 +41,8 @@ public class VehicleRouting {
 
 	private final Graph<Node, RoadEdge<Node>> network;
 
-	// Guarded by SHARED_GRAPH_LOCK. Weight-only edits do not affect access masks.
-	private static long topologyVersion;
+	// Writers hold SHARED_GRAPH_LOCK. Road queues also read the version outside that lock.
+	private static volatile long topologyVersion;
 	private final Object deterministicRouteCacheLock = new Object();
 	private volatile DeterministicRouteCache deterministicRouteCache =
 			new DeterministicRouteCache(Long.MIN_VALUE, Long.MIN_VALUE);
@@ -276,6 +276,12 @@ public class VehicleRouting {
 		}
 	}
 
+	/** Reuse the topology index across weight changes. Lane restrictions require the filtered router. */
+	boolean hasKnownPath(Node source, Node target) {
+		return indexedRoutingEnabled && !LaneAccessControl.hasRestrictions()
+				&& withSharedGraphReadLock(() -> routingIndex().hasPathViaPivot(source, target));
+	}
+
 	List<RoadEdge<Node>> deterministicPathEdges(Node currNode, Node destNode, int category,
 			Road origin, boolean allowRestrictedOriginExit) {
 		var hidden = hiddenEdges(category, origin, allowRestrictedOriginExit);
@@ -383,6 +389,10 @@ public class VehicleRouting {
 	private static boolean sameWeight(double currentWeight, double requestedWeight) {
 		return Double.doubleToLongBits(currentWeight)
 				== Double.doubleToLongBits(requestedWeight);
+	}
+
+	static long getTopologyVersion() {
+		return topologyVersion;
 	}
 
 	static long getSharedGraphVersion() {

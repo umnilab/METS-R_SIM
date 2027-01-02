@@ -533,6 +533,7 @@ public class ContextCreator {
 				GlobalVariables.ENABLE_METRICS_DISPLAY || GlobalVariables.ENABLE_AGGREGATE_WRITE);
 		capabilities.put("schedulerProfiling", GlobalVariables.ENABLE_SCHEDULER_PROFILING);
 		capabilities.put("activeRoadStepping", GlobalVariables.ACTIVE_ROAD_STEPPING);
+		capabilities.put("taxiPickupLocation", "roadEntry");
 		capabilities.put("multiThreading", GlobalVariables.MULTI_THREADING);
 		capabilities.put("debugNetwork", GlobalVariables.DEBUG_NETWORK);
 		capabilities.put("inboundDebugLogging", logger.isDebugEnabled());

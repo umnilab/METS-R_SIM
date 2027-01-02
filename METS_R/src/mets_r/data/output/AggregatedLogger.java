@@ -16,6 +16,8 @@ import mets_r.ContextCreator;
 import mets_r.GlobalVariables;
 import mets_r.facility.Lane;
 import mets_r.facility.Road;
+import mets_r.facility.Zone;
+import mets_r.mobility.Request;
 import mets_r.mobility.ElectricBus;
 import mets_r.mobility.ElectricTaxi;
 import mets_r.mobility.ElectricVehicle;
@@ -122,7 +124,7 @@ public class AggregatedLogger {
 			FileWriter fw = new FileWriter(outpath + File.separatorChar + "RequestLog-" + timestamp + ".csv", false);
 			request_logger = new BufferedWriter(fw);
 			request_logger
-					.write("tick,requestID,originZone,destZone,numPeople,generationTime,matchedTime,pickupTime,arriveTime,vehID,vehType"); 
+					.write("tick,requestID,originZone,destZone,numPeople,generationTime,matchedTime,pickupTime,arriveTime,vehID,vehType,status");
 			request_logger.newLine();
 			request_logger.flush();
 		} catch (IOException e) {
@@ -184,6 +186,57 @@ public class AggregatedLogger {
 
 	}
 
+	// --- Passenger outcomes ---
+
+	public enum RequestStatus {
+		ARRIVED("arrived"), ONGOING("ongoing"), WAITING("waiting"), LEFT("left"), NOT_SERVABLE("not servable");
+
+		final String label;
+		RequestStatus(String label) { this.label = label; }
+	}
+
+	/** Write each terminal outcome once. Remaining live requests are recorded at shutdown. */
+	public static void recordRequest(Request request, int vehicleId, int vehicleType, RequestStatus status) {
+		AggregatedLogger logger = ContextCreator.agg_logger;
+		if (logger == null || logger.request_logger == null) return;
+		int arrival = status == RequestStatus.ARRIVED ? request.arriveTIme : -1;
+		int pickup = status == RequestStatus.ARRIVED || request.pickupTime != 0 ? request.pickupTime : -1;
+		try {
+			logger.request_logger.write(ContextCreator.getCurrentTick() + "," + request.getID() + ","
+					+ request.getOriginZone() + "," + request.getDestZone() + "," + request.getNumPeople()
+					+ "," + request.generationTime + "," + request.matchedTime + "," + pickup + "," + arrival
+					+ "," + vehicleId + "," + vehicleType + "," + status.label + "\r\n");
+		} catch (IOException e) {
+			ContextCreator.logger.error("Cannot log request " + request.getID(), e);
+		}
+	}
+
+	private void recordWaiting(Iterable<Request> requests, int vehicleType) {
+		for (Request r : requests) recordRequest(r, -1, vehicleType, RequestStatus.WAITING);
+	}
+
+	private void recordOngoing(Iterable<Request> requests, Vehicle vehicle) {
+		for (Request r : requests) recordRequest(r, vehicle.getID(), vehicle.getVehicleClass(), RequestStatus.ONGOING);
+	}
+
+	private void recordUnfinishedRequests() {
+		for (Zone zone : ContextCreator.getZoneContext().getAll()) {
+			recordWaiting(zone.getTaxiRequestQueue(), Vehicle.ETAXI);
+			recordWaiting(zone.getToAddTaxiRequestQueue(), Vehicle.ETAXI);
+			for (var queue : zone.getSharableRequestForTaxi().values()) recordWaiting(queue, Vehicle.ETAXI);
+			recordWaiting(zone.getBusRequestQueue(), Vehicle.EBUS);
+			recordWaiting(zone.getToAddBusRequestQueue(), Vehicle.EBUS);
+		}
+		for (ElectricTaxi taxi : ContextCreator.getVehicleContext().getTaxis()) {
+			recordOngoing(taxi.getToBoardRequests(), taxi);
+			recordOngoing(taxi.getOnBoardRequests(), taxi);
+		}
+		for (ElectricBus bus : ContextCreator.getVehicleContext().getBuses()) {
+			for (var queue : bus.getToBoardRequests()) recordOngoing(queue, bus);
+			for (var queue : bus.getOnBoardRequests()) recordOngoing(queue, bus);
+		}
+	}
+
 	// --- Unfinished trips at shutdown ---
 
 	/**
@@ -197,6 +250,7 @@ public class AggregatedLogger {
 			return;
 		}
 
+		recordUnfinishedRequests();
 		int tick = ContextCreator.getCurrentTick();
 		List<Vehicle> vehicles = new ArrayList<Vehicle>();
 		vehicles.addAll(ContextCreator.getVehicleContext().getTaxis());

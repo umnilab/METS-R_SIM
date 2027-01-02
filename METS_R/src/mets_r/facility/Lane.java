@@ -298,6 +298,7 @@ public class Lane {
 
 	public void setLength(double length) {
 		this.length = length;
+		ARC_GEOMETRY_EPOCH.incrementAndGet();
 	}
 
 	public double getLength() {

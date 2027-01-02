@@ -333,6 +333,11 @@ public class BusSchedule {
 
 	// --- Run scheduling and dispatch ---
 
+	/** Copy the designated roads and paths for an initial bus or a queued departure. */
+	public OneBusSchedule createRun(int rID, ArrayList<Integer> departTime) {
+		return new OneBusSchedule(rID, toVisitZones.get(rID), departTime, toVisitRoads.get(rID), scheduledPaths.get(rID));
+	}
+
 	public boolean insertBusRun(int rID, ArrayList<Integer> departTime) {
 		if(!routeIDs.contains(rID)) {
 			return false;
@@ -343,14 +348,7 @@ public class BusSchedule {
 					new PriorityBlockingQueue<OneBusSchedule>(11, new The_Comparator()));
 		}
 		
-		if(!scheduledPaths.containsKey(rID)) {
-			OneBusSchedule obs = new OneBusSchedule(rID, toVisitZones.get(rID), departTime, toVisitRoads.get(rID));
-			pendingSchedules.get(startZone).add(obs);
-		}
-		else {
-			OneBusSchedule obs = new OneBusSchedule(rID, toVisitZones.get(rID), departTime, toVisitRoads.get(rID), scheduledPaths.get(rID));
-			pendingSchedules.get(startZone).add(obs);
-		}
+		pendingSchedules.get(startZone).add(createRun(rID, departTime));
 		return true;
 	}
 

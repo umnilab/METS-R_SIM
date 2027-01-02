@@ -4,7 +4,11 @@ import java.util.LinkedList;
 import java.util.Queue;
 
 import mets_r.ContextCreator;
+import mets_r.data.output.AggregatedLogger;
+import mets_r.data.output.AggregatedLogger.RequestStatus;
 import mets_r.GlobalVariables;
+import mets_r.communication.SimulationEventJournal;
+import mets_r.facility.Road;
 
 /** Represents one party traveling together through one or more activities. */
 public class Request {
@@ -78,6 +82,18 @@ public class Request {
 
 	public int getDestRoad(){
 		return this.destRoad;
+	}
+
+	public boolean hasTaxiEndpoints() {
+		Road pickup = ContextCreator.getRoadContext().get(originRoad);
+		Road dropoff = ContextCreator.getRoadContext().get(destRoad);
+		return pickup != null && pickup.canBeTaxiPickup() && dropoff != null && dropoff.canBeTripDestination();
+	}
+
+	/** The caller has removed this party from its pending or assigned queue. */
+	public void markNotServable(int taxiId) {
+		SimulationEventJournal.record("notServable", taxiId, this, getOriginZone());
+		AggregatedLogger.recordRequest(this, taxiId, Vehicle.ETAXI, RequestStatus.NOT_SERVABLE);
 	}
 
 	// --- Waiting time and abandonment ---

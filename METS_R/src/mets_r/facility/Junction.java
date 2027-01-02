@@ -3,6 +3,7 @@ package mets_r.facility;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
 import org.locationtech.jts.geom.Coordinate;
 
 import mets_r.ContextCreator;
@@ -32,6 +33,14 @@ public class Junction {
 	// Minimum stationary time in ticks before entry, indexed by incoming and outgoing road ID.
 	private Map<Integer, Map<Integer, Integer>> mandatoryStopDelay;
 	private Map<Integer, Map<Integer, Signal>> signals;
+
+	// Rebinding a signal or editing a stop requirement changes the movement.
+	// Ordinary phase changes leave the same live Signal in place.
+	private static final AtomicLong STOP_CONTROL_EPOCH = new AtomicLong();
+
+	public static long getStopControlEpoch() {
+		return STOP_CONTROL_EPOCH.get();
+	}
 
 	// --- Identity, location and control type ---
 
@@ -68,6 +77,7 @@ public class Junction {
 
 	public void setControlType(int control) {
 		this.controlType = control;
+		STOP_CONTROL_EPOCH.incrementAndGet();
 	}
 
 	// --- Approaching and departing roads ---
@@ -138,6 +148,7 @@ public class Junction {
 			downstreamDelays.put(downStreamRoadID, normalizedDelay);
 			this.mandatoryStopDelay.put(upStreamRoadID, downstreamDelays);
 		}
+		STOP_CONTROL_EPOCH.incrementAndGet();
 	}
 
 	// --- Signals by road pair ---
@@ -162,5 +173,6 @@ public class Junction {
 			tmpSignal.put(downStreamRoadID, signal);
 			this.signals.put(upStreamRoadID, tmpSignal);
 		}
+		STOP_CONTROL_EPOCH.incrementAndGet();
 	}
 }

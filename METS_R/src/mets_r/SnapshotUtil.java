@@ -1114,6 +1114,10 @@ public class SnapshotUtil {
 		m.put("lastDeparturableRoadID", v.getLastDeparturableRoad());
 		m.put("recoveryRoadID", v.hasPendingRecovery() ? v.getRecoveryRoad().getID() : -1);
 		m.put("recoveryReadyTick", v.getRecoveryReadyTick());
+		if (v.hasDeadEndCheckpoint()) {
+			m.put("deadEndReturn", true);
+			m.put("recoveryPath", v.getRecoveryPath().stream().map(Road::getID).toList());
+		}
 		if (v.isWaitingForLaneAccess()) m.put("waitingForLaneAccess", true);
 		m.put("lastDeparturableRoadExitTick", v.getLastDeparturableRoadExitTick());
 		m.put("departurableExcursionTicks", v.getAccumulatedDeparturableExcursionTicks());
@@ -1618,6 +1622,15 @@ public class SnapshotUtil {
 				snapshot.containsKey("lastDeparturableRoadExitTick") ? toInt(snapshot.get("lastDeparturableRoadExitTick")) : -1,
 				snapshot.containsKey("departurableExcursionTicks") ? toInt(snapshot.get("departurableExcursionTicks")) : 0,
 				snapshot.containsKey("departurableExcursionStartTick") ? toInt(snapshot.get("departurableExcursionStartTick")) : -1);
+		ArrayList<Road> recoveryPath = new ArrayList<>();
+		if (snapshot.get("recoveryPath") instanceof List<?> path) {
+			for (int id : toIntList(path)) {
+				Road road = ContextCreator.getRoadContext().get(id);
+				if (road == null) throw new IllegalStateException("Missing recovery path road " + id);
+				recoveryPath.add(road);
+			}
+		}
+		vehicle.restoreDeadEndReturn(Boolean.TRUE.equals(snapshot.get("deadEndReturn")), recoveryPath);
 	}
 
 	private static void restoreLaneChangeStates(

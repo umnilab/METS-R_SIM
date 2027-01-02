@@ -21,6 +21,7 @@ import mets_r.mobility.ElectricBus;
 import mets_r.mobility.ElectricTaxi;
 import mets_r.mobility.ElectricVehicle;
 import mets_r.mobility.Vehicle;
+import mets_r.routing.RouteContext;
 
 /**
  * A directed road segment with lane occupancy, departure queues and travel time estimates.
@@ -138,7 +139,7 @@ public class Road {
 	private double roundaboutSpeedCap = Double.POSITIVE_INFINITY;
 
 	// Lane access policy used to compute the queued departure times.
-	private long enteringAccessEpoch = Long.MIN_VALUE;
+	private long enteringConnectivityVersion = Long.MIN_VALUE;
 
 	// Completed traversals and published estimates
 	private volatile double travelTime;
@@ -339,6 +340,7 @@ public class Road {
 							continue;
 						}
 						if (tickcount >= departTime) {
+							if (v.processDeadEndReturn(this)) continue;
 							if (v.isNonDrivingBusActivity()) {
 								roadContext.removeVehicleFromEnteringQueues(v);
 								v.reachDest();
@@ -561,11 +563,11 @@ public class Road {
 		pending.clear();
 	}
 
-	/** Refresh only at a policy boundary, so denied vehicles cannot hide eligible departures. */
+	/** Wake blocked departures on lane access or topology changes, including previously unreachable trips. */
 	public synchronized void refreshAccessDepartureTimes() {
-		long epoch = LaneAccessControl.getEpoch();
-		if (enteringAccessEpoch == epoch) return;
-		enteringAccessEpoch = epoch;
+		long version = RouteContext.getConnectivityVersion();
+		if (enteringConnectivityVersion == version) return;
+		enteringConnectivityVersion = version;
 		if (this.departureVehMap.isEmpty()) return;
 		ArrayList<Vehicle> queued = new ArrayList<Vehicle>();
 		for (ArrayList<Vehicle> group : this.departureVehMap.values()) queued.addAll(group);
@@ -1565,6 +1567,11 @@ public class Road {
 	public boolean canBeTripOrigin() {
 		return !(this instanceof ConnectorRoad) && this._canBeOrigin
 				&& this.hasUsableDepartureGeometry;
+	}
+
+	/** A taxi must be able to reach the entrance and start the passenger leg there. */
+	public boolean canBeTaxiPickup() {
+		return canBeTripOrigin() && canBeTripDestination();
 	}
 
 	/** A physical road that can host the end of a vehicle trip. */

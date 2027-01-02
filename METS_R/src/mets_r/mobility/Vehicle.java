@@ -128,6 +128,12 @@ public class Vehicle {
 	// It belongs to the vehicle, independently of its activity/assignment.
 	private Road recoveryRoad_;
 	private int recoveryReadyTick = -1;
+	// Returning from a terminal branch places us at the END of the last usable
+	// road. The entry queue and the saved path start on its selected successor.
+	private boolean deadEndReturn_;
+	private List<Road> recoveryPath_ = List.of();
+	// Transient failed search. A restored simulation rechecks it against the loaded network.
+	private long blockedReturnVersion_ = Long.MIN_VALUE;
 	private int lastDeparturableRoadExitTick = -1;
 	private int departurableExcursionTicks = 0;
 	private int departurableExcursionStartTick = -1;
@@ -250,6 +256,7 @@ public class Vehicle {
 
 	// Last tick in which the driver decided to stop, or stay, at the end of the current road.
 	private int stopsAtLineTick_ = -1;
+	private transient StopLineTurn stopLineTurn;
 
 	// Deferred recovery requests
 	private int roadPatienceLastRecoveryTick = -1;
@@ -600,7 +607,7 @@ public class Vehicle {
 	 */
 	public Coordinate getDestCoord() {
 		if(destRoad_ != null)
-			return this.destRoad_.getEndCoord();
+			return endsAtRoadEntry() ? this.destRoad_.getStartCoord() : this.destRoad_.getEndCoord();
 		return this.getCurrentCoord();
 	}
 
@@ -664,10 +671,11 @@ public class Vehicle {
 		// A new assignment can replace the destination, never an outstanding return.
 		if (!this.isOnRoad() && !this.hasPendingRecovery()
 				&& this.lastDeparturableRoadExitTick >= 0
-				&& this.getDeparturableExcursionTicks() > 0
+				&& (this.deadEndReturn_ || this.getDeparturableExcursionTicks() > 0)
 				&& isDeparturableRoad(this.lastDeparturableRoad_)) {
 			this.scheduleRecovery(this.lastDeparturableRoad_);
 		}
+		if (!this.isOnRoad() && this.deadEndReturn_ && this.hasPendingRecovery()) planDeadEndDeparture();
 		Road departureRoad = this.isOnRoad()
 				? resolveOnRoadDepartureRoad(road)
 				: this.hasPendingRecovery() ? this.recoveryRoad_ : resolveQueuedDepartureRoad(road);
@@ -683,12 +691,9 @@ public class Vehicle {
 			departureRoad.addVehicleToPendingQueue(this);
 			return;
 		}
-		this.resetMissedLaneRecoveryState();
-		this.numTrips ++;
-		this.originRoad_ = departureRoad;
-		this.isReachDest = false;
+		beginTrip(departureRoad);
 		if(!this.isOnRoad()) { // If the vehicle not in the network, we add it to a pending list to the closest link
-			this.originCoord_ = departureRoad.getStartCoord();
+			this.originCoord_ = this.hasPendingRecovery() ? recoveryPosition() : departureRoad.getStartCoord();
 			if (this.hasPendingRecovery()) this.setCurrentCoord(this.originCoord_);
 			departureRoad.addVehicleToPendingQueue(this);
 		}
@@ -707,6 +712,37 @@ public class Vehicle {
 				this.rerouteAndSetNextRoad(); // refresh the CoordMap
 			}
 		}
+	}
+
+	private void beginTrip(Road origin) {
+		this.resetMissedLaneRecoveryState();
+		this.numTrips++;
+		this.originRoad_ = origin;
+		this.isReachDest = false;
+	}
+
+	/** Most trips finish at the far end of the destination road. */
+	protected boolean endsAtRoadEntry() { return false; }
+
+	/** A scheduled loop must leave the departure road before its entrance counts as an arrival. */
+	protected boolean startsWithScheduledLoop() { return false; }
+
+	/** Whether a new passenger leg can start here without another road entry. */
+	public boolean canContinueFromArrival() {
+		return this.isReachDest && this.onRoad && this.getLane() != null
+				&& (this.onLane || this.distance_ == 0.0) && !this.hasPendingRecovery()
+				&& this.road != null && !(this.road instanceof ConnectorRoad) && this.road.canBeOrigin();
+	}
+
+	/** Retain the current lane and road traversal across a passenger stop. */
+	protected synchronized void continueFromArrivalOrDepart() {
+		if (!canContinueFromArrival()) {
+			this.departure();
+			return;
+		}
+		beginTrip(this.road);
+		ContextCreator.getRoadContext().markRoadActive(this.road);
+		rerouteAndSetNextRoad(true);
 	}
 
 	public void departure(int roadID) {
@@ -731,6 +767,7 @@ public class Vehicle {
 
 	private synchronized void queueDepartureFromRoad(Road departureRoad) {
 		this.scheduleRecovery(departureRoad);
+		if (this.deadEndReturn_) planDeadEndDeparture();
 		departureRoad = this.recoveryRoad_;
 		this.clearShadowImpact();
 		this.removeFromCurrentLane();
@@ -765,7 +802,7 @@ public class Vehicle {
 		this.Nshadow = 0;
 		this.futureRoutingRoad = new ArrayList<Road>();
 		this.originRoad_ = departureRoad;
-		this.originCoord_ = departureRoad.getStartCoord();
+		this.originCoord_ = recoveryPosition();
 		this.setCurrentCoord(this.originCoord_);
 		this.setPreviousEpochCoord(this.originCoord_);
 		departureRoad.addVehicleToPendingQueue(this);
@@ -893,7 +930,9 @@ public class Vehicle {
 				return false;
 			}
 		}
-		return road.getControlType() == Road.COSIM || !lane.getDownStreamLanes().isEmpty();
+		// A terminal successor can be driven to its end even without an exit.
+		return road.getControlType() == Road.COSIM || !lane.getDownStreamLanes().isEmpty()
+				|| (this.deadEndReturn_ && !road.canBeOrigin() && road == this.recoveryRoad_ && road == this.destRoad_);
 	}
 
 	private Road departurableFallbackRoad() {
@@ -1002,6 +1041,7 @@ public class Vehicle {
 
 	private synchronized boolean enterNetwork(Road road, Lane lane, EntryMode mode) {
 		boolean allowCoSimEntry = mode == EntryMode.CONTROLLED;
+		if (waitingAtReturnJunction()) return false;
 		if (this.hasPendingRecovery() && (road != this.recoveryRoad_
 				|| ContextCreator.getCurrentTick() < this.getEarliestEntryTick())) return false;
 		// Sanity check
@@ -1169,6 +1209,12 @@ public class Vehicle {
 	    ContextCreator.getRoadContext().removeVehicleFromEnteringQueues(this);
 		// All ordinary admission checks passed. Commit recovery through the same
 		// lane/road insertion and route initialization used by any other departure.
+		if (this.deadEndReturn_) {
+			// If the new leg itself enters another dead end, start a fresh clock.
+			this.departurableExcursionTicks = 0;
+			this.departurableExcursionStartTick = -1;
+			this.lastDeparturableRoadExitTick = ContextCreator.getCurrentTick();
+		}
 		this.recoveryRoad_ = null;
 		this.recoveryReadyTick = -1;
 		this.waitingForLaneAccess = false;
@@ -1233,6 +1279,9 @@ public class Vehicle {
 	public int getEarliestEntryTick() {
 		int base = Math.max(this.deptime, this.recoveryReadyTick);
 		// Road.stepPart1 completes this bus activity without road admission.
+		if (waitingAtReturnJunction()) {
+			return this.blockedReturnVersion_ == RouteContext.getConnectivityVersion() ? Integer.MAX_VALUE : base;
+		}
 		if (this.isNonDrivingBusActivity()) return base;
 		if (this.onRoad || !mets_r.facility.LaneAccessControl.hasRestrictions()) return base;
 		Road entryRoad = this.hasPendingRecovery() ? this.recoveryRoad_ : this.originRoad_;
@@ -1256,10 +1305,13 @@ public class Vehicle {
 			cached = new AccessEntryCache(epoch, entryRoad, base, category, ready == from ? base : ready);
 			this.accessEntryCache = cached;
 		}
+		// A permanently closed first road must still get a chance to replan at the junction.
+		if (cached.tick == Integer.MAX_VALUE && this.deadEndReturn_ && endsAtRoadEntry()) return base;
 		return cached.tick;
 	}
 
 	public double getEntryWaitSeconds() {
+		if (this.needsDeadEndReturn() && !this.hasPendingRecovery()) return getReturnWaitSeconds();
 		if (!this.onRoad && getEarliestEntryTick() == Integer.MAX_VALUE) return Double.POSITIVE_INFINITY;
 		return this.onRoad ? 0.0 : Math.max(0.0,
 				(double) this.getEarliestEntryTick() - ContextCreator.getCurrentTick())
@@ -1287,6 +1339,8 @@ public class Vehicle {
 	// Off-road idle time does not count toward the return delay.
 
 	private void updateLastDeparturableRoad(Road road) {
+		this.deadEndReturn_ = this.lastDeparturableRoad_ != null
+				&& !(road instanceof ConnectorRoad) && !road.canBeOrigin();
 		if (isDeparturableRoad(road)) {
 			this.lastDeparturableRoad_ = road;
 			this.lastDeparturableRoadExitTick = -1;
@@ -1324,15 +1378,37 @@ public class Vehicle {
 				&& isDeparturableRoad(this.lastDeparturableRoad_)) {
 			this.scheduleRecovery(this.lastDeparturableRoad_);
 			this.originRoad_ = this.recoveryRoad_;
-			this.originCoord_ = this.recoveryRoad_.getStartCoord();
+			this.originCoord_ = recoveryPosition();
 			this.setCurrentCoord(this.originCoord_);
 			this.syncPreviousEpochCoord();
 		}
 	}
 
+	/** Test the same origin and turn constraints that a new pickup leg will use. */
+	protected boolean canReachPickup(Road pickup) {
+		if (needsDeadEndReturn()) {
+			if (pickup == this.lastDeparturableRoad_) {
+				return RouteContext.shortestReturnToEntry(pickup, getAccessCategory()) != null;
+			}
+			return RouteContext.canReach(this.lastDeparturableRoad_, pickup, getAccessCategory(), false);
+		}
+		Road origin = getRoutingOriginRoad();
+		if (origin == null) return false;
+		if (this.onRoad && this.getLane() != null && !(origin instanceof ConnectorRoad)
+				&& !this.isLaneChanging() && (origin == pickup || crampedLaneChanges(1, this.distance_) > 0)) {
+			return RouteContext.shortestPathViaExits(origin, legalSuccessorLanes(), pickup,
+					getAccessCategory(), canLeaveRestrictedOrigin()) != null;
+		}
+		return RouteContext.canReach(origin, pickup, getAccessCategory(), canLeaveRestrictedOrigin());
+	}
+
+	/** Only a taxi approaching an unboarded party may terminate that pickup. */
+	protected boolean discardUnreachablePickup() { return false; }
+
 	/** Routing queries must use the preserved entry point, not a previous trip's origin. */
 	public Road getRoutingOriginRoad() {
 		if (this.hasPendingRecovery()) return this.recoveryRoad_;
+		if (this.needsDeadEndReturn()) return this.lastDeparturableRoad_;
 		if (this.onRoad && this.road != null) return this.road;
 		Road queued = ContextCreator.getRoadContext().getEnteringRoadForVehicle(this);
 		if (queued != null) return queued;
@@ -1340,6 +1416,7 @@ public class Vehicle {
 	}
 
 	public double getRoutingOriginFraction(Road origin) {
+		if (this.deadEndReturn_ && origin == this.lastDeparturableRoad_) return 0.0;
 		if (!this.onRoad || origin != this.road) return 1.0;
 		double length = origin.getLength();
 		double remaining = origin instanceof ConnectorRoad
@@ -1366,11 +1443,96 @@ public class Vehicle {
 		int now = ContextCreator.getCurrentTick();
 		long delay = sameRoad(road, this.lastDeparturableRoad_)
 				? this.getDeparturableExcursionTicks() : 0;
-		// getTravelTime() is in seconds; ceil so rounding never shortens recovery.
-		delay += (int) Math.ceil(road.getTravelTime() / GlobalVariables.SIMULATION_STEP_SIZE);
+		// Only a return to the road entrance includes traversal of that road.
+		if (!this.deadEndReturn_) {
+			delay += (int) Math.ceil(road.getTravelTime() / GlobalVariables.SIMULATION_STEP_SIZE);
+		}
 		this.recoveryRoad_ = road;
 		this.recoveryReadyTick = (int) Math.min(Integer.MAX_VALUE, (long) now + delay);
 		this.pauseDeparturableExcursion();
+	}
+
+	public boolean hasDeadEndCheckpoint() { return this.deadEndReturn_; }
+
+	/** The active trip still uses its current road until the vehicle actually arrives. */
+	public boolean needsDeadEndReturn() {
+		return this.deadEndReturn_ && (!this.onRoad || this.isReachDest);
+	}
+
+	/** Physical return time only. Admission can also wait for departure time, access or space. */
+	public double getReturnWaitSeconds() {
+		int ticks = this.hasPendingRecovery() ? Math.max(0, this.recoveryReadyTick - ContextCreator.getCurrentTick())
+				: this.getDeparturableExcursionTicks();
+		return (double) ticks * GlobalVariables.SIMULATION_STEP_SIZE;
+	}
+	public List<Road> getRecoveryPath() { return this.recoveryPath_; }
+
+	public void restoreDeadEndReturn(boolean returning, List<Road> path) {
+		this.blockedReturnVersion_ = Long.MIN_VALUE;
+		this.deadEndReturn_ = returning;
+		this.recoveryPath_ = List.copyOf(path);
+	}
+
+	/** Plan from the junction, but admit the vehicle on the first road it still has to drive. */
+	private void planDeadEndDeparture() {
+		this.blockedReturnVersion_ = Long.MIN_VALUE;
+		Road junction = this.lastDeparturableRoad_;
+		this.recoveryRoad_ = junction;
+		this.recoveryPath_ = List.of();
+		if (this.destRoad_ == null || (this.destRoad_ == junction && !endsAtRoadEntry())) return;
+		List<Road> route = this.destRoad_ == junction
+				? RouteContext.shortestReturnToEntry(junction, getAccessCategory())
+				: RouteContext.shortestPathRoute(junction, this.destRoad_, null, getAccessCategory());
+		if (route == null || route.size() < 2) return;
+		if (endsAtRoadEntry() && !hasViableDepartureLane(route.get(1))) return;
+		this.recoveryPath_ = List.copyOf(route.subList(1, route.size()));
+		this.recoveryRoad_ = this.recoveryPath_.get(0);
+	}
+
+	private boolean waitingAtReturnJunction() {
+		return this.deadEndReturn_ && this.hasPendingRecovery() && this.recoveryRoad_ == this.lastDeparturableRoad_;
+	}
+
+	private Coordinate recoveryPosition() {
+		return waitingAtReturnJunction() ? this.recoveryRoad_.getEndCoord() : this.recoveryRoad_.getStartCoord();
+	}
+
+	/** Called by the owning road after the return delay, before attempting lane admission. */
+	public synchronized boolean processDeadEndReturn(Road queuedRoad) {
+		if (!this.deadEndReturn_ || queuedRoad != this.recoveryRoad_
+				|| ContextCreator.getCurrentTick() < this.getEarliestEntryTick()) return false;
+		if (!waitingAtReturnJunction() && !this.recoveryPath_.isEmpty()
+				&& (!endsAtRoadEntry() || selectAccessibleDepartureLane(queuedRoad) != null)
+				&& this.recoveryPath_.get(this.recoveryPath_.size() - 1) == this.destRoad_
+				&& RouteContext.isTransitionAccessible(this.lastDeparturableRoad_, queuedRoad, getAccessCategory(), false)
+				&& RouteContext.isRouteAccessible(this.recoveryPath_, getAccessCategory())) return false;
+		ContextCreator.getRoadContext().removeVehicleFromEnteringQueues(this);
+		if (this.destRoad_ == this.lastDeparturableRoad_ && !endsAtRoadEntry()) {
+			// A drop-off here needs neither a lane nor a second traversal. Keep
+			// the junction as the next origin, with the return time already paid.
+			this.recoveryRoad_ = null;
+			this.recoveryReadyTick = -1;
+			this.recoveryPath_ = List.of();
+			this.departurableExcursionTicks = 0;
+			this.departurableExcursionStartTick = -1;
+			this.setCurrentCoord(this.lastDeparturableRoad_.getEndCoord());
+			this.syncPreviousEpochCoord();
+			this.reachDest();
+		} else {
+			// A failed pickup releases the taxi. Other trips retain their checkpoint
+			// and wait for a connectivity change behind eligible departures.
+			long version = RouteContext.getConnectivityVersion();
+			planDeadEndDeparture();
+			this.originRoad_ = this.recoveryRoad_;
+			this.originCoord_ = recoveryPosition();
+			this.setCurrentCoord(this.originCoord_);
+			if (waitingAtReturnJunction()) {
+				if (discardUnreachablePickup()) return true;
+				this.blockedReturnVersion_ = version;
+			}
+			this.recoveryRoad_.addVehicleToPendingQueue(this);
+		}
+		return true;
 	}
 
 	/** Explicit observations must not silently cancel a queued recovery. */
@@ -1401,6 +1563,42 @@ public class Vehicle {
 	 * Reroute the vehicle in the middle of the road
 	 */
 	public void rerouteAndSetNextRoad() {
+		rerouteAndSetNextRoad(false);
+	}
+
+	/**
+	 * A vehicle committed to its lane can only take a connector from that lane.
+	 * Return true if this reroute is constrained, including when no exit is open.
+	 */
+	private boolean routeFromCurrentLaneIfNeeded(int changes) {
+		if (this.departing_ || this.vehicleClass == EBUS || this.road == null || this.road instanceof ConnectorRoad
+				|| this.getLane() == null || this.isLaneChanging() || this.destRoad_ == null) return false;
+		// A taxi already on the pickup road has passed its entrance. It must
+		// return via the network, even if the two road IDs are identical.
+		boolean returning = this.road == this.destRoad_ && endsAtRoadEntry();
+		if (!returning && (this.road == this.destRoad_ || crampedLaneChanges(changes, this.distance_) == 0)) return false;
+
+		List<Lane> exits = legalSuccessorLanes();
+		List<Road> path = RouteContext.shortestPathViaExits(this.road, exits, this.destRoad_,
+				getAccessCategory(), canLeaveRestrictedOrigin());
+		this.clearShadowImpact();
+		this.atOrigin = false;
+		this.roadPath = path;
+		if (path == null && discardUnreachablePickup()) return true;
+		this.nextRoad_ = path == null ? null : path.get(1);
+		this.accessRouteEpoch = mets_r.facility.LaneAccessControl.getEpoch();
+		this.waitingForLaneAccess = path == null && mets_r.facility.LaneAccessControl.hasRestrictions();
+		this.setNextLaneTarget(null);
+		this.setDistToTravelEstimate(path == null ? 0.0 : routeDistanceFromCurrentPosition(path));
+		if (path != null) {
+			this.setShadowImpact();
+			// Keep the exact lane constraint when preparing for the following turn.
+			this.setNextLaneTarget(selectRoutePreparedNextLane(exits, this.getLane(), false));
+		}
+		return true;
+	}
+
+	protected void rerouteAndSetNextRoad(boolean continuingTrip) {
 		// Vehicle departed
 		this.atOrigin = false;
 		// Clear legacy impact
@@ -1413,10 +1611,13 @@ public class Vehicle {
 			this.nextRoad_ = null;
 			return;
 		}
-		if (requeueFromDeparturableRoadForReroute("rerouteAndSetNextRoad")) {
+		if (routeFromCurrentLaneIfNeeded(1)) return;
+		// An occupied road can be too short to admit a new vehicle at its entrance.
+		if (!continuingTrip && requeueFromDeparturableRoadForReroute("rerouteAndSetNextRoad")) {
 			return;
 		}
 		this.roadPath = RouteContext.shortestPathRoute(this.road, this.destRoad_, this.rand_route_only, this.getAccessCategory(), canLeaveRestrictedOrigin()); // K-shortest path or shortest path
+		if (this.roadPath == null && discardUnreachablePickup()) return;
 		if (this.roadPath == null && mets_r.facility.LaneAccessControl.hasRestrictions()) {
 			// A closure must not trigger a dead-end fallback that changes the destination or position.
 			this.nextRoad_ = null;
@@ -1489,6 +1690,14 @@ public class Vehicle {
 		} else {
 			this.nextRoad_ = roadPath.get(1);
 			this.assignNextLane();
+			checkRoomForPlannedTurn();
+		}
+	}
+
+	/** There may be room for one change but the chosen turn can require several. */
+	private void checkRoomForPlannedTurn() {
+		if (!isInCorrectLane()) {
+			routeFromCurrentLaneIfNeeded(laneChangesNeededOnCurrentRoad(getLane(), getNextLane()));
 		}
 	}
 
@@ -1633,7 +1842,9 @@ public class Vehicle {
 	private double routeDistanceFromCurrentPosition(List<Road> path) {
 		double remainingDistance = this.currentRoadDistanceToTravel();
 		if (path == null) return remainingDistance;
-		for (int i = 1; i < path.size(); i++) {
+		int end = path.size();
+		if (endsAtRoadEntry() && end > 1 && path.get(end - 1) == this.destRoad_) end--;
+		for (int i = 1; i < end; i++) {
 			remainingDistance += path.get(i).getLength();
 		}
 		return remainingDistance;
@@ -2438,6 +2649,33 @@ public class Vehicle {
 	}
 
 	/**
+	 * Reuse one entry per turn reached by the braking horizon. Checking the actual road pair also
+	 * catches in-place route edits. Signal phases, speed limits and the vehicle's position stay live.
+	 */
+	private static final class StopLineTurn {
+		private Road from, to;
+		private long epoch;
+		private int delay;
+		private Signal signal;
+		private double laneLength, connectorLength;
+		private StopLineTurn following;
+
+		void resolve(Road from, Road to, long epoch, boolean current) {
+			if (this.from == from && this.to == to && this.epoch == epoch) return;
+			this.from = from;
+			this.to = to;
+			this.epoch = epoch;
+			Junction junction = ContextCreator.getJunctionContext().get(from.getDownStreamJunction());
+			delay = junction == null ? 0 : junction.getMandatoryStopDelay(from.getID(), to.getID());
+			int control = junction == null ? Junction.NoControl : junction.getControlType();
+			signal = control == Junction.StaticSignal || control == Junction.DynamicSignal
+					? junction.getSignal(from.getID(), to.getID()) : null;
+			laneLength = current ? 0.0 : shortestLaneLength(from);
+			connectorLength = connectorLength(from, to);
+		}
+	}
+
+	/**
 	 * Highest acceleration with which the vehicle can still stop at the next stop sign or traffic light that
 	 * requires it. A road can be shorter than the braking distance, so this looks along the route.
 	 */
@@ -2447,28 +2685,37 @@ public class Vehicle {
 		}
 		double speed = this.currentSpeed_;
 		double distance = this.distance_;
+		long epoch = Lane.getConnectivityEpoch() + Lane.getArcGeometryEpoch() + Junction.getStopControlEpoch();
+		StopLineTurn turn = this.stopLineTurn;
+		if (turn == null) this.stopLineTurn = turn = new StopLineTurn();
 		if (!(this.road instanceof ConnectorRoad)) {
-			if (this.hasToStopBetween(this.road, this.nextRoad_, distance, this.stopLineWaitTicks)) {
+			turn.resolve(this.road, this.nextRoad_, epoch, true);
+			if (this.hasToStopBetween(turn, distance, this.stopLineWaitTicks)) {
 				this.stopsAtLineTick_ = ContextCreator.getCurrentTick();
 				// Slow down gently on the last road before the stop line. A vehicle that has stopped stays there.
 				double needed = 0.5 * speed * speed / distance;
 				return needed >= Math.max(0.1, -effectiveNormalDeceleration())
 						? Math.max(effectiveMaxDeceleration(), -needed) : MergeApproach.accelerationToStop(speed, distance);
 			}
-			distance += connectorLength(this.road, this.nextRoad_);
+			distance += turn.connectorLength;
 		}
 		// The speed can rise in this step before the next check.
 		double fastest = speed + this.maxAcceleration_ * GlobalVariables.SIMULATION_STEP_SIZE;
-		if (this.plannedRoadAfterNextRoad() == null) return Double.POSITIVE_INFINITY;
-		for (int next = 2; next < this.roadPath.size() && MergeApproach.canMatter(fastest, distance); next++) {
-			Road from = this.roadPath.get(next - 1);
+		if (!MergeApproach.canMatter(fastest, distance) || !this.nextRoadMatchesPath()) return Double.POSITIVE_INFINITY;
+		Road from = this.roadPath.get(1);
+		for (int next = 2; next < this.roadPath.size(); next++) {
 			Road to = this.roadPath.get(next);
-			if (from == null || to == null) break;
-			distance += shortestLaneLength(from);
-			if (this.hasToStopBetween(from, to, distance, 0)) {
+			if (to == null) break;
+			if (turn.following == null) turn.following = new StopLineTurn();
+			turn = turn.following;
+			turn.resolve(from, to, epoch, false);
+			distance += turn.laneLength;
+			if (this.hasToStopBetween(turn, distance, 0)) {
 				return Math.max(effectiveMaxDeceleration(), MergeApproach.accelerationToStop(speed, distance));
 			}
-			distance += connectorLength(from, to);
+			distance += turn.connectorLength;
+			if (!MergeApproach.canMatter(fastest, distance)) break;
+			from = to;
 		}
 		return Double.POSITIVE_INFINITY;
 	}
@@ -2478,19 +2725,15 @@ public class Vehicle {
 	 * light it drives on if normal braking is not enough to stop and it gets there before the light turns red,
 	 * or if even full braking is not enough. It may have been in time until it lost a little speed.
 	 */
-	private boolean hasToStopBetween(Road from, Road to, double distance, int waitedTicks) {
-		Junction junction = ContextCreator.getJunctionContext().get(from.getDownStreamJunction());
-		if (junction == null) return false;
-		if (junction.getMandatoryStopDelay(from.getID(), to.getID()) > waitedTicks) return true;
-		if (junction.getControlType() != Junction.StaticSignal
-				&& junction.getControlType() != Junction.DynamicSignal) return false;
-		int state = junction.getSignalState(from.getID(), to.getID());
+	private boolean hasToStopBetween(StopLineTurn turn, double distance, int waitedTicks) {
+		if (turn.delay > waitedTicks) return true;
+		if (turn.signal == null) return false;
+		int state = turn.signal.getState();
 		if (state != Signal.Yellow) return state > Signal.Yellow;
 		if (MergeApproach.canStopNormally(this.currentSpeed_, distance)) return true;
 		// Arrive one step early, so that rounding does not decide.
-		int stepsLeft = junction.getSignal(from.getID(), to.getID()).getNextUpdateTick()
-				- ContextCreator.getCurrentTick() - 1;
-		return this.secondsToReach(distance, to.getSpeedLimit()) > stepsLeft * GlobalVariables.SIMULATION_STEP_SIZE
+		int stepsLeft = turn.signal.getNextUpdateTick() - ContextCreator.getCurrentTick() - 1;
+		return this.secondsToReach(distance, turn.to.getSpeedLimit()) > stepsLeft * GlobalVariables.SIMULATION_STEP_SIZE
 				&& MergeApproach.canStop(this.currentSpeed_, distance, -effectiveMaxDeceleration());
 	}
 
@@ -3731,7 +3974,8 @@ public class Vehicle {
 		double rest = this.unusedStepDistance_;
 		double share = this.unusedStepShare();
 		this.unusedStepDistance_ = 0.0;
-		if (rest <= 0.0 || !this.isOnLane() || this.road == null || this.getLane() == null) return false;
+		if (rest <= 0.0 || !this.isOnLane() || this.road == null || this.getLane() == null
+				|| this.isDormantOnRoad()) return false;
 		this.linkTravelTime = share;
 		if (this.road.getControlType() == Road.COSIM) return false; // the other simulator moves it from here
 
@@ -4189,8 +4433,8 @@ public class Vehicle {
 			// A missing route is not an arrival. Keep the vehicle at the boundary so
 			// road-traversal patience can select a feasible successor if routing cannot
 			// be restored. Same-road trips still arrive normally.
-			if (this.destRoad_ != null && (this.road == null
-					|| this.road.getID() != this.destRoad_.getID())) {
+			if (endsAtRoadEntry() || (this.destRoad_ != null && (this.road == null
+					|| this.road.getID() != this.destRoad_.getID()))) {
 				return false;
 			}
 			this.reachDest();
@@ -4321,11 +4565,15 @@ public class Vehicle {
 	private void rerouteForLaneAccess() {
 		this.accessRouteEpoch = mets_r.facility.LaneAccessControl.getEpoch();
 		if (this.road == null || this.destRoad_ == null) return;
+		if (routeFromCurrentLaneIfNeeded(1)) return;
 		List<Road> allowed = RouteContext.shortestPathRoute(this.road, this.destRoad_,
 				this.rand_route_only, getAccessCategory(), canLeaveRestrictedOrigin());
 		if (allowed != null && !allowed.isEmpty()) {
 			this.waitingForLaneAccess = !this.updateRoute(new ArrayList<Road>(allowed));
-		} else this.waitingForLaneAccess = true;
+			if (!this.waitingForLaneAccess) checkRoomForPlannedTurn();
+		} else if (!discardUnreachablePickup()) {
+			this.waitingForLaneAccess = true;
+		}
 	}
 
 	private boolean accessBlocksRecovery() {
@@ -5590,6 +5838,19 @@ public class Vehicle {
 			return;
 		}
 
+		List<Road> returningPath = this.recoveryPath_;
+		this.recoveryPath_ = List.of();
+		// An entrance stop changes the trip before any distance on this road is driven.
+		// Admission has installed the actual lane, including on a same-road start.
+		if (road == this.destRoad_ && endsAtRoadEntry() && !(this.departing_ && startsWithScheduledLoop())) {
+			this.reachDest();
+			return;
+		}
+
+		if (!returningPath.isEmpty() && returningPath.get(0) == road
+				&& returningPath.get(returningPath.size() - 1) == this.destRoad_
+				&& this.updateRoute(new ArrayList<>(returningPath))) return;
+
 		// Set next road
 		if ((this.nextRoad_!=null) && (this.nextRoad_.getID() == road.getID())) // Veh enter the next road in its planned route
 		{
@@ -5878,7 +6139,7 @@ public class Vehicle {
 	 */
 	public synchronized void setCurrentCoord(Coordinate coord) {
 		if (this.hasPendingRecovery()) {
-			coord = this.recoveryRoad_.getStartCoord();
+			coord = recoveryPosition();
 		}
 		if (coord == null) {
 			ContextCreator.logger.error("New coord is null!");
@@ -5984,7 +6245,8 @@ public class Vehicle {
 	 */
 	public void reachDestButNotLeave() {
 		this.attackVehicle = false;
-		this.onLane = false; // Trigger change road if next trip is scheduled
+		// An entrance stop still has the entire lane ahead of it.
+		if (!endsAtRoadEntry()) this.onLane = false;
 		// Reach destination
 		this.isReachDest = true;
 		this.accummulatedDistance_ = 0;

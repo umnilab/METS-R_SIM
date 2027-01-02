@@ -37,14 +37,15 @@ public final class ZoneBasedTaxi implements TaxiBehavior {
 		// Riders with the same destination zone share taxis.
 		for (Queue<Request> requests : zone.getSharableRequestForTaxi().values()) {
 			while (!requests.isEmpty() && !taxis.isEmpty()) {
-				ElectricTaxi taxi = taxis.poll();
+				ElectricTaxi taxi = taxis.peek();
 				List<Request> riders = takeRiders(requests, taxi.remainingCapacity());
-				if (!riders.isEmpty()) zone.assignTaxi(taxi, riders);
+				if (riders.isEmpty()) break;
+				if (zone.assignTaxi(taxi, riders)) taxis.poll();
 			}
 		}
 		Queue<Request> requests = zone.getTaxiRequestQueue();
 		while (!requests.isEmpty() && !taxis.isEmpty()) {
-			zone.assignTaxi(taxis.poll(), List.of(requests.poll()));
+			if (zone.assignTaxi(taxis.peek(), List.of(requests.poll()))) taxis.poll();
 		}
 	}
 

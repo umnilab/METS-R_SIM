@@ -26,6 +26,7 @@ final class IndexedRouting {
 	private final IdentityHashMap<Node, Integer> ids;
 	private final Adjacency outgoing;
 	private final Adjacency incoming;
+	private volatile Reachability reachability;
 
 	// Searches can run concurrently. Retain only a bounded number of workspaces,
 	// all owned by this topology so workers never keep an old model alive.
@@ -69,6 +70,45 @@ final class IndexedRouting {
 				offsets[i + 1] = next;
 			}
 		}
+	}
+
+	// Most taxi trips cross the same strongly connected part of the network.
+	// Two graph walks prove that a path exists via a common vertex. A miss is
+	// inconclusive (e.g. a second component) and must use the normal router.
+	private record Reachability(boolean[] toPivot, boolean[] fromPivot) {}
+
+	boolean hasPathViaPivot(Node source, Node target) {
+		Integer from = ids.get(source), to = ids.get(target);
+		if (from == null || to == null) return false;
+		Reachability reach = reachability;
+		if (reach == null) {
+			synchronized (this) {
+				reach = reachability;
+				if (reach == null) {
+					reachability = reach = new Reachability(visit(incoming, from), visit(outgoing, from));
+				}
+			}
+		}
+		return reach.toPivot[from] && reach.fromPivot[to];
+	}
+
+	private boolean[] visit(Adjacency graph, int start) {
+		boolean[] seen = new boolean[ids.size()];
+		int[] queue = new int[ids.size()];
+		queue[0] = start;
+		seen[start] = true;
+		int tail = 1;
+		for (int head = 0; head < tail; head++) {
+			int node = queue[head];
+			for (int i = graph.offsets[node]; i < graph.offsets[node + 1]; i++) {
+				int next = graph.neighbors[i];
+				if (!seen[next]) {
+					seen[next] = true;
+					queue[tail++] = next;
+				}
+			}
+		}
+		return seen;
 	}
 
 	// --- Single and multiple path queries ---
